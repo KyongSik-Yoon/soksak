@@ -56,19 +56,31 @@ class LockHandle(private val svc: AccessibilityService) {
             keyguardLocked && !unlocked && wanted &&
                 phase != DictationStatus.Phase.LISTENING && phase != DictationStatus.Phase.WORKING
 
-        /** Heights the tab takes in turn, each side of the bubble's own: [SHIFT_SLOTS] of them. */
-        const val SHIFT_SLOTS = 9
-        const val SHIFT_STEP_DP = 16f
+        /**
+         * Half-amplitude of the burn-in zigzag in steps of [SHIFT_STEP_DP]: -16..+16 (±64dp,
+         * 128dp total = 2x the 64dp tab height so every pixel gets full rest, not just softened
+         * edges). Full ping-pong cycle is [SHIFT_PERIOD_MIN] minutes (64 min).
+         */
+        const val SHIFT_MAX_SLOT = 16
+        const val SHIFT_STEP_DP = 4f
+        const val SHIFT_PERIOD_MIN = SHIFT_MAX_SLOT * 4
 
         /**
-         * How far (in [SHIFT_STEP_DP] steps, -4..4) the tab sits from the bubble's height after
-         * the screen has gone off [screenOffs] times. The tab stays lit on the always-on
-         * display, so it must not sit on the same pixels for months (OLED burn-in). A timer
-         * would not tick there — the CPU sleeps — so it moves once per screen-off instead; wear
-         * adds up per pixel either way. The range is twice the 64dp tab, since a few pixels
-         * would only soften its edges. Strides of 4 so two nights in a row are far apart.
+         * How far (in [SHIFT_STEP_DP] steps, -[SHIFT_MAX_SLOT]..+[SHIFT_MAX_SLOT]) the tab sits
+         * from the bubble's height at wall-clock [minute] (`System.currentTimeMillis() / 60_000L`).
+         * Mirrors Android/Galaxy AOD burn-in protection: a smooth 1-step-per-minute triangle wave
+         * driven by [Intent.ACTION_TIME_TICK] while the handle is on screen, so it never sits on
+         * the same pixels during long lock-screen, AOD, or charging sessions, yet moves gently
+         * enough (~4dp/min) not to jump out from under a thumb.
          */
-        fun shiftSlot(screenOffs: Int): Int = Math.floorMod(screenOffs * 4 + 4, SHIFT_SLOTS) - 4
+        fun shiftSlot(minute: Long): Int {
+            val t = Math.floorMod(minute, SHIFT_PERIOD_MIN.toLong()).toInt()
+            return when {
+                t <= SHIFT_MAX_SLOT -> t
+                t <= SHIFT_MAX_SLOT * 3 -> SHIFT_MAX_SLOT * 2 - t
+                else -> t - SHIFT_PERIOD_MIN
+            }
+        }
 
         /** The window's top with the shift, kept on the screen. */
         fun shiftedY(y: Int, slot: Int, stepPx: Int, height: Int, screenHeight: Int): Int =
@@ -85,18 +97,27 @@ class LockHandle(private val svc: AccessibilityService) {
     /** USER_PRESENT came since the last SCREEN_OFF; see [shouldShow]. Main thread. */
     private var unlocked = false
 
-    /** Screen-offs so far, for [shiftSlot]. Main thread. */
-    private var screenOffs = 0
+    /** Whether [tickReceiver] is currently registered (only while the handle is shown). Main thread. */
+    private var tickRegistered = false
 
     // The keyguard has no lock-state callback an app may use, so re-check on every screen
     // event: with a lock delay the keyguard is not up yet at SCREEN_OFF, but is at SCREEN_ON.
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> { unlocked = false; screenOffs++ }
+                Intent.ACTION_SCREEN_OFF -> unlocked = false
                 Intent.ACTION_USER_PRESENT -> unlocked = true
             }
             Log.i(TAG, "lock handle: ${intent.action?.substringAfterLast('.')} keyguard=${keyguard?.isKeyguardLocked}")
+            apply()
+        }
+    }
+
+    // Piggybacks on the system's 1-minute clock tick (zero extra wakeups): fires every minute
+    // while the lock screen is lit, while charging, and whenever AOD wakes the AP to update the
+    // clock. Registered only while the tab is shown so unlocked use has zero overhead.
+    private val tickReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
             apply()
         }
     }
@@ -127,9 +148,24 @@ class LockHandle(private val svc: AccessibilityService) {
 
     fun stop() {
         runCatching { svc.unregisterReceiver(receiver) }
+        stopTick()
         scope.cancel()
         main.removeCallbacksAndMessages(null)
         remove()
+    }
+
+    private fun startTick() {
+        if (tickRegistered) return
+        ContextCompat.registerReceiver(
+            svc, tickReceiver, IntentFilter(Intent.ACTION_TIME_TICK), ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        tickRegistered = true
+    }
+
+    private fun stopTick() {
+        if (!tickRegistered) return
+        tickRegistered = false
+        runCatching { svc.unregisterReceiver(tickReceiver) }
     }
 
     /** Any thread. */
@@ -149,14 +185,14 @@ class LockHandle(private val svc: AccessibilityService) {
 
     private fun dp(v: Float): Int = (v * svc.resources.displayMetrics.density).roundToInt()
 
+    private fun currentMinute(): Long = System.currentTimeMillis() / 60_000L
+
     private fun show(bubble: BubbleService) {
         val place = bubble.lockHandlePlace()
         val w = dp(BubbleView.TUCKED_W_DP)
         val x = if (place.left) 0 else svc.resources.displayMetrics.widthPixels - w
-        // Kept through the lit lock screen too: the tab must not jump as the screen wakes
-        // under a finger already on its way.
         val y = shiftedY(
-            place.y, shiftSlot(screenOffs), dp(SHIFT_STEP_DP), place.height,
+            place.y, shiftSlot(currentMinute()), dp(SHIFT_STEP_DP), place.height,
             svc.resources.displayMetrics.heightPixels,
         )
         val existing = view
@@ -194,6 +230,7 @@ class LockHandle(private val svc: AccessibilityService) {
             wm.addView(v, lp)
             view = v
             params = lp
+            startTick()
             Log.i(TAG, "lock handle shown (left=${place.left} y=$y, bubble y=${place.y})")
         } catch (e: Exception) {
             Log.w(TAG, "lock handle not added", e)
@@ -201,6 +238,7 @@ class LockHandle(private val svc: AccessibilityService) {
     }
 
     private fun remove() {
+        stopTick()
         val v = view ?: return
         view = null
         params = null

@@ -30,23 +30,29 @@ class LockHandleTest {
         assertFalse(show(phase = Phase.WORKING))
     }
 
-    @Test fun startsAtTheBubblesHeightAndVisitsEverySlotEvenly() {
-        assertEquals(0, LockHandle.shiftSlot(0))
-        val seen = (0 until LockHandle.SHIFT_SLOTS * 3).map { LockHandle.shiftSlot(it) }
-        assertEquals((-4..4).toList(), seen.distinct().sorted())
-        assertTrue(seen.groupingBy { it }.eachCount().values.all { it == 3 })
+    @Test fun zigzagCoversFullRangeSymmetrically() {
+        assertEquals(0, LockHandle.shiftSlot(0L))
+        assertEquals(LockHandle.SHIFT_MAX_SLOT, LockHandle.shiftSlot(LockHandle.SHIFT_MAX_SLOT.toLong()))
+        assertEquals(0, LockHandle.shiftSlot((LockHandle.SHIFT_MAX_SLOT * 2).toLong()))
+        assertEquals(-LockHandle.SHIFT_MAX_SLOT, LockHandle.shiftSlot((LockHandle.SHIFT_MAX_SLOT * 3).toLong()))
+        assertEquals(0, LockHandle.shiftSlot(LockHandle.SHIFT_PERIOD_MIN.toLong()))
+
+        val cycle = (0L until LockHandle.SHIFT_PERIOD_MIN).map { LockHandle.shiftSlot(it) }
+        assertEquals((-LockHandle.SHIFT_MAX_SLOT..LockHandle.SHIFT_MAX_SLOT).toList(), cycle.distinct().sorted())
+        assertEquals(0, cycle.sum())
     }
 
-    @Test fun movesFarOnEveryScreenOff() {
-        for (n in 0 until 40) {
-            val d = kotlin.math.abs(LockHandle.shiftSlot(n + 1) - LockHandle.shiftSlot(n))
-            assertTrue("step $n moved $d", d >= 4)
+    @Test fun movesOneStepEveryMinuteSmoothly() {
+        val base = 29_930_000L // realistic epoch minute (~2026)
+        for (m in base until base + LockHandle.SHIFT_PERIOD_MIN * 2) {
+            val d = kotlin.math.abs(LockHandle.shiftSlot(m + 1) - LockHandle.shiftSlot(m))
+            assertEquals("minute $m moved $d", 1, d)
         }
     }
 
     @Test fun shiftStaysOnTheScreen() {
         assertEquals(500 + 3 * 40, LockHandle.shiftedY(500, 3, 40, 200, 2000))
-        assertEquals(0, LockHandle.shiftedY(50, -4, 40, 200, 2000))
-        assertEquals(1800, LockHandle.shiftedY(1750, 4, 40, 200, 2000))
+        assertEquals(0, LockHandle.shiftedY(50, -16, 40, 200, 2000))
+        assertEquals(1800, LockHandle.shiftedY(1750, 16, 40, 200, 2000))
     }
 }
