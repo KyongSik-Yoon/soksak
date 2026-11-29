@@ -7,8 +7,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LockHandleTest {
-    private fun show(locked: Boolean = true, unlocked: Boolean = false, wanted: Boolean = true, phase: Phase = Phase.IDLE) =
-        LockHandle.shouldShow(locked, unlocked, wanted, phase)
+    private fun show(
+        locked: Boolean = true,
+        unlocked: Boolean = false,
+        interactive: Boolean = true,
+        wanted: Boolean = true,
+        phase: Phase = Phase.IDLE,
+    ) = LockHandle.shouldShow(locked, unlocked, interactive, wanted, phase)
 
     @Test fun showsOnTheLockScreenWhenWanted() {
         assertTrue(show())
@@ -19,6 +24,10 @@ class LockHandleTest {
     @Test fun neverWhenUnlockedOrNotWanted() {
         assertFalse(show(locked = false))
         assertFalse(show(wanted = false))
+    }
+
+    @Test fun hiddenWhenScreenOffOrAod() {
+        assertFalse(show(interactive = false))
     }
 
     @Test fun anUnlockWinsOverAKeyguardStillReadingLocked() {

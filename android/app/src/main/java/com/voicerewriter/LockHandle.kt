@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
@@ -32,9 +33,10 @@ import kotlin.math.roundToInt
  * The bubble itself is a [WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY] window, which
  * Android draws below the keyguard, so it cannot be reused. An accessibility overlay is drawn
  * above it; that window type can only be added through the accessibility service's own window
- * manager, which is why the service owns this. Shown only while the keyguard is up, the bubble
- * service runs and [BubbleService.lockHandleWanted] (always-shown bubble, PC link set up);
- * hidden during a take, whose screen covers everything anyway.
+ * manager, which is why the service owns this. Shown only while the screen is interactive and the
+ * keyguard is up, the bubble service runs and [BubbleService.lockHandleWanted] (always-shown
+ * bubble, PC link set up); hidden on AOD/screen-off (touches cannot reach overlays there) and
+ * during a take, whose screen covers everything anyway.
  */
 class LockHandle(private val svc: AccessibilityService) {
 
@@ -45,15 +47,18 @@ class LockHandle(private val svc: AccessibilityService) {
          * Whether the tab belongs on screen now. Pure, for the unit test. [unlocked]: the user
          * has unlocked since the screen last went off (USER_PRESENT), which wins over
          * [keyguardLocked] — on the phone (build-160) the tab stayed up after unlocking, the
-         * keyguard most likely still reading locked while it animated away.
+         * keyguard most likely still reading locked while it animated away. [interactive]:
+         * [PowerManager.isInteractive], false while the screen is off or in AOD/doze where
+         * overlays cannot be tapped and showing the handle only risks OLED burn-in.
          */
         fun shouldShow(
             keyguardLocked: Boolean,
             unlocked: Boolean,
+            interactive: Boolean,
             wanted: Boolean,
             phase: DictationStatus.Phase,
         ): Boolean =
-            keyguardLocked && !unlocked && wanted &&
+            keyguardLocked && !unlocked && interactive && wanted &&
                 phase != DictationStatus.Phase.LISTENING && phase != DictationStatus.Phase.WORKING
 
         /**
@@ -68,10 +73,10 @@ class LockHandle(private val svc: AccessibilityService) {
         /**
          * How far (in [SHIFT_STEP_DP] steps, -[SHIFT_MAX_SLOT]..+[SHIFT_MAX_SLOT]) the tab sits
          * from the bubble's height at wall-clock [minute] (`System.currentTimeMillis() / 60_000L`).
-         * Mirrors Android/Galaxy AOD burn-in protection: a smooth 1-step-per-minute triangle wave
+         * Mirrors Android/Galaxy burn-in protection: a smooth 1-step-per-minute triangle wave
          * driven by [Intent.ACTION_TIME_TICK] while the handle is on screen, so it never sits on
-         * the same pixels during long lock-screen, AOD, or charging sessions, yet moves gently
-         * enough (~4dp/min) not to jump out from under a thumb.
+         * the same pixels during long lit lock-screen sessions, yet moves gently enough (~4dp/min)
+         * not to jump out from under a thumb.
          */
         fun shiftSlot(minute: Long): Int {
             val t = Math.floorMod(minute, SHIFT_PERIOD_MIN.toLong()).toInt()
@@ -90,6 +95,7 @@ class LockHandle(private val svc: AccessibilityService) {
     private val main = Handler(Looper.getMainLooper())
     private val wm = svc.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val keyguard = svc.getSystemService(KeyguardManager::class.java)
+    private val power = svc.getSystemService(PowerManager::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var view: BubbleView? = null
     private var params: WindowManager.LayoutParams? = null
@@ -108,14 +114,16 @@ class LockHandle(private val svc: AccessibilityService) {
                 Intent.ACTION_SCREEN_OFF -> unlocked = false
                 Intent.ACTION_USER_PRESENT -> unlocked = true
             }
-            Log.i(TAG, "lock handle: ${intent.action?.substringAfterLast('.')} keyguard=${keyguard?.isKeyguardLocked}")
+            Log.i(
+                TAG,
+                "lock handle: ${intent.action?.substringAfterLast('.')} keyguard=${keyguard?.isKeyguardLocked} interactive=${power?.isInteractive}",
+            )
             apply()
         }
     }
 
-    // Piggybacks on the system's 1-minute clock tick (zero extra wakeups): fires every minute
-    // while the lock screen is lit, while charging, and whenever AOD wakes the AP to update the
-    // clock. Registered only while the tab is shown so unlocked use has zero overhead.
+    // Piggybacks on the system's 1-minute clock tick (zero extra wakeups) while the lit lock
+    // screen shows the tab. Unregistered when unlocked, on screen-off/AOD, or during a take.
     private val tickReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             apply()
@@ -176,7 +184,8 @@ class LockHandle(private val svc: AccessibilityService) {
     private fun apply() {
         val bubble = BubbleService.instance
         val locked = keyguard?.isKeyguardLocked == true
-        if (bubble != null && shouldShow(locked, unlocked, bubble.lockHandleWanted, DictationStatus.phase.value)) {
+        val interactive = power?.isInteractive == true
+        if (bubble != null && shouldShow(locked, unlocked, interactive, bubble.lockHandleWanted, DictationStatus.phase.value)) {
             show(bubble)
         } else {
             remove()
