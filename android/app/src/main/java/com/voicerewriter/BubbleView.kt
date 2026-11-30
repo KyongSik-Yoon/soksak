@@ -114,8 +114,8 @@ class BubbleView(context: Context) : View(context) {
         /** The drawn tab, flush with the screen edge; the rest of the window is transparent. */
         const val TUCKED_TAB_DP = 14f
 
-        /** Opacity of the whole tucked tab: about 75%, a little see-through. */
-        private const val TUCKED_ALPHA = 190
+        /** Opacity of the whole tucked tab: about 84%, a little see-through. */
+        private const val TUCKED_ALPHA = 215
 
         /** Which states are pills rather than circles. Drives the window width. */
         fun widthDpFor(state: State): Float =
