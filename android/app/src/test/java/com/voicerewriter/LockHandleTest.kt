@@ -59,6 +59,15 @@ class LockHandleTest {
         }
     }
 
+    @Test fun tabWidthCreepsOneDpPerMinuteWithinTheTouchWindow() {
+        val base = 29_930_000L
+        val widths = (base until base + 8).map { BubbleView.tabGrowDp(it) }
+        assertEquals(listOf(0f, 1f, 2f), widths.distinct().sorted())
+        widths.zipWithNext().forEach { (a, b) -> assertEquals(1f, kotlin.math.abs(b - a), 0f) }
+        assertEquals(0f, BubbleView.tabGrowDp(-4L), 0f)
+        assert(BubbleView.TUCKED_TAB_DP + 2f <= BubbleView.TUCKED_W_DP)
+    }
+
     @Test fun shiftStaysOnTheScreen() {
         assertEquals(500 + 3 * 40, LockHandle.shiftedY(500, 3, 40, 200, 2000))
         assertEquals(0, LockHandle.shiftedY(50, -16, 40, 200, 2000))

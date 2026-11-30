@@ -114,8 +114,15 @@ class BubbleView(context: Context) : View(context) {
         /** The drawn tab, flush with the screen edge; the rest of the window is transparent. */
         const val TUCKED_TAB_DP = 14f
 
-        /** Opacity of the whole tucked tab: about 84%, a little see-through. */
-        private const val TUCKED_ALPHA = 215
+        /** Opacity of the whole tucked tab: about 59%, see-through like the idle bubble. */
+        private const val TUCKED_ALPHA = 150
+
+        /** Extra tucked-tab width at wall-clock [minute]: 0, 1, 2, 1dp, repeating every 4 minutes. */
+        fun tabGrowDp(minute: Long): Float = when (Math.floorMod(minute, 4L)) {
+            0L -> 0f
+            2L -> 2f
+            else -> 1f
+        }
 
         /** Which states are pills rather than circles. Drives the window width. */
         fun widthDpFor(state: State): Float =
@@ -248,6 +255,14 @@ class BubbleView(context: Context) : View(context) {
         set(value) { if (field != value) { field = value; invalidate() } }
 
     /** Which screen edge the bubble is docked to; the [State.TUCKED] tab hugs that side. */
+    /** Redraws the tucked tab on the minute ([tabGrowDp]); re-armed only by [drawTucked]. */
+    private val minuteTick = Runnable { invalidate() }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(minuteTick)
+        super.onDetachedFromWindow()
+    }
+
     var dockedLeft: Boolean = false
         set(value) { if (field != value) { field = value; invalidate() } }
 
@@ -347,12 +362,16 @@ class BubbleView(context: Context) : View(context) {
 
     /**
      * The tucked tab: the whole (narrow) view, square on the screen edge and rounded on the
-     * inside, in the Soksak mark colour whatever the mode, with a
-     * short grip line. A solid fill rather than the pale disc, so it can be found on any screen.
+     * inside, outlined in the Soksak mark colour whatever the mode, with a short grip line.
      */
     private fun drawTucked(canvas: Canvas) {
         val r = dp(7f)
-        val tab = dp(TUCKED_TAB_DP)
+        // The inner edge and the grip creep 0-2dp sideways once a minute against OLED burn-in:
+        // the outer side stays flush with the screen edge, and the touch window does not move.
+        val now = System.currentTimeMillis()
+        val tab = dp(TUCKED_TAB_DP + tabGrowDp(now / 60_000L))
+        removeCallbacks(minuteTick)
+        postDelayed(minuteTick, 60_000L - now % 60_000L)
         // Nearly the window's full height (taller than the disc, an easier target), and run past
         // the docked edge so only the inner corners are rounded.
         val top = dp(2f)
@@ -365,12 +384,19 @@ class BubbleView(context: Context) : View(context) {
         fillPaint.clearShadowLayer()
         // Always the Soksak mark colour (2026-11-19, user): the rose Quiet badge read as a
         // different brand colour at the screen edge. The mode still shows on the bubble itself.
-        fillPaint.color = markColor()
+        // Drawn like the idle bubble (2026-12-01, user): surface fill, mark-coloured outline and
+        // grip. Fewer lit pixels than the old solid mark-colour tab, and less loud over apps.
+        fillPaint.color = surface()
         canvas.drawRoundRect(scratch, r, r, fillPaint)
+        val stroke = dp(1.5f)
+        edgePaint.color = markColor()
+        edgePaint.strokeWidth = stroke
+        scratch.inset(stroke / 2f, stroke / 2f)
+        canvas.drawRoundRect(scratch, r, r, edgePaint)
         // The grip sits in the tab, nudged off the screen edge.
         val cx = if (dockedLeft) tab * 0.45f else width - tab * 0.45f
         val half = dp(10f)
-        fillPaint.color = surface()
+        fillPaint.color = markColor()
         scratch.set(cx - dp(1f), height / 2f - half, cx + dp(1f), height / 2f + half)
         canvas.drawRoundRect(scratch, dp(1f).toFloat(), dp(1f).toFloat(), fillPaint)
         canvas.restoreToCount(layer)
