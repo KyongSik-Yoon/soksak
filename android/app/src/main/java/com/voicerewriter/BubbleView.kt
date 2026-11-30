@@ -388,7 +388,7 @@ class BubbleView(context: Context) : View(context) {
         // grip. Fewer lit pixels than the old solid mark-colour tab, and less loud over apps.
         fillPaint.color = surface()
         canvas.drawRoundRect(scratch, r, r, fillPaint)
-        val stroke = dp(1.5f)
+        val stroke = dp(1f) // the idle bubble's hairline; 1.5dp read heavy (2026-12-01, user)
         edgePaint.color = markColor()
         edgePaint.strokeWidth = stroke
         scratch.inset(stroke / 2f, stroke / 2f)
