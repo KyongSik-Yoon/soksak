@@ -28,7 +28,11 @@ class CodePatchTest {
 
         assertFalse(PatchClassRouting.isPatchable("com.voicerewriter.patch.CodePatchRuntime"))
         assertFalse(PatchClassRouting.isPatchable("com.voicerewriter.patch.PatchAppComponentFactory"))
+        assertFalse(PatchClassRouting.isPatchable("com.voicerewriter.patch.PatchRestartActivity"))
         assertFalse(PatchClassRouting.isPatchable("com.voicerewriter.patch.PatchBase"))
+        assertTrue(CodePatchRuntime.isAuxiliaryProcess("io.github.kyongsikyoon.soksak:restart"))
+        assertFalse(CodePatchRuntime.isAuxiliaryProcess("io.github.kyongsikyoon.soksak"))
+        assertFalse(CodePatchRuntime.isAuxiliaryProcess(null))
         assertFalse(PatchClassRouting.isPatchable("com.voicerewriter.R"))
         assertFalse(PatchClassRouting.isPatchable("com.voicerewriter.R\$drawable"))
         assertFalse(PatchClassRouting.isPatchable("com.voicerewriter.BuildConfig"))

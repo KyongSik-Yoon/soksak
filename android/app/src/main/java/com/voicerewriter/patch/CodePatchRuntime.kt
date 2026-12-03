@@ -1,8 +1,9 @@
 package com.voicerewriter.patch
 
+import android.app.Application
 import android.content.Context
-import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -78,12 +79,18 @@ object CodePatchRuntime {
         return if (m != null) "${m.groupValues[1]}-dev.$r" else "$apkVersionName-dev.$r"
     }
 
+    internal fun isAuxiliaryProcess(processName: String?): Boolean =
+        processName?.endsWith(PatchRestartActivity.PROCESS_SUFFIX) == true
+
     /**
      * [PatchAppComponentFactory.instantiateClassLoader]에서 호출된다.
      * 어떤 오류가 나더라도 예외를 밖으로 던지지 않고 원본 [baseCl]을 반환한다.
      */
     fun bootstrapClassLoader(baseCl: ClassLoader, aInfo: ApplicationInfo): ClassLoader {
         return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isAuxiliaryProcess(Application.getProcessName())) {
+                return baseCl
+            }
             val dir = File(aInfo.dataDir, "files/$DIR_NAME")
             activeDir = dir
             val key = signingPublicKey()
@@ -208,17 +215,14 @@ object CodePatchRuntime {
         bootConfirmed = true
     }
 
-    /** 새 프로세스에서 패치(또는 복구된 원본)를 로드하도록 앱을 재시작한다. */
+    /** 새 프로세스에서 패치(또는 복구된 원본)를 로드하도록 `:restart` 프로세스를 거쳐 앱을 재시작한다. */
     fun restartApp(context: Context) {
-        val app = context.applicationContext
-        val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)
-            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        if (launch != null) {
-            runCatching { app.startActivity(launch) }
-        }
-        Handler(Looper.getMainLooper()).postDelayed({
+        try {
+            PatchRestartActivity.trigger(context)
+        } catch (t: Throwable) {
+            Log.w(TAG, "PatchRestartActivity launch failed; killing process directly", t)
             Process.killProcess(Process.myPid())
-        }, 200L)
+        }
     }
 
     internal fun evaluateBootstrap(

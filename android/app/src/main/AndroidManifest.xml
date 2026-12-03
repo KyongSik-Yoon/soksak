@@ -87,6 +87,15 @@
             android:excludeFromRecents="true"
             android:theme="@style/Theme.Soksak.Translucent" />
 
+        <!-- Re-launches the main process after applying/reverting a dynamic code patch -->
+        <activity
+            android:name=".patch.PatchRestartActivity"
+            android:exported="false"
+            android:process=":restart"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Soksak.Translucent" />
+
         <!-- The dictation sheet, launched by the bubble when headless recording can't run -->
         <activity
             android:name=".RewriteActivity"
