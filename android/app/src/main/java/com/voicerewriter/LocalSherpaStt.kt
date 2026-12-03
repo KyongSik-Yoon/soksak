@@ -244,11 +244,20 @@ object LocalSherpaStt {
                         out = echoRetry(context, settings, part)
                         partLog += "hint echo, ${WhisperModelManager.SMALL_ACFT_MODEL} -> ${out.length} chars"
                     }
-                    out.takeUnless { it.isEmpty() || dropEchoes && dropsEcho(it, settings.quietMode) { hasSpeech(context, part, settings.quietMode) } }
+                    if (out.isEmpty()) return@mapNotNull null
+                    if (dropEchoes && dropsEcho(out, settings.quietMode) { hasSpeech(context, part, settings.quietMode) }) {
+                        partLog += "dropped echo"
+                        return@mapNotNull null
+                    }
+                    out
                 }.joinToString(" ")
-                Log.i(TAG, "${settings.sttModel}: ${samples.size / 16_000.0}s, load ${loadMs}ms, decode $partLog -> ${text.length} chars")
                 // Whisper on silence recites stock TV/YouTube lines.
-                HallucinationFilter.clean(text)
+                val cleaned = HallucinationFilter.clean(text)
+                if (cleaned.length != text.length) {
+                    partLog += "hallucination ${text.length}->${cleaned.length}"
+                }
+                Log.i(TAG, "${settings.sttModel}: ${samples.size / 16_000.0}s, load ${loadMs}ms, decode $partLog -> ${cleaned.length} chars")
+                cleaned
             }
         }
 

@@ -44,6 +44,14 @@ object HeadlessDictation {
     private const val SILENT_PROBE_MS = 700L
     private const val UNHEARD_HOLD_MS = 1000L
     private const val PROGRESS_TICK_MS = 50L
+    internal const val STREAM_FALLBACK_MIN_SAMPLES = AudioRecorder.SAMPLE_RATE
+
+    /**
+     * 스트리밍 결과가 예외([streamResult] == null)이거나, 1초 이상 오디오가 남아 있는데 빈 문자열을
+     * 냈으면 홈 미완료로 넘기기 전에 전체 오디오 디코드(Retry와 동일 경로)로 1회 구제한다.
+     */
+    internal fun shouldFallbackWholeTake(streamResult: String?, sampleCount: Int): Boolean =
+        streamResult == null || (streamResult.isBlank() && sampleCount >= STREAM_FALLBACK_MIN_SAMPLES)
 
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -207,7 +215,11 @@ object HeadlessDictation {
                     }
                 }
                 val raw = try {
-                    stream?.finish() ?: run {
+                    val streamed = stream?.finish()
+                    if (stream == null || shouldFallbackWholeTake(streamed, samples.size)) {
+                        if (stream != null && streamed != null) {
+                            Log.w(TAG, "streaming returned empty for ${"%.1f".format(samples.size / AudioRecorder.SAMPLE_RATE.toFloat())}s audio; retrying whole take")
+                        }
                         val floats = WavIo.toFloats(samples)
                         TranscribeProgress.begin(
                             OnDeviceStt.resolveModel(ctx, s.sttModel),
@@ -215,6 +227,8 @@ object HeadlessDictation {
                             SystemClock.uptimeMillis(),
                         )
                         OnDeviceStt.transcribe(ctx, s, floats, bias)
+                    } else {
+                        streamed.orEmpty()
                     }
                 } finally {
                     ticker.cancel()
@@ -223,9 +237,8 @@ object HeadlessDictation {
                 DictationStatus.progress.value = 1f
                 val text = if (vocab.isEmpty()) raw else VocabCorrector.correct(raw, vocab)
                 if (text.isBlank()) {
-                    Log.i(TAG, "empty transcript (${s.sttModel}, ${durationSec}s)")
-                    toast(ctx, tr("Nothing was recognized."))
-                    BubbleService.instance?.showIdle()
+                    Log.i(TAG, "empty transcript (${s.sttModel}, ${durationSec}s, ${samples.size} samples)")
+                    BubbleService.instance?.showEmptyTranscript()
                     pendingId?.let { PendingAudio.release(it) }
                     return@launch
                 }
@@ -241,18 +254,13 @@ object HeadlessDictation {
                 pendingId?.let { id -> withContext(Dispatchers.IO) { runCatching { PendingAudio.settle(ctx, id, text) } } }
             } catch (e: Exception) {
                 Log.e(TAG, "headless transcription failed; audio kept for retry", e)
-                // Say why: a silent return to idle looked like "nothing happened".
-                toast(ctx, e.message ?: e.javaClass.simpleName)
+                // Android 11+ drops background toasts; show on the bubble instead.
+                BubbleService.instance?.showTranscriptionFailed()
                 pendingId?.let { PendingAudio.release(it) }
-                BubbleService.instance?.showIdle()
             } finally {
                 active = false
             }
         }
-    }
-
-    private fun toast(ctx: Context, msg: String) {
-        Handler(Looper.getMainLooper()).post { android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show() }
     }
 
     private fun recordHistory(ctx: Context, pkg: String, label: String, durationSec: Int, before: String, after: String, s: Settings) {

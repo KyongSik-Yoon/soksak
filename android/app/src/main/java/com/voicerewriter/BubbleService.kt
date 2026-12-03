@@ -1312,6 +1312,30 @@ class BubbleService : Service() {
         }
     }
 
+    /** 전사 결과가 비었을 때 버블에 짧게 알린다(백그라운드 토스트는 Android 11+에서 무시됨). */
+    fun showEmptyTranscript() {
+        DictationStatus.phase.value = DictationStatus.Phase.IDLE
+        mainHandler.post {
+            recording = true
+            ensureVisible()
+            bubble?.pillLabel = "No text"
+            setState(BubbleView.State.COPIED)
+            hold(FALLBACK_HOLD_MS)
+        }
+    }
+
+    /** 전사 중 예외가 발생했을 때 버블에 짧게 알린다(오디오는 홈의 미완료에 남음). */
+    fun showTranscriptionFailed() {
+        DictationStatus.phase.value = DictationStatus.Phase.IDLE
+        mainHandler.post {
+            recording = true
+            ensureVisible()
+            bubble?.pillLabel = "Failed"
+            setState(BubbleView.State.COPIED)
+            hold(FALLBACK_HOLD_MS)
+        }
+    }
+
     /** "PC only" has no field on the phone to wait for, so the bubble is not gated on one. */
     private fun gateFor(s: Settings): Boolean =
         s.bubbleOnlyOnFields && PcLink.mode(s) != PcLink.PC_ONLY
