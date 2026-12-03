@@ -51,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +69,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,6 +86,7 @@ import com.voicerewriter.ui.Mulish
 import com.voicerewriter.ui.SoksakTheme
 import com.voicerewriter.ui.PlexMono
 import com.voicerewriter.ui.DuskBrush
+import com.voicerewriter.ui.trackedFor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -118,7 +121,9 @@ class HomeActivity : ComponentActivity() {
                 listOf("correction_corpus.jsonl", "app_tone.json").forEach {
                     runCatching { java.io.File(filesDir, it).delete() }
                 }
-                SettingsRepository(this@HomeActivity).get().hasCompletedOnboarding
+                val s = SettingsRepository(this@HomeActivity).get()
+                if (I18n.mode != s.uiLanguage) I18n.mode = s.uiLanguage
+                s.hasCompletedOnboarding
             }
             if (!done && !isFinishing) startActivity(OnboardingActivity.intent(this@HomeActivity))
         }
@@ -141,6 +146,7 @@ class HomeActivity : ComponentActivity() {
         val lifecycle = LocalLifecycleOwner.current.lifecycle
 
         var data by remember { mutableStateOf<HomeData?>(null) }
+        var korean by remember { mutableStateOf(I18n.korean) }
         var viewBefore by remember { mutableStateOf(setOf<String>()) }
         var teachOpen by remember { mutableStateOf<String?>(null) }
         var editOpen by remember { mutableStateOf<String?>(null) }
@@ -155,7 +161,12 @@ class HomeActivity : ComponentActivity() {
 
         fun reload() {
             scope.launch {
-                val d = withContext(Dispatchers.IO) { loadHome(ctx) }
+                val (isKo, d) = withContext(Dispatchers.IO) {
+                    val savedLang = settingsRepo.get().uiLanguage
+                    if (I18n.mode != savedLang) I18n.mode = savedLang
+                    I18n.korean to loadHome(ctx)
+                }
+                korean = isKo
                 data = d
             }
         }
@@ -201,6 +212,7 @@ class HomeActivity : ComponentActivity() {
                     var barPx by remember { mutableStateOf(0) }
                     val density = LocalDensity.current
                     val listImePad = with(density) { (WindowInsets.ime.getBottom(density) - barPx).coerceAtLeast(0).toDp() }
+                    key(korean) {
                     Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                     if (settingsShown) {
                         Box(Modifier.fillMaxSize().graphicsLayer { translationX = (1 - shift.value) * size.width }) {
@@ -235,14 +247,14 @@ class HomeActivity : ComponentActivity() {
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    "Unfinished",
+                                    tr("Unfinished"),
                                     style = MaterialTheme.typography.titleLarge,
                                     color = MaterialTheme.colorScheme.onBackground,
                                     modifier = Modifier.weight(1f),
                                 )
                                 if (d.unfinished.size > UNFINISHED_PREVIEW) {
                                     ActionText(
-                                        if (showAllUnfinished) "Show fewer" else "See all ${d.unfinished.size}",
+                                        if (showAllUnfinished) tr("Show fewer") else trf("See all %s", d.unfinished.size),
                                         onClick = { showAllUnfinished = !showAllUnfinished },
                                         color = MaterialTheme.colorScheme.primary,
                                     )
@@ -252,9 +264,9 @@ class HomeActivity : ComponentActivity() {
                             // same sentence every time, and repeating it was most of each card's height.
                             Text(
                                 if (d.unfinished.size == 1)
-                                    "This didn't finish transcribing. The audio is still on this device."
+                                    tr("This didn't finish transcribing. The audio is still on this device.")
                                 else
-                                    "These didn't finish transcribing. The audio is still on this device.",
+                                    tr("These didn't finish transcribing. The audio is still on this device."),
                                 fontFamily = Mulish, fontSize = 12.5.sp, lineHeight = 18.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(bottom = 10.dp),
@@ -267,7 +279,7 @@ class HomeActivity : ComponentActivity() {
                                     onDelete = {
                                         scope.launch {
                                             withContext(Dispatchers.IO) { PendingAudio.discard(ctx, rec.id) }
-                                            reload(); showToast("Recording deleted")
+                                            reload(); showToast(tr("Recording deleted"))
                                         }
                                     },
                                 )
@@ -277,7 +289,7 @@ class HomeActivity : ComponentActivity() {
                         }
 
                         Text(
-                            "Recent",
+                            tr("Recent"),
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onBackground,
                             modifier = Modifier.padding(top = 26.dp, bottom = 12.dp),
@@ -300,7 +312,7 @@ class HomeActivity : ComponentActivity() {
                                         },
                                         onCopy = {
                                             val txt = if (viewBefore.contains(e.id)) e.before else e.after
-                                            copyToClipboard(txt); showToast("Copied to clipboard")
+                                            copyToClipboard(txt); showToast(tr("Copied to clipboard"))
                                         },
                                         onEdit = {
                                             editOpen = if (editOpen == e.id) null else e.id
@@ -317,7 +329,7 @@ class HomeActivity : ComponentActivity() {
                                                         runCatching { repo.learnFromEdit(old, newText) }
                                                     }
                                                     editOpen = null
-                                                    reload(); showToast("Saved & learned")
+                                                    reload(); showToast(tr("Saved & learned"))
                                                 }
                                             } else {
                                                 editOpen = null
@@ -333,7 +345,7 @@ class HomeActivity : ComponentActivity() {
                                                 withContext(Dispatchers.IO) { DictationHistory.delete(ctx, e.id) }
                                                 if (teachOpen == e.id) teachOpen = null
                                                 if (editOpen == e.id) editOpen = null
-                                                reload(); showToast("Dictation deleted")
+                                                reload(); showToast(tr("Dictation deleted"))
                                             }
                                         },
                                         onSaveTeach = { pairs ->
@@ -345,7 +357,7 @@ class HomeActivity : ComponentActivity() {
                                                         val repo = VocabRepository(ctx)
                                                         valid.forEach { (from, to) -> runCatching { repo.learnAlias(from, to) } }
                                                     }
-                                                    showToast(if (valid.size == 1) "Correction saved" else "${valid.size} corrections saved")
+                                                    showToast(if (valid.size == 1) tr("Correction saved") else trf("%s corrections saved", valid.size))
                                                 }
                                                 teachOpen = null
                                             }
@@ -363,6 +375,7 @@ class HomeActivity : ComponentActivity() {
 
                     Box(Modifier.onSizeChanged { barPx = it.height }) {
                         AppBottomBar(tab, onHome = ::goHome, onTalk = { AppNav.talk(this@HomeActivity) }, onSettings = { tab = AppTab.SETTINGS })
+                    }
                     }
                 }
 
@@ -405,7 +418,7 @@ class HomeActivity : ComponentActivity() {
                     modifier = Modifier.size(28.dp),
                 )
                 Text(
-                    "Soksak",
+                    tr("Soksak"),
                     fontFamily = Mulish,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 19.sp,
@@ -415,7 +428,7 @@ class HomeActivity : ComponentActivity() {
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 Box(Modifier.size(11.dp).clip(CircleShape).background(DuskBrush))
-                Eyebrow("Ready")
+                Eyebrow(tr("Ready"))
             }
         }
     }
@@ -430,18 +443,18 @@ class HomeActivity : ComponentActivity() {
         ) {
             Column(Modifier.padding(20.dp, 22.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-                    StatCell("Words", formatWordCount(stats?.totalWords ?: 0L), Modifier.weight(1f))
+                    StatCell(tr("Words"), formatWordCount(stats?.totalWords ?: 0L), Modifier.weight(1f))
                     StatDivider()
-                    StatCell("Saved", formatSaved(stats?.timeSavedMinutes ?: 0.0), Modifier.weight(1f))
+                    StatCell(tr("Saved"), formatSaved(stats?.timeSavedMinutes ?: 0.0), Modifier.weight(1f))
                     StatDivider()
-                    StatCell("Streak", (stats?.streakDays ?: 0).toString(), Modifier.weight(1f))
+                    StatCell(tr("Streak"), (stats?.streakDays ?: 0).toString(), Modifier.weight(1f))
                 }
                 Spacer(Modifier.height(16.dp))
                 Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)))
                 Spacer(Modifier.height(15.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                    StatChip("Accept", rateLabel(stats?.acceptRate ?: -1))
-                    StatChip("On-device", rateLabel(stats?.onDeviceRate ?: -1))
+                    StatChip(tr("Accept"), rateLabel(stats?.acceptRate ?: -1))
+                    StatChip(tr("On-device"), rateLabel(stats?.onDeviceRate ?: -1))
                 }
             }
         }
@@ -548,8 +561,8 @@ class HomeActivity : ComponentActivity() {
                 // meta chips
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     MetaChip(durationLabel(entry.durationSec))
-                    MetaChip("${entry.words} words")
-                    if (entry.onDevice) MetaChip("on-device", dot = true)
+                    MetaChip(trf("%s words", entry.words))
+                    if (entry.onDevice) MetaChip(tr("on-device"), dot = true)
                 }
 
                 // text (before / after) — or the inline editor when editing
@@ -584,10 +597,10 @@ class HomeActivity : ComponentActivity() {
                     ) {
                         if (changed) BeforeAfterToggle(showBefore, onToggleBefore) else Spacer(Modifier.width(1.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            ActionText("Edit", onClick = onEdit)
-                            ActionText("Copy", onClick = onCopy)
-                            ActionText("Teach", onClick = onTeach)
-                            ActionText("Delete", onClick = onDelete, color = MaterialTheme.colorScheme.error)
+                            ActionText(tr("Edit"), onClick = onEdit)
+                            ActionText(tr("Copy"), onClick = onCopy)
+                            ActionText(tr("Teach"), onClick = onTeach)
+                            ActionText(tr("Delete"), onClick = onDelete, color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
@@ -616,25 +629,25 @@ class HomeActivity : ComponentActivity() {
             ) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        rec.appLabel.ifBlank { "Dictation" },
+                        rec.appLabel.ifBlank { tr("Dictation") },
                         fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        "${durationLabel(rec.durationSec)} · ${clockTime(rec.timestamp)} · audio saved",
+                        "${durationLabel(rec.durationSec)} · ${clockTime(rec.timestamp)} · ${tr("audio saved")}",
                         fontFamily = PlexMono, fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
-                ActionText("Delete", onClick = onDelete, color = MaterialTheme.colorScheme.error)
+                ActionText(tr("Delete"), onClick = onDelete, color = MaterialTheme.colorScheme.error)
                 Spacer(Modifier.width(6.dp))
                 Box(
                     Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.primary)
                         .clickable(onClick = onRetry).padding(16.dp, 8.dp),
                 ) {
-                    Text("Retry", fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                    Text(tr("Retry"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onPrimary)
                 }
             }
@@ -646,8 +659,8 @@ class HomeActivity : ComponentActivity() {
         Row(
             Modifier.clip(RoundedCornerShape(9.dp)).background(MaterialTheme.colorScheme.surfaceVariant).padding(3.dp),
         ) {
-            SegItem("Before", selected = showBefore) { onToggle(true) }
-            SegItem("After", selected = !showBefore) { onToggle(false) }
+            SegItem(tr("Before"), selected = showBefore) { onToggle(true) }
+            SegItem(tr("After"), selected = !showBefore) { onToggle(false) }
         }
     }
 
@@ -697,21 +710,21 @@ class HomeActivity : ComponentActivity() {
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
-                Eyebrow(if (pairs.size > 1) "Teach corrections" else "Teach a correction", size = 10f, tracking = 0.1)
+                Eyebrow(tr(if (pairs.size > 1) "Teach corrections" else "Teach a correction"), size = 10f, tracking = 0.1)
                 pairs.forEachIndexed { i, (from, to) ->
                     if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)))
-                    TeachField("When I say", from, { setFrom(i, it) }, "distil")
+                    TeachField(tr("When I say"), from, { setFrom(i, it) }, "distil")
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(Modifier.weight(1f)) { TeachField("Write", to, { setTo(i, it) }, "DistilWhisper") }
+                        Box(Modifier.weight(1f)) { TeachField(tr("Write"), to, { setTo(i, it) }, "DistilWhisper") }
                         if (pairs.size > 1) {
-                            Text("Remove", fontFamily = Mulish, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Text(tr("Remove"), fontFamily = Mulish, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.clip(RoundedCornerShape(8.dp))
                                     .clickable { pairs = pairs.filterIndexed { idx, _ -> idx != i }.ifEmpty { listOf("" to "") } }
                                     .padding(8.dp, 18.dp))
                         }
                     }
                 }
-                Text("+ Add another", fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
+                Text(tr("+ Add another"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { pairs = pairs + ("" to "") }.padding(6.dp, 4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -719,10 +732,10 @@ class HomeActivity : ComponentActivity() {
                         Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.primary)
                             .clickable { onSave(pairs) }.padding(18.dp, 9.dp),
                     ) {
-                        Text("Save", fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                        Text(tr("Save"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onPrimary)
                     }
-                    Text("Cancel", fontFamily = Mulish, fontWeight = FontWeight.Medium, fontSize = 13.sp,
+                    Text(tr("Cancel"), fontFamily = Mulish, fontWeight = FontWeight.Medium, fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.clip(RoundedCornerShape(20.dp)).clickable(onClick = onCancel).padding(14.dp, 9.dp))
                 }
@@ -762,7 +775,7 @@ class HomeActivity : ComponentActivity() {
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
-                Eyebrow(if (fullText) "Edit full text" else "Tap a word to fix it", size = 10f, tracking = 0.1)
+                Eyebrow(tr(if (fullText) "Edit full text" else "Tap a word to fix it"), size = 10f, tracking = 0.1)
 
                 if (fullText) {
                     Surface(
@@ -825,7 +838,7 @@ class HomeActivity : ComponentActivity() {
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.bringIntoViewRequester(fixArea).onSizeChanged { fixSize = it },
                         ) {
-                            Text("Fix “$original”", fontFamily = Mulish, fontSize = 11.sp, color = cs.onSurfaceVariant)
+                            Text(trf("Fix “%s”", original), fontFamily = Mulish, fontSize = 11.sp, color = cs.onSurfaceVariant)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Surface(
                                     color = cs.surface, shape = RoundedCornerShape(8.dp),
@@ -844,7 +857,7 @@ class HomeActivity : ComponentActivity() {
                                     }
                                 }
                                 Text(
-                                    "Set", fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = cs.primary,
+                                    tr("Set"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = cs.primary,
                                     modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
                                         val i = editIdx
                                         val m = i?.let { tokens.getOrNull(it) }
@@ -857,7 +870,7 @@ class HomeActivity : ComponentActivity() {
                                     }.padding(10.dp, 8.dp),
                                 )
                                 Text(
-                                    "Cancel", fontFamily = Mulish, fontSize = 13.sp, color = cs.onSurfaceVariant,
+                                    tr("Cancel"), fontFamily = Mulish, fontSize = 13.sp, color = cs.onSurfaceVariant,
                                     modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { editIdx = null }.padding(8.dp, 8.dp),
                                 )
                             }
@@ -866,7 +879,7 @@ class HomeActivity : ComponentActivity() {
                 }
 
                 Text(
-                    if (fullText) "Fix words" else "Edit full text",
+                    tr(if (fullText) "Fix words" else "Edit full text"),
                     fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = cs.primary,
                     modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { fullText = !fullText; editIdx = null }.padding(6.dp, 4.dp),
                 )
@@ -876,10 +889,10 @@ class HomeActivity : ComponentActivity() {
                         Modifier.clip(RoundedCornerShape(20.dp)).background(cs.primary)
                             .clickable { onSave(working, pairs.toList()) }.padding(18.dp, 9.dp),
                     ) {
-                        Text("Save", fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = cs.onPrimary)
+                        Text(tr("Save"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = cs.onPrimary)
                     }
                     Text(
-                        "Cancel", fontFamily = Mulish, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = cs.onSurfaceVariant,
+                        tr("Cancel"), fontFamily = Mulish, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = cs.onSurfaceVariant,
                         modifier = Modifier.clip(RoundedCornerShape(20.dp)).clickable(onClick = onCancel).padding(14.dp, 9.dp),
                     )
                 }
@@ -942,9 +955,9 @@ class HomeActivity : ComponentActivity() {
                     Icon(painterResource(R.drawable.ic_mark), null, tint = MarkLight, modifier = Modifier.size(26.dp))
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("History is off", fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                    Text(tr("History is off"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                         color = MaterialTheme.colorScheme.onSurface)
-                    Text("Nothing is saved to disk. Tap to turn it on in Settings.",
+                    Text(tr("Nothing is saved to disk. Tap to turn it on in Settings."),
                         fontFamily = Mulish, fontSize = 12.5.sp, lineHeight = 18.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -962,9 +975,9 @@ class HomeActivity : ComponentActivity() {
         ) {
             Column(Modifier.fillMaxWidth().padding(36.dp), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("No history yet", fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                Text(tr("No history yet"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                     color = MaterialTheme.colorScheme.onSurface)
-                Text("Your dictations will appear here.", fontFamily = Mulish, fontSize = 13.sp,
+                Text(tr("Your dictations will appear here."), fontFamily = Mulish, fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -974,9 +987,7 @@ class HomeActivity : ComponentActivity() {
     private fun Eyebrow(text: String, size: Float = 11f, tracking: Double = 0.1) {
         Text(
             text.uppercase(),
-            fontFamily = PlexMono,
-            fontSize = size.sp,
-            letterSpacing = tracking.em,
+            style = TextStyle(fontFamily = PlexMono, fontSize = size.sp, letterSpacing = tracking.em).trackedFor(text),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -1028,23 +1039,30 @@ class HomeActivity : ComponentActivity() {
         return if (minutes >= 60) "%.1fh".format(minutes / 60.0) else "${minutes.toInt()}m"
     }
 
-    private fun rateLabel(pct: Int): String = if (pct < 0) "n/a" else "$pct%"
+    private fun rateLabel(pct: Int): String = if (pct < 0) tr("n/a") else "$pct%"
 
     private fun durationLabel(sec: Int): String = "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
 
-    private fun clockTime(ts: Long): String = SimpleDateFormat("h:mm a", Locale.US).format(Date(ts))
+    private fun clockTime(ts: Long): String = formatHomeClockTime(ts)
 
-    private fun dayLabel(ts: Long): String {
-        val now = Calendar.getInstance()
-        val then = Calendar.getInstance().apply { timeInMillis = ts }
-        fun ymd(c: Calendar) = c.get(Calendar.YEAR) * 1000 + c.get(Calendar.DAY_OF_YEAR)
-        val diff = ymd(now) - ymd(then)
-        return when {
-            diff == 0 -> "Today"
-            diff == 1 -> "Yesterday"
-            diff in 2..6 -> SimpleDateFormat("EEEE", Locale.US).format(Date(ts))
-            else -> SimpleDateFormat("EEEE · MMM d", Locale.US).format(Date(ts))
-        }
+    private fun dayLabel(ts: Long): String = formatHomeDayLabel(ts)
+}
+
+internal fun formatHomeClockTime(ts: Long): String =
+    if (I18n.korean) SimpleDateFormat("a h:mm", Locale.KOREAN).format(Date(ts))
+    else SimpleDateFormat("h:mm a", Locale.US).format(Date(ts))
+
+internal fun formatHomeDayLabel(ts: Long, nowMs: Long = System.currentTimeMillis()): String {
+    val now = Calendar.getInstance().apply { timeInMillis = nowMs }
+    val then = Calendar.getInstance().apply { timeInMillis = ts }
+    fun ymd(c: Calendar) = c.get(Calendar.YEAR) * 1000 + c.get(Calendar.DAY_OF_YEAR)
+    val diff = ymd(now) - ymd(then)
+    return when {
+        diff == 0 -> tr("Today")
+        diff == 1 -> tr("Yesterday")
+        diff in 2..6 -> SimpleDateFormat("EEEE", if (I18n.korean) Locale.KOREAN else Locale.US).format(Date(ts))
+        else -> if (I18n.korean) SimpleDateFormat("M월 d일 · EEEE", Locale.KOREAN).format(Date(ts))
+                else SimpleDateFormat("EEEE · MMM d", Locale.US).format(Date(ts))
     }
 }
 

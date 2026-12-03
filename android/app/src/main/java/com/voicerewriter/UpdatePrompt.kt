@@ -104,10 +104,10 @@ fun UpdatePrompt() {
 
     AlertDialog(
         onDismissRequest = { if (!busy) later() },
-        title = { Text("Update available · build ${r.run}") },
+        title = { Text(trf("Update available · build %s", r.run)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(r.notes.ifBlank { "A new build of Soksak is ready." }, style = MaterialTheme.typography.bodyMedium)
+                Text(r.notes.ifBlank { tr("A new build of Soksak is ready.") }, style = MaterialTheme.typography.bodyMedium)
                 val modeLine = if (r.canApplyCodePatch) {
                     val sz = AppUpdater.formatSize(r.patch?.gzSize ?: r.compatiblePatch?.gzSize ?: 0L)
                     if (sz.isNotEmpty()) trf("Quick code patch (%s · restarts app)", sz) else tr("Quick code patch (restarts app)")
@@ -124,7 +124,7 @@ fun UpdatePrompt() {
         confirmButton = {
             TextButton(enabled = !busy, onClick = {
                 if (!AppUpdater.canInstall(context, r)) {
-                    message = "Allow Soksak to install updates, then come back and tap Update."
+                    message = tr("Allow Soksak to install updates, then come back and tap Update.")
                     context.startActivity(AppUpdater.installPermissionIntent(context))
                     return@TextButton
                 }
@@ -133,16 +133,16 @@ fun UpdatePrompt() {
                 scope.launch {
                     try {
                         AppUpdater.downloadAndInstall(context, r) { p -> progress = p }
-                        message = if (r.canApplyCodePatch) "Code patch applied. Restarting…" else "Installing… confirm if Android asks."
+                        message = if (r.canApplyCodePatch) tr("Code patch applied. Restarting…") else tr("Installing… confirm if Android asks.")
                     } catch (e: Exception) {
-                        message = e.message ?: "Update failed."
+                        message = e.message ?: tr("Update failed.")
                     } finally {
                         progress = null
                     }
                 }
             }) { Text(if (r.canApplyCodePatch) tr("Patch") else tr("Update")) }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = { later() }) { Text("Later") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = { later() }) { Text(tr("Later")) } },
     )
 }
 

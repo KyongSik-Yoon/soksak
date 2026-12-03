@@ -72,7 +72,7 @@ fun AppBottomBar(selected: AppTab, onHome: () -> Unit, onTalk: () -> Unit, onSet
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
             val home = selected == AppTab.HOME
-            NavItem(label = "Home", selected = home, onClick = { haptic(); if (!home) onHome() }) {
+            NavItem(label = tr("Home"), selected = home, onClick = { haptic(); if (!home) onHome() }) {
                 Icon(painterResource(R.drawable.ic_mark), null,
                     tint = if (home) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(24.dp))
@@ -87,11 +87,11 @@ fun AppBottomBar(selected: AppTab, onHome: () -> Unit, onTalk: () -> Unit, onSet
                     Icon(painterResource(R.drawable.ic_mark), null, tint = MarkLight,
                         modifier = Modifier.size(30.dp))
                 }
-                Text("Talk", fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
+                Text(tr("Talk"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.offset(y = (-12).dp))
             }
             val settings = selected == AppTab.SETTINGS
-            NavItem(label = "Settings", selected = settings, onClick = { haptic(); if (!settings) onSettings() }) {
+            NavItem(label = tr("Settings"), selected = settings, onClick = { haptic(); if (!settings) onSettings() }) {
                 Icon(painterResource(R.drawable.ic_settings_lines), null,
                     tint = if (settings) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(22.dp))

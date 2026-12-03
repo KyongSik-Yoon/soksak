@@ -3,9 +3,9 @@ package com.voicerewriter
 import java.util.Locale
 
 /**
- * Korean for the Settings screen. Strings stay written in English at the call site and are
- * looked up here by that English text, so code still reads as before and a missing entry just
- * shows English. Templates use plain `%s` (no positional args: `$` would be a Kotlin template).
+ * Korean UI translations. Strings stay written in English at the call site and are looked up
+ * here by that English text, so code still reads as before and a missing entry just shows
+ * English. Templates use plain `%s` (no positional args: `$` would be a Kotlin template).
  *
  * Language follows the phone unless Settings → General → Language pins one ([mode]).
  */
@@ -285,6 +285,67 @@ object I18n {
             "카페나 큰 TV처럼 내 말과 겹칠 때 NPU로 실시간 목소리를 분리해요(시끄러운 곳에서만 켜는 걸 권장). 버블 메뉴에서도 켜고 끌 수 있어요.",
         "Deep neural extraction when others talk over you at the same time (uses more CPU). You can also toggle it from the bubble menu." to
             "카페나 큰 TV처럼 내 말과 겹칠 때 실시간으로 목소리를 분리해요(CPU 사용 증가). 버블 메뉴에서도 켜고 끌 수 있어요.",
+
+        // Home & bottom nav
+        "Soksak" to "속삭",
+        "Ready" to "준비됨",
+        "Home" to "홈",
+        "Talk" to "말하기",
+        "Words" to "단어",
+        "Saved" to "절약 시간",
+        "Streak" to "연속 일수",
+        "Accept" to "채택",
+        "On-device" to "기기 내",
+        "on-device" to "기기 내",
+        "n/a" to "없음",
+        "Unfinished" to "미완료",
+        "Show fewer" to "접기",
+        "See all %s" to "전체 %s개 보기",
+        "This didn't finish transcribing. The audio is still on this device." to
+            "변환이 끝나지 않았어요. 녹음은 이 기기에 남아 있어요.",
+        "These didn't finish transcribing. The audio is still on this device." to
+            "변환이 끝나지 않은 녹음이 있어요. 이 기기에 남아 있어요.",
+        "Recording deleted" to "녹음을 삭제했어요",
+        "audio saved" to "녹음 보관됨",
+        "Retry" to "다시 시도",
+        "Recent" to "최근 기록",
+        "Today" to "오늘",
+        "Yesterday" to "어제",
+        "%s words" to "%s단어",
+        "Before" to "수정 전",
+        "After" to "수정 후",
+        "Edit" to "수정",
+        "Copy" to "복사",
+        "Teach" to "가르치기",
+        "Copied to clipboard" to "클립보드에 복사했어요",
+        "Saved & learned" to "저장하고 학습했어요",
+        "Dictation deleted" to "기록을 삭제했어요",
+        "Correction saved" to "교정을 저장했어요",
+        "%s corrections saved" to "교정 %s개를 저장했어요",
+        "Teach a correction" to "교정 가르치기",
+        "Teach corrections" to "교정 여러 개 가르치기",
+        "When I say" to "이렇게 말하면",
+        "Write" to "이렇게 쓰기",
+        "Remove" to "지우기",
+        "+ Add another" to "+ 하나 더 추가",
+        "Save" to "저장",
+        "Tap a word to fix it" to "고칠 단어를 탭하세요",
+        "Edit full text" to "전체 글 수정",
+        "Fix “%s”" to "“%s” 고치기",
+        "Set" to "적용",
+        "Fix words" to "단어별로 고치기",
+        "History is off" to "기록 보관이 꺼져 있어요",
+        "Nothing is saved to disk. Tap to turn it on in Settings." to
+            "기기에 저장되는 내용이 없어요. 탭해서 설정에서 켤 수 있어요.",
+        "No history yet" to "아직 기록이 없어요",
+        "Your dictations will appear here." to "받아쓴 내용이 여기에 표시돼요.",
+
+        // Update dialog
+        "Update available · build %s" to "업데이트 있음 · 빌드 %s",
+        "A new build of Soksak is ready." to "속삭 새 빌드가 준비되었어요.",
+        "Allow Soksak to install updates, then come back and tap Update." to
+            "속삭의 앱 설치를 허용한 뒤 돌아와 업데이트를 눌러 주세요.",
+        "Later" to "나중에",
     )
 }
 
