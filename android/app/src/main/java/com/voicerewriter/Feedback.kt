@@ -22,7 +22,10 @@ object Feedback {
      */
     fun diagnostics(context: Context): String {
         val version = try {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
+            val raw = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
+            val effective = com.voicerewriter.patch.CodePatchRuntime.effectiveVersionName(raw)
+            val patchRun = com.voicerewriter.patch.CodePatchRuntime.activeRun
+            if (patchRun > 0) "$effective (patch on $raw)" else effective
         } catch (_: Exception) {
             "unknown"
         }

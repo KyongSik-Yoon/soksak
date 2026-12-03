@@ -133,19 +133,21 @@ jobs:
 
       # Release, not debug: a debuggable build lets adb `run-as` read the app's private files.
       # Unsigned (app-release-unsigned.apk) on PRs without the secret; main always has it.
-      - name: Assemble release + run unit tests
+      - name: Assemble release + code patch + run unit tests
         working-directory: android
-        run: ./gradlew :app:assembleRelease :app:testReleaseUnitTest --no-daemon
+        run: ./gradlew :app:assembleRelease :app:packageCodePatch :app:testReleaseUnitTest --no-daemon
 
       - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
           name: soksak-release-apk
-          path: android/app/build/outputs/apk/release/*.apk
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/code-patch/release/*
 
-      # Each push to main becomes a GitHub Release carrying the bare APK (no zip), tagged
-      # build-<run>. Obtainium (or a browser) installs straight from it; only the newest
-      # five builds are kept. Model releases (model-*) are never touched.
+      # Each push to main becomes a GitHub Release carrying the bare APK (no zip) plus the signed
+      # Kotlin code patch (`soksak-patch-<run>.json` + `.dex.gz`), tagged build-<run>.
+      # Only the newest five builds are kept. Model releases (model-*) are never touched.
       - name: Publish build as release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
@@ -153,8 +155,10 @@ jobs:
         run: |
           TAG="build-${GITHUB_RUN_NUMBER}"
           APK="soksak-dev-${GITHUB_RUN_NUMBER}.apk"
+          PATCH_JSON="android/app/build/outputs/code-patch/release/soksak-patch-${GITHUB_RUN_NUMBER}.json"
+          PATCH_GZ="android/app/build/outputs/code-patch/release/soksak-patch-${GITHUB_RUN_NUMBER}.dex.gz"
           cp android/app/build/outputs/apk/release/app-release.apk "$APK"
-          gh release create "$TAG" "$APK" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          gh release create "$TAG" "$APK" "$PATCH_JSON" "$PATCH_GZ" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Dev build ${GITHUB_RUN_NUMBER}" \
             --notes "$(git log -1 --format=%s)"
           gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \

@@ -108,6 +108,14 @@ fun UpdatePrompt() {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(r.notes.ifBlank { "A new build of Soksak is ready." }, style = MaterialTheme.typography.bodyMedium)
+                val modeLine = if (r.canApplyCodePatch) {
+                    val sz = AppUpdater.formatSize(r.patch?.gzSize ?: r.compatiblePatch?.gzSize ?: 0L)
+                    if (sz.isNotEmpty()) trf("Quick code patch (%s · restarts app)", sz) else tr("Quick code patch (restarts app)")
+                } else {
+                    val sz = AppUpdater.formatSize(r.size)
+                    if (sz.isNotEmpty()) trf("Full app update (%s · Android installer)", sz) else tr("Full app update (Android installer)")
+                }
+                Text(modeLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 progress?.let { p -> LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth()) }
                 val installResult by AppUpdater.lastResult.collectAsState()
                 (installResult ?: message)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -115,7 +123,7 @@ fun UpdatePrompt() {
         },
         confirmButton = {
             TextButton(enabled = !busy, onClick = {
-                if (!AppUpdater.canInstall(context)) {
+                if (!AppUpdater.canInstall(context, r)) {
                     message = "Allow Soksak to install updates, then come back and tap Update."
                     context.startActivity(AppUpdater.installPermissionIntent(context))
                     return@TextButton
@@ -125,14 +133,14 @@ fun UpdatePrompt() {
                 scope.launch {
                     try {
                         AppUpdater.downloadAndInstall(context, r) { p -> progress = p }
-                        message = "Installing… confirm if Android asks."
+                        message = if (r.canApplyCodePatch) "Code patch applied. Restarting…" else "Installing… confirm if Android asks."
                     } catch (e: Exception) {
                         message = e.message ?: "Update failed."
                     } finally {
                         progress = null
                     }
                 }
-            }) { Text("Update") }
+            }) { Text(if (r.canApplyCodePatch) tr("Patch") else tr("Update")) }
         },
         dismissButton = { TextButton(enabled = !busy, onClick = { later() }) { Text("Later") } },
     )

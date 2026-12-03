@@ -1,4 +1,13 @@
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.Signature
+import java.util.Base64
+import java.util.zip.GZIPOutputStream
 import javax.inject.Inject
+import org.gradle.process.ExecOperations
 
 plugins {
     id("com.android.application")
@@ -137,9 +146,213 @@ val qnnNotice = tasks.register<QnnNoticeTask>("qnnNotice") {
     outputDir.set(layout.buildDirectory.dir("generated/qnnNotice"))
 }
 
+/**
+ * APK 고정 영역(매니페스트·리소스·에셋·네이티브·의존성·JNI·패치 부트스트랩)의 SHA-256 지문과
+ * 서명 인증서 공개키를 `com.voicerewriter.patch.PatchBase`로 생성한다.
+ * 순수 Kotlin 로직만 바뀐 빌드는 같은 지문을 유지해 동적 DEX 패치로 즉시 반영할 수 있다.
+ */
+abstract class GeneratePatchBaseTask : DefaultTask() {
+    @get:InputFiles abstract val baseFiles: ConfigurableFileCollection
+    @get:Input abstract val repoRootPath: Property<String>
+    @get:Input abstract val apkRun: Property<Int>
+    @get:Input @get:Optional abstract val keystorePath: Property<String>
+    @get:Input @get:Optional abstract val keystorePassword: Property<String>
+    @get:OutputDirectory abstract val outputJavaDir: DirectoryProperty
+    @get:OutputFile abstract val fingerprintFile: RegularFileProperty
+
+    @TaskAction fun generate() {
+        val root = File(repoRootPath.get()).canonicalFile
+        val digest = MessageDigest.getInstance("SHA-256")
+        val files = baseFiles.files.filter { it.isFile }.sortedBy { f ->
+            f.canonicalFile.relativeToOrSelf(root).path.replace(File.separatorChar, '/')
+        }
+        for (f in files) {
+            val rel = f.canonicalFile.relativeToOrSelf(root).path.replace(File.separatorChar, '/')
+            digest.update(rel.toByteArray(StandardCharsets.UTF_8))
+            digest.update(0)
+            digest.update(f.readBytes())
+            digest.update(0)
+        }
+        val fp = digest.digest().joinToString("") { "%02x".format(it) }
+
+        var pubKeyB64 = ""
+        var pubKeyAlg = ""
+        val ksPath = keystorePath.orNull
+        val ksPass = keystorePassword.orNull
+        if (!ksPath.isNullOrBlank() && File(ksPath).isFile && ksPass != null) {
+            val ks = KeyStore.getInstance(File(ksPath), ksPass.toCharArray())
+            val cert = ks.getCertificate("soksak")
+                ?: error("Keystore $ksPath has no 'soksak' certificate")
+            pubKeyB64 = Base64.getEncoder().encodeToString(cert.publicKey.encoded)
+            pubKeyAlg = cert.publicKey.algorithm
+        }
+
+        val outFile = outputJavaDir.file("com/voicerewriter/patch/PatchBase.java").get().asFile
+        outFile.parentFile.mkdirs()
+        outFile.writeText(
+            """
+            package com.voicerewriter.patch;
+
+            public final class PatchBase {
+                public static final String FINGERPRINT = "$fp";
+                public static final int APK_RUN = ${apkRun.get()};
+                public static final String SIGNING_PUBLIC_KEY_BASE64 = "$pubKeyB64";
+                public static final String SIGNING_KEY_ALGORITHM = "$pubKeyAlg";
+                private PatchBase() {}
+            }
+            """.trimIndent() + "\n"
+        )
+
+        val fpFile = fingerprintFile.get().asFile
+        fpFile.parentFile.mkdirs()
+        fpFile.writeText(fp)
+    }
+}
+
+/**
+ * Release 빌드의 `com.voicerewriter.*` 앱 코드 DEX만 묶어(부트스트랩·R 제외) 단일 `patch.dex.gz`와
+ * 서명된 메타데이터(`soksak-patch-<run>.json`)를 생성한다.
+ */
+abstract class PackageCodePatchTask : DefaultTask() {
+    @get:InputDirectory abstract val projectDexDir: DirectoryProperty
+    @get:InputFile abstract val fingerprintFile: RegularFileProperty
+    @get:Input abstract val sdkDirPath: Property<String>
+    @get:Input abstract val buildToolsVersion: Property<String>
+    @get:Input abstract val runNumber: Property<Int>
+    @get:Input @get:Optional abstract val keystorePath: Property<String>
+    @get:Input @get:Optional abstract val keystorePassword: Property<String>
+    @get:OutputDirectory abstract val outputDir: DirectoryProperty
+    @get:Inject abstract val execOps: ExecOperations
+
+    @TaskAction fun pack() {
+        val dexRoot = projectDexDir.get().asFile
+        check(dexRoot.isDirectory) { "Missing project dex dir: $dexRoot (run :app:assembleRelease first)" }
+        val inputs = dexRoot.walkTopDown()
+            .filter { it.isFile && it.extension == "dex" }
+            .filter { f ->
+                val rel = f.relativeTo(dexRoot).path.replace(File.separatorChar, '/')
+                !rel.startsWith("patch/") &&
+                    f.name != "R.dex" &&
+                    !f.name.startsWith("R$") &&
+                    f.name != "BuildConfig.dex"
+            }
+            .sortedBy { it.relativeTo(dexRoot).path }
+            .toList()
+        check(inputs.isNotEmpty()) { "No patchable .dex inputs found under $dexRoot" }
+
+        val btRoot = File(sdkDirPath.get(), "build-tools")
+        val d8 = listOf(File(btRoot, "${buildToolsVersion.get()}/d8"))
+            .plus(btRoot.listFiles()?.sortedByDescending { it.name }?.map { File(it, "d8") }.orEmpty())
+            .firstOrNull { it.isFile && it.canExecute() }
+            ?: error("Android SDK d8 not found under $btRoot")
+
+        val outRoot = outputDir.get().asFile.apply { mkdirs() }
+        val tmpOut = File(outRoot, ".tmp-d8").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        execOps.exec {
+            commandLine(
+                listOf(d8.absolutePath, "--release", "--min-api", "24", "--output", tmpOut.absolutePath) +
+                    inputs.map { it.absolutePath }
+            )
+        }
+        val mergedDex = File(tmpOut, "classes.dex")
+        check(mergedDex.isFile) { "d8 did not produce classes.dex" }
+        check(!File(tmpOut, "classes2.dex").exists()) { "Code patch exceeded single DEX limit" }
+
+        val dexBytes = mergedDex.readBytes()
+        tmpOut.deleteRecursively()
+
+        val run = runNumber.get()
+        val fp = fingerprintFile.get().asFile.readText().trim()
+        val dexSha = MessageDigest.getInstance("SHA-256").digest(dexBytes)
+            .joinToString("") { "%02x".format(it) }
+
+        var sigB64 = ""
+        val ksPath = keystorePath.orNull
+        val ksPass = keystorePassword.orNull
+        if (!ksPath.isNullOrBlank() && File(ksPath).isFile && ksPass != null) {
+            val ks = KeyStore.getInstance(File(ksPath), ksPass.toCharArray())
+            val key = ks.getKey("soksak", ksPass.toCharArray()) as? PrivateKey
+                ?: error("Keystore $ksPath has no 'soksak' private key")
+            val alg = when (key.algorithm.uppercase()) {
+                "RSA" -> "SHA256withRSA"
+                "EC", "ECDSA" -> "SHA256withECDSA"
+                "ED25519", "EDDSA" -> "Ed25519"
+                "DSA" -> "SHA256withDSA"
+                else -> error("Unsupported signing key algorithm: ${key.algorithm}")
+            }
+            val payload = "soksak-code-patch-v1\nbase=$fp\nrun=$run\nsha256=$dexSha\n"
+                .toByteArray(StandardCharsets.UTF_8)
+            val signer = Signature.getInstance(alg)
+            signer.initSign(key)
+            signer.update(payload)
+            sigB64 = Base64.getEncoder().encodeToString(signer.sign())
+        }
+
+        val gzFile = File(outRoot, "soksak-patch-$run.dex.gz")
+        GZIPOutputStream(gzFile.outputStream()).use { it.write(dexBytes) }
+
+        val manifestFile = File(outRoot, "soksak-patch-$run.json")
+        manifestFile.writeText(
+            """
+            {
+              "format": 1,
+              "run": $run,
+              "versionCode": ${1000 + run},
+              "baseFingerprint": "$fp",
+              "dexSha256": "$dexSha",
+              "dexSize": ${dexBytes.size},
+              "gzSize": ${gzFile.length()},
+              "signature": "$sigB64"
+            }
+            """.trimIndent() + "\n"
+        )
+        logger.lifecycle("Code patch built: ${gzFile.name} (${gzFile.length() / 1024} KB gz / ${dexBytes.size / 1024} KB dex, signed=${sigB64.isNotEmpty()})")
+    }
+}
+
+val patchCiRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+val repoRootDir = rootProject.projectDir.parentFile
+
+val generatePatchBase = tasks.register<GeneratePatchBaseTask>("generatePatchBase") {
+    repoRootPath.set(repoRootDir.absolutePath)
+    apkRun.set(patchCiRun)
+    keystorePath.set(providers.environmentVariable("SOKSAK_KEYSTORE_FILE"))
+    keystorePassword.set(providers.environmentVariable("SOKSAK_KEYSTORE_PASSWORD"))
+    outputJavaDir.set(layout.buildDirectory.dir("generated/patchBase/java"))
+    fingerprintFile.set(layout.buildDirectory.file("generated/patchBase/fingerprint.txt"))
+    baseFiles.from(
+        file("src/main/AndroidManifest.xml"),
+        file("build.gradle.kts"),
+        fileTree("src/main/res"),
+        fileTree("src/main/assets"),
+        fileTree("src/main/cpp"),
+        fileTree("src/main/java/com/voicerewriter/patch"),
+        fileTree("src/main/java/com/k2fsa"),
+        fileTree("../lib/src"),
+        file("../lib/build.gradle.kts"),
+        File(repoRootDir, ".github/patches/sherpa-qnn.patch").takeIf { it.isFile },
+    )
+}
+
+tasks.register<PackageCodePatchTask>("packageCodePatch") {
+    dependsOn("dexBuilderRelease", generatePatchBase)
+    projectDexDir.set(layout.buildDirectory.dir("intermediates/project_dex_archive/release/dexBuilderRelease/out/com/voicerewriter"))
+    fingerprintFile.set(generatePatchBase.flatMap { it.fingerprintFile })
+    sdkDirPath.set(androidComponents.sdkComponents.sdkDirectory.map { it.asFile.absolutePath })
+    buildToolsVersion.set(android.buildToolsVersion)
+    runNumber.set(patchCiRun)
+    keystorePath.set(providers.environmentVariable("SOKSAK_KEYSTORE_FILE"))
+    keystorePassword.set(providers.environmentVariable("SOKSAK_KEYSTORE_PASSWORD"))
+    outputDir.set(layout.buildDirectory.dir("outputs/code-patch/release"))
+}
+
 androidComponents {
     onVariants { variant ->
         variant.sources.assets?.addGeneratedSourceDirectory(qnnNotice, QnnNoticeTask::outputDir)
+        variant.sources.java?.addGeneratedSourceDirectory(generatePatchBase, GeneratePatchBaseTask::outputJavaDir)
     }
 }
 

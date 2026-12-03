@@ -15,15 +15,36 @@ object VoxLockQnn {
     const val FIXED_FRAMES = 25
     const val FIXED_SEG_LEN = (FIXED_FRAMES - 1) * VoxLockEngine.HOP + VoxLockEngine.NFFT // 3584
 
-    val isAvailable: Boolean by lazy {
-        try {
-            System.loadLibrary("voxlock_qnn")
-            true
-        } catch (t: Throwable) {
-            Log.i(TAG, "libvoxlock_qnn unavailable, using CPU fallback: ${t.message}")
-            false
+    @Volatile private var loaded = false
+
+    private fun ensureLoaded(nativeLibDir: String? = null): Boolean {
+        if (loaded) return true
+        synchronized(this) {
+            if (loaded) return true
+            try {
+                System.loadLibrary("voxlock_qnn")
+                loaded = true
+                return true
+            } catch (t: Throwable) {
+                if (!nativeLibDir.isNullOrBlank()) {
+                    val direct = File(nativeLibDir, "libvoxlock_qnn.so")
+                    if (direct.isFile) {
+                        try {
+                            System.load(direct.absolutePath)
+                            loaded = true
+                            return true
+                        } catch (t2: Throwable) {
+                            Log.i(TAG, "libvoxlock_qnn direct load failed: ${t2.message}")
+                        }
+                    }
+                }
+                Log.i(TAG, "libvoxlock_qnn unavailable, using CPU fallback: ${t.message}")
+                return false
+            }
         }
     }
+
+    val isAvailable: Boolean get() = ensureLoaded()
 
     /** 프로세스 크래시 등으로 `.npu-loading`/`.npu-failed`가 남았을 때 사용자 수동 토글 시 초기화한다. */
     fun resetGuard(modelsDir: File) {
@@ -33,7 +54,8 @@ object VoxLockQnn {
     }
 
     fun open(context: Context, binFile: File): Model? {
-        if (!isAvailable || !binFile.isFile || binFile.length() == 0L) return null
+        val nativeLibDir = context.applicationInfo.nativeLibraryDir
+        if (!ensureLoaded(nativeLibDir) || !binFile.isFile || binFile.length() == 0L) return null
         val parent = binFile.parentFile ?: return null
         val guardDir = File(parent, "qnn-guard").apply { mkdirs() }
         val guard = NpuLoadGuard(guardDir, AppUpdater.installedVersionCode(context))
@@ -44,7 +66,6 @@ object VoxLockQnn {
             return null
         }
 
-        val nativeLibDir = context.applicationInfo.nativeLibraryDir
         runCatching { OfflineRecognizer.prependAdspLibraryPath(nativeLibDir) }
         runCatching { nativePrependAdspPath(nativeLibDir) }
 

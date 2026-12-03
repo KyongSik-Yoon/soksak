@@ -404,7 +404,7 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
     }
 
     fun installUpdate(r: AppUpdater.Release) {
-        if (!AppUpdater.canInstall(context)) {
+        if (!AppUpdater.canInstall(context, r)) {
             updateStatus = tr("Allow Soksak to install updates, then tap Update again.")
             context.startActivity(AppUpdater.installPermissionIntent(context))
             return
@@ -413,7 +413,8 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
         launch {
             try {
                 AppUpdater.downloadAndInstall(context, r) { p -> updateProgress = p }
-                updateStatus = tr("Installing… confirm if Android asks.")
+                updateStatus = if (r.canApplyCodePatch) tr("Code patch applied. Restarting…")
+                else tr("Installing… confirm if Android asks.")
             } catch (e: Exception) {
                 updateStatus = e.message ?: tr("Update failed.")
             } finally {
@@ -1172,13 +1173,45 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                             val avail = latestBuild
                             when {
                                 updateProgress != null -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.5.dp)
-                                avail != null -> PillButton(tr("Update")) { installUpdate(avail) }
+                                avail != null -> PillButton(if (avail.canApplyCodePatch) tr("Patch") else tr("Update")) { installUpdate(avail) }
                                 else -> PillOutline(tr("Check")) { checkUpdate() }
                             }
+                        }
+                        latestBuild?.let { avail ->
+                            val modeHint = if (avail.canApplyCodePatch) {
+                                val sz = AppUpdater.formatSize(avail.patch?.gzSize ?: avail.compatiblePatch?.gzSize ?: 0L)
+                                if (sz.isNotEmpty()) trf("Quick code patch (%s · restarts app)", sz) else tr("Quick code patch (restarts app)")
+                            } else {
+                                val sz = AppUpdater.formatSize(avail.size)
+                                if (sz.isNotEmpty()) trf("Full app update (%s · Android installer)", sz) else tr("Full app update (Android installer)")
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text(modeHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         updateProgress?.let { p ->
                             Spacer(Modifier.height(10.dp))
                             LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    val activePatch = com.voicerewriter.patch.CodePatchRuntime.activeRun
+                    val rolledBack = com.voicerewriter.patch.CodePatchRuntime.rolledBackRun
+                    if (activePatch > 0) {
+                        Divider()
+                        val baseRun = com.voicerewriter.patch.CodePatchRuntime.apkRun
+                        val sub = if (baseRun > 0) trf("Base APK: build %s · Tap to revert to base APK", baseRun)
+                        else tr("Tap to revert to base APK")
+                        NavRow(trf("Code patch active (build %s)", activePatch), sub) {
+                            com.voicerewriter.patch.CodePatchRuntime.clearPatch(context)
+                            com.voicerewriter.patch.CodePatchRuntime.restartApp(context)
+                        }
+                    } else if (rolledBack > 0) {
+                        Divider()
+                        Padded {
+                            Text(
+                                trf("Code patch build %s rolled back after a startup crash.", rolledBack),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
                     }
                 }
@@ -1642,7 +1675,8 @@ private fun prettyVersion(raw: String): String =
     Regex("""^(.+)-dev\.(\d+)$""").find(raw)?.let { "${it.groupValues[1]} · build ${it.groupValues[2]}" } ?: raw
 
 private fun appVersion(context: Context): String = try {
-    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
+    val raw = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
+    com.voicerewriter.patch.CodePatchRuntime.effectiveVersionName(raw)
 } catch (_: Exception) {
     // Can only really happen if the package is being replaced out from under us.
     "unknown"

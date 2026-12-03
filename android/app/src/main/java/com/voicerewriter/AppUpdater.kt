@@ -5,23 +5,26 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings as AndroidSettings
+import com.voicerewriter.patch.CodePatchRuntime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 
 /**
  * In-app updates for this personal fork. CI publishes every main build as a GitHub Release
- * `build-<run>` carrying the APK, and stamps the APK with versionCode `1000 + run`. This checks
- * the latest release, downloads its APK and opens it in the system package installer.
+ * `build-<run>` carrying the APK (versionCode `1000 + run`) plus a signed Kotlin code patch
+ * (`soksak-patch-<run>.json` + `.dex.gz`).
  *
- * The repo is public, so its releases need no login: every call is anonymous (limited to 60 an
- * hour per IP, plenty for a check per app open).
- *
- * The system installer asks the user to confirm (plus Play Protect and biometrics on the user's
- * phone); see [downloadAndInstall] for why it is not a session of our own.
+ * When the release's `baseFingerprint` matches the installed APK, only the small signed DEX patch
+ * is downloaded, verified against the APK's signing public key and activated via process restart
+ * (no Android installer / Play Protect / fingerprint prompts). When native libs, manifest,
+ * resources, dependencies or the bootstrap changed, updates fall back to the full APK through the
+ * system package installer.
  */
 object AppUpdater {
 
@@ -29,8 +32,38 @@ object AppUpdater {
     const val REPO = "KyongSik-Yoon/soksak"
     private const val TAG_PREFIX = "build-"
     private const val VERSION_BASE = 1000L
+    private const val MAX_PATCH_DEX_BYTES = 20 * 1024 * 1024
 
-    data class Release(val run: Int, val versionCode: Long, val assetId: Long, val assetName: String, val size: Long, val notes: String)
+    data class PatchOffer(
+        val manifestAssetId: Long,
+        val manifestUrl: String,
+        val dexGzAssetId: Long,
+        val dexGzUrl: String,
+        val gzSize: Long,
+    )
+
+    data class PatchManifest(
+        val run: Int,
+        val baseFingerprint: String,
+        val dexSha256: String,
+        val dexSize: Long,
+        val gzSize: Long,
+        val signatureBase64: String,
+    )
+
+    data class Release(
+        val run: Int,
+        val versionCode: Long,
+        val assetId: Long,
+        val assetName: String,
+        val size: Long,
+        val notes: String,
+        val patch: PatchOffer? = null,
+        val compatiblePatch: PatchManifest? = null,
+    ) {
+        /** 현재 설치된 APK 위에 서명된 코드 패치만으로 즉시 반영 가능한지 여부. */
+        val canApplyCodePatch: Boolean get() = patch != null && compatiblePatch != null
+    }
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -42,6 +75,29 @@ object AppUpdater {
         403 -> "GitHub's hourly limit for anonymous checks is used up. Try again later."
         404 -> "Couldn't find $what."
         else -> "GitHub returned $code."
+    }
+
+    internal fun formatSize(bytes: Long): String = when {
+        bytes <= 0L -> ""
+        bytes < 1024L * 1024L -> "${maxOf(1L, (bytes + 512L) / 1024L)} KB"
+        else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    internal fun parsePatchManifest(body: String): PatchManifest? = try {
+        val o = JSONObject(body)
+        if (o.optInt("format", 0) != 1) null
+        else {
+            val run = o.optInt("run", 0)
+            val base = o.optString("baseFingerprint")
+            val sha = o.optString("dexSha256")
+            val dexSize = o.optLong("dexSize", 0L)
+            val gzSize = o.optLong("gzSize", 0L)
+            val sig = o.optString("signature")
+            if (run <= 0 || base.isBlank() || sha.isBlank() || dexSize <= 0L || sig.isBlank()) null
+            else PatchManifest(run, base, sha, dexSize, gzSize, sig)
+        }
+    } catch (_: Throwable) {
+        null
     }
 
     private val noRedirect = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
@@ -75,7 +131,8 @@ object AppUpdater {
 
     fun installedVersionCode(context: Context): Long {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
-        return if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+        val apkCode = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+        return CodePatchRuntime.effectiveVersionCode(apkCode)
     }
 
     /** The newest build release, or throws with a message fit for a toast. */
@@ -94,11 +151,32 @@ object AppUpdater {
                 ?: throw IllegalStateException("Latest release '$tag' is not an app build.")
             val assets = o.optJSONArray("assets")
             var asset: JSONObject? = null
+            var manifestAsset: JSONObject? = null
+            var dexGzAsset: JSONObject? = null
             for (i in 0 until (assets?.length() ?: 0)) {
                 val a = assets!!.getJSONObject(i)
-                if (a.optString("name").endsWith(".apk")) { asset = a; break }
+                val name = a.optString("name")
+                when {
+                    asset == null && name.endsWith(".apk") -> asset = a
+                    manifestAsset == null && name.startsWith("soksak-patch-") && name.endsWith(".json") -> manifestAsset = a
+                    dexGzAsset == null && name.startsWith("soksak-patch-") && name.endsWith(".dex.gz") -> dexGzAsset = a
+                }
             }
             asset ?: throw IllegalStateException("Build $run has no APK attached.")
+            val patchOffer = if (manifestAsset != null && dexGzAsset != null) {
+                PatchOffer(
+                    manifestAssetId = manifestAsset.getLong("id"),
+                    manifestUrl = manifestAsset.optString("browser_download_url"),
+                    dexGzAssetId = dexGzAsset.getLong("id"),
+                    dexGzUrl = dexGzAsset.optString("browser_download_url"),
+                    gzSize = dexGzAsset.optLong("size", -1L),
+                )
+            } else null
+
+            val compatiblePatch = if (patchOffer != null && CodePatchRuntime.isSigningConfigured) {
+                runCatching { fetchCompatibleManifest(patchOffer, run) }.getOrNull()
+            } else null
+
             Release(
                 run = run,
                 versionCode = VERSION_BASE + run,
@@ -106,8 +184,28 @@ object AppUpdater {
                 assetName = asset.optString("name"),
                 size = asset.optLong("size", -1),
                 notes = o.optString("body"),
+                patch = patchOffer,
+                compatiblePatch = compatiblePatch,
             )
         }
+    }
+
+    private fun fetchCompatibleManifest(offer: PatchOffer, expectedRun: Int): PatchManifest? {
+        val req = if (offer.manifestUrl.isNotBlank()) {
+            Request.Builder().url(offer.manifestUrl).build()
+        } else {
+            Request.Builder()
+                .url("https://api.github.com/repos/$REPO/releases/assets/${offer.manifestAssetId}")
+                .header("Accept", "application/octet-stream")
+                .build()
+        }
+        val manifest = http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return null
+            parsePatchManifest(res.body?.string().orEmpty())
+        } ?: return null
+        if (manifest.run != expectedRun) return null
+        if (manifest.baseFingerprint != CodePatchRuntime.baseFingerprint) return null
+        return manifest
     }
 
     /** Last update step result, shown in Settings > Updates and the update dialog. */
@@ -116,14 +214,18 @@ object AppUpdater {
     fun canInstall(context: Context): Boolean =
         Build.VERSION.SDK_INT < 26 || context.packageManager.canRequestPackageInstalls()
 
+    fun canInstall(context: Context, release: Release): Boolean =
+        release.canApplyCodePatch || canInstall(context)
+
     /** The system screen where the user allows this app to install updates. */
     fun installPermissionIntent(context: Context): Intent =
         Intent(AndroidSettings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     /**
-     * Download the release APK to the cache and hand it to the **system package installer**,
-     * exactly as a browser download does.
+     * 호환 코드 패치가 있으면 서명 검증된 DEX만 내려받아 프로세스 재시작으로 즉시 반영한다.
+     * 엔진·리소스·권한 변경으로 baseFingerprint가 다르거나 패치 적용이 불가하면 기존대로
+     * 전체 APK를 받아 시스템 패키지 설치 관리자(ACTION_VIEW)를 연다.
      *
      * Why not a PackageInstaller session of our own: on the user's Galaxy that path is a "self
      * update" (the app installing a new version of itself) and is refused with
@@ -135,13 +237,97 @@ object AppUpdater {
      */
     suspend fun downloadAndInstall(context: Context, release: Release, onProgress: (Float) -> Unit) {
         val app = context.applicationContext
+        val offer = release.patch
+        val manifest = release.compatiblePatch
+        if (offer != null && manifest != null) {
+            try {
+                downloadAndApplyCodePatch(app, offer, manifest, onProgress)
+                return
+            } catch (e: SecurityException) {
+                // 서명 검증 실패는 보안 오류이므로 조용히 넘기지 않고 그대로 알린다.
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "Code patch failed; falling back to full APK", e)
+                if (!canInstall(app)) throw e
+            }
+        }
+        downloadAndOpenApkInstaller(app, release, onProgress)
+    }
+
+    private suspend fun downloadAndApplyCodePatch(
+        app: Context,
+        offer: PatchOffer,
+        manifest: PatchManifest,
+        onProgress: (Float) -> Unit,
+    ) {
+        val dexBytes = withContext(Dispatchers.IO) {
+            val req = if (offer.dexGzUrl.isNotBlank()) {
+                Request.Builder().url(offer.dexGzUrl).build()
+            } else {
+                Request.Builder()
+                    .url("https://api.github.com/repos/$REPO/releases/assets/${offer.dexGzAssetId}")
+                    .header("Accept", "application/octet-stream")
+                    .build()
+            }
+            val gzBytes = http.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) throw IllegalStateException(failure(res.code, "the code patch"))
+                val body = res.body ?: throw IllegalStateException("Empty code patch.")
+                val total = body.contentLength().takeIf { it > 0 } ?: offer.gzSize.takeIf { it > 0 } ?: manifest.gzSize
+                val out = ByteArrayOutputStream()
+                body.byteStream().use { input ->
+                    val buf = ByteArray(1 shl 15)
+                    var done = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        if (done > MAX_PATCH_DEX_BYTES) throw IllegalStateException("Code patch download too large.")
+                        if (total > 0) onProgress((done.toFloat() / total).coerceIn(0f, 0.95f))
+                    }
+                }
+                out.toByteArray()
+            }
+            val decompressed = ByteArrayOutputStream(manifest.dexSize.coerceAtMost(MAX_PATCH_DEX_BYTES.toLong()).toInt())
+            GZIPInputStream(gzBytes.inputStream()).use { gz ->
+                val buf = ByteArray(1 shl 15)
+                var totalOut = 0
+                while (true) {
+                    val n = gz.read(buf)
+                    if (n < 0) break
+                    totalOut += n
+                    if (totalOut > MAX_PATCH_DEX_BYTES) throw IllegalStateException("Code patch exceeds size limit.")
+                    decompressed.write(buf, 0, n)
+                }
+            }
+            decompressed.toByteArray()
+        }
+
+        CodePatchRuntime.stageAndActivate(
+            context = app,
+            run = manifest.run,
+            baseFingerprint = manifest.baseFingerprint,
+            dexSha256 = manifest.dexSha256,
+            signatureBase64 = manifest.signatureBase64,
+            dexBytes = dexBytes,
+        )
+        onProgress(1f)
+        lastResult.value = "Code patch applied. Restarting…"
+        withContext(Dispatchers.Main) { CodePatchRuntime.restartApp(app) }
+    }
+
+    private suspend fun downloadAndOpenApkInstaller(
+        app: Context,
+        release: Release,
+        onProgress: (Float) -> Unit,
+    ) {
         val apk = withContext(Dispatchers.IO) {
             val dir = java.io.File(app.cacheDir, "updates").apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() } // older downloads
             val out = java.io.File(dir, "soksak-${release.run}.apk")
             val req = Request.Builder()
                 .url("https://api.github.com/repos/$REPO/releases/assets/${release.assetId}")
-                    .header("Accept", "application/octet-stream")
+                .header("Accept", "application/octet-stream")
                 .build()
             http.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) throw IllegalStateException(failure(res.code, "the APK"))

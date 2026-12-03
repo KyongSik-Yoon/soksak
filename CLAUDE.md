@@ -186,6 +186,12 @@
 - Play 프로텍트 "검사 없이 설치?"와 지문 확인은 시스템 설치 관리자 경로의 OS 보안 단계라 그 경로로는 못 없앤다.
   `setRequestUpdateOwnership`/USER_ACTION_NOT_REQUIRED 세션은 위의 self update 차단 때문에 이 폰에서 해법이 아니다.
 - Shizuku 무확인 업데이트는 권한 과다로 2026-12-03 제거했다.
+- **동적 코드 패치**(`PatchAppComponentFactory.kt`, `CodePatchRuntime.kt`, `PatchSignature.kt`, `PatchClassLoader.kt`, 2026-12-03):
+  APK 고정 영역(매니페스트·리소스·에셋·네이티브·의존성·JNI·`com.voicerewriter.patch.*`)의 SHA-256 지문(`PatchBase.FINGERPRINT`)과
+  APK 서명 인증서 공개키를 Gradle `generatePatchBase`로 컴파일 타임에 박고, `packageCodePatch`가 `com.voicerewriter.*` 앱 Kotlin DEX만 묶은
+  `soksak-patch-<run>.dex.gz`와 `SOKSAK_KEYSTORE`로 서명한 `soksak-patch-<run>.json`을 Release에 함께 올린다.
+  순수 Kotlin 로직만 바뀐 빌드는 지문이 일치해 앱이 패치만 받아 서명 검증 후 재시작으로 즉시 반영(설치 확인·Play 프로텍트·지문 없음),
+  지문이 다르면 자동으로 전체 APK 설치 경로로 분기. 시작 4초 내 미처리 크래시 또는 부트 2회 실패 시 자동 롤백해 원본 APK로 복구, 설정 → Updates에서 수동 복구도 가능.
 
 ## 설정 화면 구조 (2026-11-22)
 - 설정 탭은 목록(`page == null`)으로 열리고, 행을 누르면 그 섹션만 있는 페이지(`SettingsPage`)로 간다 — 한 화면에 열 섹션이 이어져 찾기 어려웠다(사용자 요청).

@@ -145,7 +145,17 @@ object I18n {
         "Installing… confirm if Android asks." to "설치 중… Android가 물으면 확인해 주세요.",
         "Update failed." to "업데이트에 실패했어요.",
         "Update" to "업데이트",
+        "Patch" to "패치",
         "Check" to "확인",
+        "Quick code patch (%s · restarts app)" to "빠른 코드 패치 (%s · 앱만 재시작)",
+        "Quick code patch (restarts app)" to "빠른 코드 패치 (앱만 재시작)",
+        "Full app update (%s · Android installer)" to "전체 앱 업데이트 (%s · 설치 확인 필요)",
+        "Full app update (Android installer)" to "전체 앱 업데이트 (설치 확인 필요)",
+        "Code patch applied. Restarting…" to "코드 패치를 적용했어요. 재시작 중…",
+        "Code patch active (build %s)" to "코드 패치 적용 중 (빌드 %s)",
+        "Base APK: build %s · Tap to revert to base APK" to "기본 APK: 빌드 %s · 탭해서 원본 APK로 복구",
+        "Tap to revert to base APK" to "탭해서 원본 APK로 복구",
+        "Code patch build %s rolled back after a startup crash." to "코드 패치 빌드 %s가 시작 오류로 자동 복구되었어요.",
 
         // Models: download/delete
         "Import failed" to "가져오기에 실패했어요",
