@@ -184,10 +184,8 @@
   설치된 앱의 installer of record가 이 앱 자신이면 `INSTALL_FAILED_ABORTED: Self update is blocked by unknown source package`로
   거부됐다(웹 설치 후 첫 업데이트는 성공, 두 번째부터 실패). USER_ACTION_REQUIRED를 명시해도 같았다.
 - Play 프로텍트 "검사 없이 설치?"와 지문 확인은 시스템 설치 관리자 경로의 OS 보안 단계라 그 경로로는 못 없앤다.
-- **Shizuku 무확인 업데이트**(`ShizukuInstaller.kt`): Shizuku가 실행 중이고 권한이 있으면 APK를 stdin으로 `pm install -r -S`
-  (셸 사용자 = ADB 설치)해서 확인 화면 없이 설치. 아니면 위 시스템 설치 관리자로 폴백. 설정 Updates 카드에 상태 행.
-  `Shizuku.newProcess`는 13.x에서 private이라 리플렉션으로 호출. 매니페스트에 ShizukuProvider와 `<queries>`.
   `setRequestUpdateOwnership`/USER_ACTION_NOT_REQUIRED 세션은 위의 self update 차단 때문에 이 폰에서 해법이 아니다.
+- Shizuku 무확인 업데이트는 권한 과다로 2026-12-03 제거했다.
 
 ## 설정 화면 구조 (2026-11-22)
 - 설정 탭은 목록(`page == null`)으로 열리고, 행을 누르면 그 섹션만 있는 페이지(`SettingsPage`)로 간다 — 한 화면에 열 섹션이 이어져 찾기 어려웠다(사용자 요청).

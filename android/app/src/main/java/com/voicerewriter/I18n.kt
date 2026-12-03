@@ -146,16 +146,6 @@ object I18n {
         "Update failed." to "업데이트에 실패했어요.",
         "Update" to "업데이트",
         "Check" to "확인",
-        "Silent updates: on" to "무확인 업데이트: 켜짐",
-        "Shizuku is running. Update installs without the confirmation screens." to "Shizuku 실행 중. 업데이트가 확인 화면 없이 설치돼요.",
-        "Silent updates: allow Soksak" to "무확인 업데이트: 속삭 허용 필요",
-        "Shizuku is running. Tap to let Soksak install updates through it." to "Shizuku 실행 중. 탭해서 속삭이 Shizuku로 설치하도록 허용하세요.",
-        "Silent updates: start Shizuku" to "무확인 업데이트: Shizuku 시작 필요",
-        "Shizuku isn't running (it stops on reboot). Tap to open it and start it with wireless debugging." to
-            "Shizuku가 꺼져 있어요(재부팅하면 꺼져요). 탭해서 열고 무선 디버깅으로 시작하세요.",
-        "Silent updates (optional)" to "무확인 업데이트 (선택)",
-        "Install Shizuku to skip the scan and fingerprint screens on every update. Tap to get it." to
-            "Shizuku를 설치하면 업데이트마다 나오는 스캔·지문 화면을 건너뛸 수 있어요. 탭해서 받기.",
 
         // Models: download/delete
         "Import failed" to "가져오기에 실패했어요",

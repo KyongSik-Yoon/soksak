@@ -15,7 +15,7 @@ class ThirdPartyNoticesTest {
 
     @Test fun listsEveryBundledComponent() {
         for (name in listOf(
-            "whisper.cpp", "ONNX Runtime", "Silero VAD", "Shizuku", "sherpa-onnx", "OkHttp",
+            "whisper.cpp", "ONNX Runtime", "Silero VAD", "sherpa-onnx", "OkHttp",
             "AndroidX", "kotlinx.coroutines", "Apache Commons Compress", "Mulish", "IBM Plex Mono",
             "Qualcomm AI Runtime", "com.qualcomm.qti:qnn-runtime", "RohitAg13/openWispr",
             "3D-Speaker CAM++", "VoxLock v2",

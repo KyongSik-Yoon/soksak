@@ -184,7 +184,4 @@ dependencies {
     // below). Same QAIRT build (2.40.0.251030) as the headers libsherpa-onnx-jni.so is compiled with.
     implementation(qnnRuntime)
     qnnNoticeAar("$qnnRuntime@aar")
-    // Silent in-app updates through Shizuku (ShizukuInstaller).
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
 }

@@ -19,8 +19,6 @@ ONNX Runtime (also linked statically into the sherpa-onnx library)
   Copyright (c) Microsoft Corporation
 Silero VAD (silero_vad.onnx)
   Copyright (c) 2020-present Silero Team
-Shizuku API and provider
-  Copyright (c) 2021 RikkaW
 
 
 Bundled in the app — Apache License 2.0
