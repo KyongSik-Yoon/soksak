@@ -261,7 +261,11 @@ class AudioRecorder(private val context: Context) {
                     if (micSpeechFlagLen == micSpeechFlagBuf.size) micSpeechFlagBuf = micSpeechFlagBuf.copyOf(micSpeechFlagLen * 2)
                     micSpeechFlagBuf[micSpeechFlagLen++] = prob >= SPEECH_END_PROB
                 }
-                if (gate != null && gate.onVadFrame(prob, micPcmLen - (n - off)) && !autoStopFired && vadAutoStop) {
+                // VoxLock이 정상 음성을 통과시키는 동안에는 분리 출력 VAD가 hangover 기준으로 자동 중지한다.
+                // 원음 micGate는 분리 출력이 무음(unheard 또는 시작 직후 미감지)일 때만 자동 중지를 대신한다
+                // (2026-12-03 로그: 원음 CAM++가 1/40만 통과해 0.7초 쉼에 문장 중간이 끊김).
+                val allowMicAutoStop = vadAutoStop && (isolationWatch?.unheard == true || speechSamples < MIN_SPEECH_SAMPLES)
+                if (gate != null && gate.onVadFrame(prob, micPcmLen - (n - off), allowAutoStop = allowMicAutoStop) && !autoStopFired && allowMicAutoStop) {
                     autoStopFired = true
                     onAutoStop?.let { cb -> mainHandler.post { cb() } }
                 }
@@ -752,10 +756,11 @@ class AudioRecorder(private val context: Context) {
             return full
         }
 
-        // 일반 모드(또는 녹음 중 원음 전환됨): speakerGateSession으로 마스킹.
-        // 내 목소리만 정상 통과 시: 원음 기준 mGate로 분리 출력의 타인 단독 구간·꼬리만 2차 마스킹.
+        // 일반 모드(또는 녹음 중 원음 전환됨): speakerGateSession으로 규칙 A+B 마스킹(trimTails=true).
+        // 내 목소리만 정상 통과 시: VoxLock이 이미 1차 분리했으므로 원음 mGate로는 타인 독립 세그먼트만
+        // 2차 차단하고(trimTails=false), 확인된 본인 세그먼트 앞뒤를 원음 CAM++로 자르지 않는다.
         val activeGate = gate ?: mGate
-        if (activeGate != null) return gated(activeGate, full, updateStreamingPcm = true)
+        if (activeGate != null) return gated(activeGate, full, updateStreamingPcm = true, trimTails = gate != null)
 
         // VAD trim: keep just the speech region (with a little padding) — avoids
         // whisper hallucinating on trailing silence.
@@ -768,8 +773,13 @@ class AudioRecorder(private val context: Context) {
     }
 
     /** [full] through the speaker gate; null with [gateRejection] set when none of it was the enrolled voice. */
-    private fun gated(gate: SpeakerGateSession, full: ShortArray, updateStreamingPcm: Boolean): ShortArray? {
-        val res = gate.finishAndApply(full)
+    private fun gated(
+        gate: SpeakerGateSession,
+        full: ShortArray,
+        updateStreamingPcm: Boolean,
+        trimTails: Boolean = true,
+    ): ShortArray? {
+        val res = gate.finishAndApply(full, trimTails = trimTails)
         if (res.samples.size >= SAMPLE_RATE / 4) {
             if (updateStreamingPcm) {
                 // stop() 직후 StreamingWhisper.finish()가 남은 조각을 gatedCopy()로 읽을 때

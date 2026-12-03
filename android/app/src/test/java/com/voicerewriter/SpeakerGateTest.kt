@@ -252,4 +252,97 @@ class SpeakerGateTest {
         assertFalse("말이 0.8s 쉰 뒤에는 거짓", session.isTargetActiveNow(end + (0.8 * sr).toInt()))
         session.discard()
     }
+
+    /**
+     * 2026-12-03 폰 로그 재현: 내 목소리만(VoxLock)이 10.3초 전체를 정상 통과시켰는데,
+     * 원음 mic-gate가 40창 중 1창(4.9~5.9s, 0.40)만 임계치를 넘긴 경우 trimTails=false로
+     * 확인된 본인 세그먼트 전체를 보존하고, 별도 타인 세그먼트만 마스킹해야 한다.
+     */
+    @Test fun `trimTails가 false이면 단일 hit 세그먼트 전체를 보존하고 독립 타인 세그먼트만 마스킹한다`() {
+        val total = 15 * sr
+        val pcm = makeConstantPcm(total, amp = 3000)
+        val mySeg = (0.2 * sr).toInt() to (10.5 * sr).toInt()
+        val otherSeg = (11.5 * sr).toInt() to (14.0 * sr).toInt()
+        val probs = probsForIntervals(total, mySeg, otherSeg)
+        val segs = SpeakerGate.activeSegments(probs, total)
+        assertEquals(2, segs.size)
+
+        val scored = ArrayList<SpeakerGate.ScoredWindow>()
+        for (seg in segs) {
+            scored += SpeakerGate.scoreSegment(seg.start, seg.end) { start, _ ->
+                val sec = start.toFloat() / sr
+                when {
+                    sec in 4.9f..5.15f -> 0.40f // 40창 중 단 1창만 0.35 이상
+                    sec < 10.6f -> 0.14f
+                    else -> 0.08f
+                }
+            }
+        }
+
+        val res = SpeakerGate.applyGateMask(pcm, probs, scored, trimTails = false)
+        assertEquals(1, res.keepRanges.size)
+        // 본인 세그먼트 앞·중간·뒤 모두 보존됨
+        assertEquals(3000.toShort(), res.samples[(1.0 * sr).toInt()])
+        assertEquals(3000.toShort(), res.samples[(5.4 * sr).toInt()])
+        assertEquals(3000.toShort(), res.samples[(9.5 * sr).toInt()])
+        // 별도 타인 세그먼트는 여전히 0으로 마스킹됨
+        assertEquals(0.toShort(), res.samples[(12.8 * sr).toInt()])
+    }
+
+    @Test fun `규칙 B 꼬리 트리밍은 경계 확장에 fallbackSim 히스테리시스를 써 저점수 본인 앞뒤를 살린다`() {
+        val total = 6 * sr
+        val pcm = makeConstantPcm(total, amp = 2200)
+        val seg = (0.2 * sr).toInt() to (5.5 * sr).toInt()
+        val probs = probsForIntervals(total, seg)
+        val segs = SpeakerGate.activeSegments(probs, total)
+        assertEquals(1, segs.size)
+
+        // 0.2..1.2s: 타인(0.10), 1.2..2.2s: 본인 저점수(0.29), 2.2..3.6s: 본인 확신(0.55), 3.6..4.4s: 본인 저점수(0.28), 4.4..5.5s: 타인(0.09)
+        val scored = SpeakerGate.scoreSegment(segs[0].start, segs[0].end) { start, _ ->
+            val sec = start.toFloat() / sr
+            when {
+                sec < 1.1f -> 0.10f
+                sec < 2.1f -> 0.29f
+                sec < 3.5f -> 0.55f
+                sec < 4.3f -> 0.28f
+                else -> 0.09f
+            }
+        }
+
+        val res = SpeakerGate.applyGateMask(pcm, probs, scored, trimTails = true)
+        assertEquals(1, res.keepRanges.size)
+        // 확실한 타인 꼬리(< 0.25)는 마스킹됨
+        assertEquals(0.toShort(), res.samples[(0.4 * sr).toInt()])
+        assertEquals(0.toShort(), res.samples[(5.2 * sr).toInt()])
+        // 경계 아래 본인 저점수(0.28..0.29) 구간은 보존됨
+        assertEquals(2200.toShort(), res.samples[(1.6 * sr).toInt()])
+        assertEquals(2200.toShort(), res.samples[(4.0 * sr).toInt()])
+    }
+
+    @Test fun `allowAutoStop이 false인 동안에는 조기 자동 중지하지 않고 이후 활성화 시 정상 발동한다`() {
+        val hangover = (2.2 * sr).toInt()
+        val session = SpeakerGateSession(
+            scorer = { start, _ -> if (start < (1.5 * sr).toInt()) 0.45f else 0.12f },
+            vadAutoStop = true,
+            hangoverSamples = hangover,
+            label = "mic-gate",
+        )
+        var end = 0
+        fun feed(untilS: Double, prob: Float, allowAutoStop: Boolean): Boolean {
+            var fired = false
+            while (end < (untilS * sr).toInt()) {
+                end += chunk
+                if (session.onVadFrame(prob, end, allowAutoStop = allowAutoStop)) fired = true
+                Thread.sleep(1)
+            }
+            return fired
+        }
+
+        // 0..1.5s 본인(0.45), 1.5..5.0s 저점수(0.12), 5.0..6.0s 1.0초 쉼 -> allowAutoStop=false라 끊기지 않아야 함
+        assertFalse(feed(5.0, 0.9f, allowAutoStop = false))
+        assertFalse("VoxLock 정상 통과 중에는 mic-gate가 0.7초+ 쉼에서 끊으면 안 됨", feed(6.0, 0.05f, allowAutoStop = false))
+        // 이후 원음 전환/unheard 상태로 allowAutoStop=true가 되면 정상적으로 자동 중지 발동
+        assertTrue("allowAutoStop=true 전환 후에는 자동 중지가 정상 발동해야 함", feed(6.5, 0.05f, allowAutoStop = true))
+        session.discard()
+    }
 }

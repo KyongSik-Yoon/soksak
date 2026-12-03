@@ -133,30 +133,37 @@ object SpeakerGate {
 
     /**
      * 규칙 A (독립 타인 세그먼트 전체 마스킹) + 규칙 B (혼합 세그먼트 경계만 트리밍, 내부 보존) 적용.
+     *
+     * [trimTails]가 false이면(VoxLock 분리 출력에 원음 게이트를 2차 적용할 때) 타겟 창이 확인된 세그먼트의
+     * 앞뒤 꼬리를 원음 CAM++ 기준으로 자르지 않고 세그먼트 전체를 보존한다(타인 독립 세그먼트 차단만 유지).
      */
     fun computeKeepRanges(
         segments: List<Segment>,
         scored: List<ScoredWindow>,
         threshold: Float = SIM_THRESHOLD,
         fallbackSim: Float = FALLBACK_SIM,
+        trimTails: Boolean = true,
     ): List<Segment> {
         if (segments.isEmpty()) return emptyList()
 
         val rawRanges = ArrayList<Segment>()
         var bestFallbackIdx = -1
         var bestFallbackSim = -2f
+        val edgeSim = min(threshold, fallbackSim)
 
         for ((idx, seg) in segments.withIndex()) {
             val overlapping = scored.filter { w -> w.end > seg.start && w.start < seg.end }
             var segMaxSim = -2f
-            var firstHitStart = Int.MAX_VALUE
-            var lastHitEnd = -1
+            var hasTargetHit = false
+            var firstBoundStart = Int.MAX_VALUE
+            var lastBoundEnd = -1
 
             for (w in overlapping) {
                 if (w.similarity > segMaxSim) segMaxSim = w.similarity
-                if (w.similarity >= threshold) {
-                    firstHitStart = min(firstHitStart, w.start)
-                    lastHitEnd = max(lastHitEnd, w.end)
+                if (w.similarity >= threshold) hasTargetHit = true
+                if (w.similarity >= edgeSim) {
+                    firstBoundStart = min(firstBoundStart, w.start)
+                    lastBoundEnd = max(lastBoundEnd, w.end)
                 }
             }
             if (segMaxSim > bestFallbackSim) {
@@ -164,11 +171,16 @@ object SpeakerGate {
                 bestFallbackIdx = idx
             }
 
-            if (lastHitEnd >= 0) {
-                // 규칙 B: 혼합 세그먼트의 첫 타겟 앞/마지막 타겟 뒤만 자르고 내부는 온전히 보존한다.
-                val ks = max(seg.start, firstHitStart - EDGE_PAD_SAMPLES)
-                val ke = min(seg.end, lastHitEnd + EDGE_PAD_SAMPLES)
-                if (ks < ke) rawRanges.add(Segment(ks, ke))
+            if (hasTargetHit) {
+                if (!trimTails) {
+                    // VoxLock이 이미 1차 분리를 수행한 세그먼트는 앞뒤를 원음 CAM++로 자르지 않고 전체 보존한다.
+                    rawRanges.add(seg)
+                } else {
+                    // 규칙 B: 혼합 세그먼트의 앞뒤 확실한 비타겟 꼬리(< edgeSim)만 자르고 내부는 온전히 보존한다.
+                    val ks = max(seg.start, firstBoundStart - EDGE_PAD_SAMPLES)
+                    val ke = min(seg.end, lastBoundEnd + EDGE_PAD_SAMPLES)
+                    if (ks < ke) rawRanges.add(Segment(ks, ke))
+                }
             }
         }
 
@@ -212,10 +224,11 @@ object SpeakerGate {
         probs: FloatArray,
         scored: List<ScoredWindow>,
         threshold: Float = SIM_THRESHOLD,
+        trimTails: Boolean = true,
     ): GateResult {
         if (pcm.isEmpty()) return GateResult(pcm, emptyList(), 0, 0)
         val segments = activeSegments(probs, pcm.size)
-        val keepRanges = computeKeepRanges(segments, scored, threshold = threshold)
+        val keepRanges = computeKeepRanges(segments, scored, threshold = threshold, trimTails = trimTails)
         if (keepRanges.isEmpty()) {
             // 타겟 화자가 한 마디도 안 잡혔으면 전사하지 않는다(오탐지 전사 방지). 말소리 구간은 따로 돌려줘
             // 호출부가 알리고 보관할 수 있게 한다 — 등록 목소리와 점수가 낮게 나온 내 말일 수도 있다.
@@ -327,8 +340,12 @@ class SpeakerGateSession(
 
     @Volatile private var stopped = false
 
-    /** 매 VAD 프레임마다 호출한다. Auto-stop 조건을 만족하면 true를 반환한다. */
-    fun onVadFrame(prob: Float, endSample: Int): Boolean {
+    /**
+     * 매 VAD 프레임마다 호출한다. Auto-stop 조건을 만족하면 true를 반환한다.
+     * [allowAutoStop]이 false이면(예: VoxLock이 정상 음성을 통과시키는 중의 보조 micGate)
+     * 백그라운드 채점과 상태 갱신만 수행하고 자동 중지를 발동·소비하지 않는다.
+     */
+    fun onVadFrame(prob: Float, endSample: Int, allowAutoStop: Boolean = true): Boolean {
         var shouldSchedule = false
         var fireNow = false
 
@@ -353,7 +370,7 @@ class SpeakerGateSession(
                 }
             }
 
-            if (vadAutoStop && !autoStopFired && prob < SpeakerGate.SPEECH_END_PROB) {
+            if (vadAutoStop && allowAutoStop && !autoStopFired && prob < SpeakerGate.SPEECH_END_PROB) {
                 fireNow = checkAutoStopLocked(endSample)
                 if (fireNow) {
                     autoStopFired = true
@@ -449,7 +466,8 @@ class SpeakerGateSession(
             if (seg.end > curTotal - settledMargin) continue
             if (seg.end <= from || seg.start >= to) continue
             val wins = snapshotScored.filter { w -> w.end > seg.start && w.start < seg.end }
-            if (wins.isNotEmpty() && wins.none { it.similarity >= threshold }) {
+            val streamingFloor = min(threshold, SpeakerGate.FALLBACK_SIM)
+            if (wins.isNotEmpty() && wins.none { it.similarity >= streamingFloor }) {
                 zeroRanges.add(SpeakerGate.Segment(max(seg.start, from), min(seg.end, to)))
             }
         }
@@ -541,7 +559,7 @@ class SpeakerGateSession(
     /**
      * 녹음 종료 시 백그라운드 채점기를 멈추고 남은 미채점 창을 모두 마무리한 뒤 마스킹/트리밍된 결과를 반환한다.
      */
-    fun finishAndApply(rawFull: ShortArray): SpeakerGate.GateResult {
+    fun finishAndApply(rawFull: ShortArray, trimTails: Boolean = true): SpeakerGate.GateResult {
         stopped = true
         executor.shutdown()
         runCatching { executor.awaitTermination(1500, TimeUnit.MILLISECONDS) }
@@ -570,7 +588,7 @@ class SpeakerGateSession(
             }
         }
 
-        val res = SpeakerGate.applyGateMask(rawFull, finalProbs, existingScored, threshold)
+        val res = SpeakerGate.applyGateMask(rawFull, finalProbs, existingScored, threshold, trimTails = trimTails)
         // 게이트가 받아쓰기에서 지운 말소리 및 세그먼트별 유사도 분포(진단용).
         val keepStr = if (res.keepRanges.isEmpty()) "none" else res.keepRanges.take(8).joinToString(" ") {
             "%.1f-%.1fs".format(it.start / sr, it.end / sr)
