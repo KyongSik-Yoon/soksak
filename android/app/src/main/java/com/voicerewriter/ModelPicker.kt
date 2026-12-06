@@ -1,12 +1,14 @@
 package com.voicerewriter
 
 import android.content.Context
+import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -14,19 +16,18 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
-import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.res.ResourcesCompat
 
 /**
- * The speech-model menu opened by flicking the floating bubble upward. A small card beside the
- * bubble listing the downloaded models, the active one checked.
+ * 버블을 길게 누르거나 위로 휙 밀면 열리는 컴팩트 퀵 컨트롤 카드.
  *
- * Like the bubble it is a FLAG_NOT_FOCUSABLE overlay, so opening it never takes focus or the
- * keyboard from the app being typed into. A touch anywhere else closes it (ACTION_OUTSIDE), and
- * so does doing nothing for a few seconds.
+ * 2열 퀵 토글 타일, 2열 음성 모델 칩(헤더 우측에 관리 링크 통합), 하단 2분할 직전 작업 바로
+ * 세로 점유를 최소화하면서도 ON/OFF·활성 모델을 색과 테두리로 즉시 인지할 수 있게 구성한다.
+ * FLAG_NOT_FOCUSABLE 오버레이라 대상 앱의 포커스·키보드를 빼앗지 않으며, 바깥 터치나
+ * 무조작 6초 후 자동으로 닫힌다.
  */
 class ModelPicker(
     private val context: Context,
@@ -35,6 +36,15 @@ class ModelPicker(
 ) {
     data class Item(val id: String, val label: String, val badge: String)
 
+    private data class ToggleSpec(
+        val icon: Int,
+        val label: String,
+        val value: String,
+        val tint: Int,
+        val on: Boolean,
+        val onClick: () -> Unit,
+    )
+
     private var root: View? = null
     private val handler = Handler(Looper.getMainLooper())
     private val autoClose = Runnable { dismiss() }
@@ -42,9 +52,8 @@ class ModelPicker(
     val isShowing: Boolean get() = root != null
 
     /**
-     * Show the card next to a bubble whose drawn disc spans [anchorLeft]..[anchorRight] at
-     * vertical centre [anchorCy] (screen px). It opens toward the screen centre: right of a
-     * left-docked bubble, left of a right-docked one.
+     * 버블 옆([anchorLeft]..[anchorRight], 세로 중심 [anchorCy])에 퀵 컨트롤 카드를 띄운다.
+     * 왼쪽 도킹이면 버블 오른쪽에, 오른쪽 도킹이면 버블 왼쪽에 열린다.
      */
     fun show(
         items: List<Item>,
@@ -62,16 +71,16 @@ class ModelPicker(
         onQuiet: ((Boolean) -> Unit)? = null,
         voiceIsolation: Boolean = false,
         onVoiceIsolation: ((Boolean) -> Unit)? = null,
-        /** The "Send to PC" mode ([PcLink.MODES]); null hides the row (no PC set up). */
+        /** The "Send to PC" mode ([PcLink.MODES]); null hides the tile (no PC set up). */
         pcSend: String? = null,
         onPcSend: () -> Unit = {},
-        /** What the PC does with the text ([Settings.pcType]); its row shows while sending. */
+        /** What the PC does with the text ([Settings.pcType]); shows in the PC sub-bar while sending. */
         pcType: Boolean = false,
         onPcType: () -> Unit = {},
-        /** Active PC profile name when 2+ profiles are saved; null hides the row. */
+        /** Active PC profile name when 2+ profiles are saved; null hides the chip. */
         pcProfileName: String? = null,
         onPcProfile: () -> Unit = {},
-        /** Auto Enter delay in seconds ([Settings.autoEnterSeconds]); null hides the row. */
+        /** Auto Enter delay in seconds ([Settings.autoEnterSeconds]); null hides the tile. */
         autoEnter: Double? = null,
         onAutoEnter: () -> Unit = {},
         /** 직전 받아쓰기 단어 교정 진입점(최근 받아쓰기가 있을 때만 표시). */
@@ -82,133 +91,231 @@ class ModelPicker(
         dismiss()
         val ink = if (dark) CREAM else INK
         val sub = if (dark) SUB_DK else SUB
+        val accent = if (dark) MARK_DK else MARK
         val font = runCatching { ResourcesCompat.getFont(context, R.font.mulish_semibold) }.getOrNull()
+        val cardWidthPx = minOf(dp(CARD_WIDTH_DP), (screenW - dp(24)).coerceAtLeast(dp(200)))
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
             background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat()
+                cornerRadius = dp(18).toFloat()
                 setColor(if (dark) SURFACE_DK else SURFACE)
                 setStroke(dp(1), if (dark) EDGE_DK else EDGE)
             }
             elevation = dp(8).toFloat()
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) =
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(18).toFloat())
             }
         }
-        // Switches first, each a line icon, its name and its current value; then the models.
-        val accent = if (dark) MARK_DK else MARK
-        var switches = false
-        if (onQuiet != null) {
-            switches = true
-            val tint = if (quiet) (if (dark) QUIET_DK else QUIET) else sub
-            card.addView(switchRow(R.drawable.ic_menu_quiet, tr("Quiet mode"), tr(if (quiet) "On" else "Off"), tint, quiet, ink, sub, font) {
-                dismiss()
-                onQuiet(!quiet)
-            })
+
+        // 1. 상단 2열 퀵 토글 타일 그리드 (ON 상태는 기능 고유 색 틴트 + 테두리로 즉시 인지)
+        val toggles = buildList {
+            if (onQuiet != null) {
+                val tint = if (dark) QUIET_DK else QUIET
+                add(ToggleSpec(
+                    icon = R.drawable.ic_menu_quiet,
+                    label = tr("Quiet mode"),
+                    value = tr(if (quiet) "On" else "Off"),
+                    tint = tint,
+                    on = quiet,
+                    onClick = { dismiss(); onQuiet(!quiet) },
+                ))
+            }
+            if (onVoiceIsolation != null) {
+                val tint = if (dark) VOICE_LOCK_DK else VOICE_LOCK
+                add(ToggleSpec(
+                    icon = R.drawable.ic_menu_voice_lock,
+                    label = tr("Isolate my voice"),
+                    value = tr(if (voiceIsolation) "On" else "Off"),
+                    tint = tint,
+                    on = voiceIsolation,
+                    onClick = { dismiss(); onVoiceIsolation(!voiceIsolation) },
+                ))
+            }
+            if (pcSend != null) {
+                val on = pcSend != PcLink.OFF
+                add(ToggleSpec(
+                    icon = R.drawable.ic_menu_pc,
+                    label = tr("Send to PC"),
+                    value = tr(PcLink.label(pcSend)),
+                    tint = accent,
+                    on = on,
+                    onClick = { dismiss(); onPcSend() },
+                ))
+            }
+            if (autoEnter != null) {
+                val on = autoEnter > 0.0
+                val value = if (on) trf("%ss", "%.1f".format(autoEnter).removeSuffix(".0")) else tr("Off")
+                add(ToggleSpec(
+                    icon = R.drawable.ic_menu_enter,
+                    label = tr("Auto Enter"),
+                    value = value,
+                    tint = accent,
+                    on = on,
+                    onClick = { dismiss(); onAutoEnter() },
+                ))
+            }
         }
-        if (onVoiceIsolation != null) {
-            switches = true
-            val tint = if (voiceIsolation) (if (dark) VOICE_LOCK_DK else VOICE_LOCK) else sub
-            card.addView(switchRow(R.drawable.ic_menu_voice_lock, tr("Isolate my voice"), tr(if (voiceIsolation) "On" else "Off"), tint, voiceIsolation, ink, sub, font) {
-                dismiss()
-                onVoiceIsolation(!voiceIsolation)
-            })
+
+        if (toggles.isNotEmpty()) {
+            addTwoColumnGrid(card, toggles.size, gapDp = 6) { index ->
+                val spec = toggles[index]
+                toggleTile(spec, dark, ink, sub, font)
+            }
         }
-        if (pcSend != null) {
-            switches = true
-            val on = pcSend != PcLink.OFF
-            val tint = if (on) accent else sub
-            card.addView(switchRow(R.drawable.ic_menu_pc, tr("Send to PC"), tr(PcLink.label(pcSend)), tint, on, ink, sub, font) {
-                dismiss()
-                onPcSend()
-            })
+
+        // 1.5 조건부 PC 서브 바 (PC 전송이 켜졌거나 2개 이상 프로필이 있을 때만 슬림 1줄)
+        val pcSending = pcSend != null && pcSend != PcLink.OFF
+        if (pcSend != null && (pcProfileName != null || pcSending)) {
+            val subBar = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            }
             if (pcProfileName != null) {
-                card.addView(switchRow(R.drawable.ic_menu_pc, tr("PC"), pcProfileName, accent, on, ink, sub, font) {
-                    dismiss()
-                    onPcProfile()
-                })
+                subBar.addView(
+                    slimChip(
+                        icon = R.drawable.ic_menu_pc,
+                        label = pcProfileName,
+                        tint = if (pcSending) accent else sub,
+                        highlighted = pcSending,
+                        dark = dark,
+                        ink = ink,
+                        font = font,
+                    ) { dismiss(); onPcProfile() },
+                    LinearLayout.LayoutParams(0, dp(32), 1f).apply {
+                        if (pcSending) marginEnd = dp(6)
+                    },
+                )
             }
-            if (on) {
+            if (pcSending) {
                 val icon = if (pcType) R.drawable.ic_menu_keyboard else R.drawable.ic_clipboard
-                card.addView(switchRow(icon, tr("On the PC"), tr(PcLink.actionLabel(pcType)), sub, false, ink, sub, font) {
-                    dismiss()
-                    onPcType()
-                })
+                subBar.addView(
+                    slimChip(
+                        icon = icon,
+                        label = tr(PcLink.actionLabel(pcType)),
+                        tint = if (pcType) accent else sub,
+                        highlighted = pcType,
+                        dark = dark,
+                        ink = ink,
+                        font = font,
+                    ) { dismiss(); onPcType() },
+                    LinearLayout.LayoutParams(0, dp(32), 1f),
+                )
             }
+            card.addView(subBar)
         }
-        if (autoEnter != null) {
-            switches = true
-            val on = autoEnter > 0.0
-            val value = if (on) trf("%ss", "%.1f".format(autoEnter).removeSuffix(".0")) else tr("Off")
-            card.addView(switchRow(R.drawable.ic_menu_enter, tr("Auto Enter"), value, if (on) accent else sub, on, ink, sub, font) {
-                dismiss()
-                onAutoEnter()
-            })
+
+        if (toggles.isNotEmpty()) card.addView(divider(dark))
+
+        // 2. 중단: 음성 모델 헤더(우측에 "관리 ›" 통합) + 2열 컴팩트 모델 칩
+        val modelHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), dp(6))
         }
-        if (switches) card.addView(divider(dark))
-        card.addView(TextView(context).apply {
-            text = tr("Speech model")
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(sub)
-            typeface = font
-            setPadding(dp(16), dp(6), dp(16), dp(4))
-        })
-        for (item in items) {
-            val active = item.id == currentId
-            card.addView(row(item.label, item.badge, active, ink, accent, font) {
-                dismiss()
-                if (!active) onPick(item.id)
-            })
+        modelHeader.addView(
+            TextView(context).apply {
+                text = tr("Speech model")
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(sub)
+                typeface = font
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        modelHeader.addView(
+            TextView(context).apply {
+                text = "${tr("Manage")} ›"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(accent)
+                typeface = Typeface.create(font, Typeface.BOLD)
+                setPadding(dp(8), dp(2), dp(2), dp(2))
+                isClickable = true
+                setOnClickListener { dismiss(); onMore() }
+                keepAliveOnTouch()
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        card.addView(modelHeader)
+
+        if (items.isNotEmpty()) {
+            addTwoColumnGrid(card, items.size, gapDp = 6) { index ->
+                val item = items[index]
+                val active = item.id == currentId
+                modelChip(item, active, dark, ink, accent, font) {
+                    dismiss()
+                    if (!active) onPick(item.id)
+                }
+            }
         }
         if (items.size <= 1) {
             card.addView(TextView(context).apply {
                 text = tr("Download more in Settings")
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(sub)
-                setPadding(dp(16), dp(2), dp(16), dp(6))
+                setPadding(dp(4), dp(5), dp(4), 0)
             })
         }
+
+        // 3. 하단: 직전 작업 2분할 컴팩트 액션바 (단 1줄)
         if (onFixLast != null || onUndoLast != null) {
             card.addView(divider(dark))
+            val actionBar = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
             if (onFixLast != null) {
-                card.addView(actionRow(R.drawable.ic_edit, tr("Fix last word"), sub, ink, font) {
-                    dismiss()
-                    onFixLast()
-                })
+                actionBar.addView(
+                    slimChip(
+                        icon = R.drawable.ic_edit,
+                        label = tr("Fix last word"),
+                        tint = sub,
+                        highlighted = false,
+                        dark = dark,
+                        ink = ink,
+                        font = font,
+                    ) { dismiss(); onFixLast() },
+                    LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                        if (onUndoLast != null) marginEnd = dp(6)
+                    },
+                )
             }
             if (onUndoLast != null) {
-                card.addView(actionRow(R.drawable.ic_close, tr("Undo last insert"), sub, ink, font) {
-                    dismiss()
-                    onUndoLast()
-                })
+                actionBar.addView(
+                    slimChip(
+                        icon = R.drawable.ic_close,
+                        label = tr("Undo"),
+                        tint = sub,
+                        highlighted = false,
+                        dark = dark,
+                        ink = ink,
+                        font = font,
+                    ) { dismiss(); onUndoLast() },
+                    LinearLayout.LayoutParams(0, dp(34), 1f),
+                )
             }
+            card.addView(actionBar)
         }
-        card.addView(divider(dark))
-        card.addView(row(tr("Models…"), null, false, sub, accent, font) { dismiss(); onMore() })
 
-        // Room around the card for its shadow.
+        // 그림자 여유 패딩.
         val frame = LinearLayout(context).apply {
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(card, LinearLayout.LayoutParams(cardWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT))
             setOnTouchListener { _, e ->
                 if (e.action == MotionEvent.ACTION_OUTSIDE) dismiss()
                 false
             }
         }
-        // Natural size, narrowed to the screen when that is too wide (long names end in "…").
-        frame.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-        if (frame.measuredWidth > screenW) {
-            frame.measure(View.MeasureSpec.makeMeasureSpec(screenW, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
-        }
+        frame.measure(
+            View.MeasureSpec.makeMeasureSpec(cardWidthPx + dp(16), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.UNSPECIFIED,
+        )
         val w = frame.measuredWidth
         val h = frame.measuredHeight
 
-        // The window gets exactly the size placed below. With WRAP_CONTENT the system measured it
-        // again its own way, wider than this, and with NO_LIMITS the extra ran off the right edge
-        // of the screen (more rows, 2026-11-17).
         val p = WindowManager.LayoutParams(
             w,
             h,
@@ -237,135 +344,240 @@ class ModelPicker(
         root = null
     }
 
-    /** A model (or the footer link): badge chip, name, and a check on the active one. */
-    private fun row(label: String, badge: String?, active: Boolean, ink: Int, accent: Int, font: Typeface?, onClick: () -> Unit): View =
-        rowShell(onClick).apply {
-            addView(lead(if (badge == null) null else TextView(context).apply {
-                text = badge
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                setTextColor(if (active) CREAM else accent)
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(8).toFloat()
-                    if (active) setColor(MARK) else setStroke(dp(1), accent)
+    /** 2열 그리드 행을 추가한다. 항목 수가 홀수면 마지막 항목은 1열 전체 폭을 차지해 빈 칸을 없앤다. */
+    private fun addTwoColumnGrid(parent: LinearLayout, count: Int, gapDp: Int, createItem: (Int) -> View) {
+        var i = 0
+        while (i < count) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    if (i > 0) topMargin = dp(gapDp)
                 }
-                minWidth = dp(24)
-                setPadding(dp(5), dp(1), dp(5), dp(1))
-            }))
-            addView(name(label, ink, if (active) Typeface.create(font, Typeface.BOLD) else font),
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(ImageView(context).apply {
-                if (active) {
-                    setImageResource(R.drawable.ic_menu_check)
-                    setColorFilter(accent)
-                }
-            }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginStart = dp(16) })
+            }
+            val hasRight = i + 1 < count
+            row.addView(
+                createItem(i),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (hasRight) marginEnd = dp(gapDp)
+                },
+            )
+            if (hasRight) {
+                row.addView(
+                    createItem(i + 1),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+            }
+            parent.addView(row)
+            i += 2
         }
+    }
 
-    /** A setting that a tap flips or steps: line icon, name, and what it is set to now. */
-    private fun switchRow(
-        icon: Int, label: String, value: String, tint: Int, on: Boolean,
-        ink: Int, sub: Int, font: Typeface?, onClick: () -> Unit,
-    ): View =
-        rowShell(onClick).apply {
-            addView(lead(ImageView(context).apply {
-                setImageResource(icon)
-                setColorFilter(tint)
-                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.START or Gravity.CENTER_VERTICAL)
-            }))
-            addView(name(label, ink, font), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(TextView(context).apply {
-                text = value
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(if (on) tint else sub)
-                typeface = if (on) Typeface.create(font, Typeface.BOLD) else font
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                maxWidth = dp(150)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(20)
-            })
+    /** Quick Settings 스타일 2열 토글 타일: ON일 때 기능 고유 색 틴트·테두리로 불이 들어온다. */
+    private fun toggleTile(
+        spec: ToggleSpec,
+        dark: Boolean,
+        ink: Int,
+        sub: Int,
+        font: Typeface?,
+    ): View = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(48)
+        setPadding(dp(10), dp(7), dp(8), dp(7))
+        background = tileBackground(dark, highlighted = spec.on, tint = spec.tint, radiusDp = 12)
+        isClickable = true
+        setOnClickListener { spec.onClick() }
+        keepAliveOnTouch()
+
+        addView(ImageView(context).apply {
+            setImageResource(spec.icon)
+            setColorFilter(if (spec.on) spec.tint else sub)
+        }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) })
+
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
         }
+        col.addView(TextView(context).apply {
+            text = spec.label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(if (spec.on) ink else sub)
+            typeface = font
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        col.addView(TextView(context).apply {
+            text = spec.value
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(if (spec.on) spec.tint else withAlpha(sub, 0xCC))
+            typeface = if (spec.on) Typeface.create(font, Typeface.BOLD) else font
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
 
-    /** 아이콘과 단일 라벨로 구성된 즉시 실행 액션 행(직전 단어 교정·직전 입력 되돌리기). */
-    private fun actionRow(
+    /** 2열 컴팩트 음성 모델 선택 칩: 배지 + 간결 모델명, 활성 모델은 보라 틴트·테두리 강조. */
+    private fun modelChip(
+        item: Item,
+        active: Boolean,
+        dark: Boolean,
+        ink: Int,
+        accent: Int,
+        font: Typeface?,
+        onClick: () -> Unit,
+    ): View = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(38)
+        setPadding(dp(8), dp(6), dp(8), dp(6))
+        background = tileBackground(dark, highlighted = active, tint = accent, radiusDp = 10, activeStrokeDp = 1.5f)
+        isClickable = true
+        setOnClickListener { onClick() }
+        keepAliveOnTouch()
+
+        addView(TextView(context).apply {
+            text = item.badge
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(if (active) CREAM else accent)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(6).toFloat()
+                if (active) setColor(MARK) else setStroke(dp(1), withAlpha(accent, 0xAA))
+            }
+            minWidth = dp(22)
+            setPadding(dp(4), dp(1), dp(4), dp(1))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(6)
+        })
+
+        addView(TextView(context).apply {
+            text = compactModelLabel(item.label)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(if (active) ink else withAlpha(ink, 0xCC))
+            typeface = if (active) Typeface.create(font, Typeface.BOLD) else font
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
+
+    /** 하단 액션바·PC 서브 바용 슬림 칩 버튼. */
+    private fun slimChip(
         icon: Int,
         label: String,
         tint: Int,
+        highlighted: Boolean,
+        dark: Boolean,
         ink: Int,
         font: Typeface?,
         onClick: () -> Unit,
-    ): View =
-        rowShell(onClick).apply {
-            addView(lead(ImageView(context).apply {
-                setImageResource(icon)
-                setColorFilter(tint)
-                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.START or Gravity.CENTER_VERTICAL)
-            }))
-            addView(name(label, ink, font), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }
+    ): View = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+        setPadding(dp(8), 0, dp(8), 0)
+        background = tileBackground(dark, highlighted = highlighted, tint = tint, radiusDp = 10)
+        isClickable = true
+        setOnClickListener { onClick() }
+        keepAliveOnTouch()
 
-    /**
-     * The column every row starts with, one width for icons and model chips alike (and empty on
-     * the footer), so all the names begin on the same line.
-     */
-    private fun lead(child: View?): View =
-        FrameLayout(context).apply {
-            if (child != null) {
-                addView(child, child.layoutParams ?: FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.START or Gravity.CENTER_VERTICAL,
-                ))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(LEAD_DP), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(10) }
-        }
+        addView(ImageView(context).apply {
+            setImageResource(icon)
+            setColorFilter(tint)
+        }, LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(5) })
 
-    private fun rowShell(onClick: () -> Unit): LinearLayout =
-        LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(44)
-            setPadding(dp(16), 0, dp(16), 0)
-            isClickable = true
-            setOnClickListener { onClick() }
-            // Keep the card alive while the user is reading it.
-            setOnTouchListener { _, e ->
-                if (e.action == MotionEvent.ACTION_DOWN) handler.removeCallbacks(autoClose)
-                false
-            }
-        }
-
-    private fun name(label: String, ink: Int, face: Typeface?): TextView =
-        TextView(context).apply {
+        addView(TextView(context).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTextColor(ink)
-            typeface = face
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(if (highlighted) tint else ink)
+            typeface = if (highlighted) Typeface.create(font, Typeface.BOLD) else font
             maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
+            ellipsize = TextUtils.TruncateAt.END
+        })
+    }
+
+    private fun tileBackground(
+        dark: Boolean,
+        highlighted: Boolean,
+        tint: Int,
+        radiusDp: Int,
+        activeStrokeDp: Float = 1f,
+    ): GradientDrawable = GradientDrawable().apply {
+        cornerRadius = dp(radiusDp).toFloat()
+        if (highlighted) {
+            setColor(withAlpha(tint, if (dark) 0x2E else 0x1E))
+            setStroke(
+                (activeStrokeDp * context.resources.displayMetrics.density).toInt().coerceAtLeast(1),
+                withAlpha(tint, if (dark) 0x8C else 0x6E),
+            )
+        } else {
+            setColor(if (dark) TILE_DK else TILE)
+            setStroke(dp(1), if (dark) TILE_EDGE_DK else TILE_EDGE)
         }
+    }
+
+    private fun View.keepAliveOnTouch() {
+        setOnTouchListener { _, e ->
+            if (e.action == MotionEvent.ACTION_DOWN) handler.removeCallbacks(autoClose)
+            false
+        }
+    }
 
     private fun divider(dark: Boolean): View =
         View(context).apply {
-            setBackgroundColor(if (dark) EDGE_DK else EDGE)
+            setBackgroundColor(withAlpha(if (dark) EDGE_DK else EDGE, 0x99))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(6)
+                topMargin = dp(8)
+                bottomMargin = dp(8)
             }
         }
 
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 
-    private companion object {
+    internal companion object {
         const val AUTO_CLOSE_MS = 6000L
-        /** Wide enough for a two-letter model chip. */
-        const val LEAD_DP = 30
+        const val CARD_WIDTH_DP = 268
+
+        /**
+         * 2열 칩 폭에 깔끔하게 들어가도록 긴 모델명을 핵심 이름만 남게 줄인다.
+         * - "Small ACFT (FUTO)" -> "Small ACFT"
+         * - "Large v3 Turbo (NPU)" -> "Turbo NPU"
+         * - "Large v3 Turbo ACFT q4_0" -> "Turbo q4"
+         * - "Medium (NPU)" -> "Medium NPU"
+         */
+        fun compactModelLabel(label: String): String {
+            val trimmed = label.trim()
+            return when {
+                trimmed.startsWith("Large v3 Turbo", ignoreCase = true) && trimmed.contains("NPU", ignoreCase = true) ->
+                    "Turbo NPU"
+                trimmed.startsWith("Large v3 Turbo", ignoreCase = true) && trimmed.contains("q4", ignoreCase = true) ->
+                    "Turbo q4"
+                trimmed.startsWith("Small ACFT", ignoreCase = true) ->
+                    "Small ACFT"
+                trimmed.startsWith("Medium", ignoreCase = true) && trimmed.contains("NPU", ignoreCase = true) ->
+                    "Medium NPU"
+                else -> trimmed
+                    .replace(Regex("\\s*\\(FUTO\\)\\s*", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("\\s*\\(([^)]+)\\)\\s*"), " $1")
+                    .trim()
+            }
+        }
+
         // The bubble's palette (BubbleView).
         const val SURFACE = 0xFFFDFCFE.toInt()
         const val EDGE = 0xFFDCD5E6.toInt()
         const val SURFACE_DK = 0xFF282233.toInt()
         const val EDGE_DK = 0xFF4A4258.toInt()
+        // 타일 내부 은은한 면·테두리.
+        const val TILE = 0xFFF3EFF9.toInt()
+        const val TILE_EDGE = 0xFFE5DFEE.toInt()
+        const val TILE_DK = 0xFF332B42.toInt()
+        const val TILE_EDGE_DK = 0xFF463D57.toInt()
         const val MARK = 0xFF6E56A8.toInt()
         const val MARK_DK = 0xFFBBA6EE.toInt()
         // Quiet mode's rose (BubbleView's badge).
