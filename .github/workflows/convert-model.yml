@@ -14,13 +14,13 @@ on:
         default: openai/whisper-large-v3-turbo
       quant:
         description: whisper.cpp quantization type
-        default: q5_0
+        default: q4_0
       out_name:
         description: Output file name
-        default: ggml-acft-large-v3-turbo-q5_0.bin
+        default: ggml-acft-large-v3-turbo-q4_0.bin
       tag:
         description: Release tag to attach the file to
-        default: model-acft-large-v3-turbo-q5_0
+        default: model-acft-large-v3-turbo-q4_0
 
 permissions:
   contents: write

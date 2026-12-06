@@ -222,5 +222,3 @@
 ## 백로그
 - Compare models 결과로 기본 모델 확정 — Turbo (NPU)를 같은 녹음으로 재서 Medium (NPU)·Small ACFT와 비교(속삭임 10문장 포함).
 - (보류) Nemotron 3.5 스트리밍: sherpa-onnx가 다시 들어왔으니 지원 여부만 확인하면 시도 가능.
-- Release `model-acft-large-v3-turbo-q5_0` 삭제 여부 (앱에서는 이미 제거).
-- Release `model-qnn-whisper-small-acft-sm8850` 삭제 여부 (앱에서는 2026-11-11 제거).
