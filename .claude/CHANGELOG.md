@@ -3,7 +3,7 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
-## 2026-12-06 — 6개 Phase 대정비: 안정성·PC 데몬 하드닝·오디오/단어장/UX 고도화·전체 다국어·CI 마감
+## 2026-12-06 — 6개 Phase 대정비: 안정성·PC 데몬 하드닝·오디오/단어장/UX 고도화·전체 다국어·CI 마감 (`296fe4b`, `6781bc3`, build-200)
 - **Phase 1 (핵심 안정성·데이터 무결성)**:
   - `AudioRecorder.stop()`/`cancel()` 종료 순서 수정(`r.stop()` 선행·워커 백그라운드 정리·`VoxLockEngine` 동기화), `LocalWhisperStt`/`jni.c` 전사 레이스·Executor 누수·에러 전파 정리, `SpeakerGateSession` O(N²) 최적화 및 `RejectedExecutionException` 방지, `StreamingWhisper` 원음 전환 원자성·`WavIo` 스트리밍 쓰기 보강.
   - 상주 모델 메모리 관리(`OnDeviceStt.trimMemory`·`BubbleService.onTrimMemory`·엔진 전환 시 비활성 엔진 해제·10분 유휴 언로드) 및 `voxlock_qnn_jni.c` 버퍼·`rpcmem` 누수 방지.
