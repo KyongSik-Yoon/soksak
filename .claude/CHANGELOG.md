@@ -3,6 +3,11 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-06 — 메모리 누수·유휴 CPU/배터리·QNN 전력·PC 데몬 효율성 3단계 전면 개선 (`d1a0641`, `55fa8ad`, `abb31b5`, build-205)
+- **1단계(Android 순수 Kotlin)**: `BubbleService.onTrimMemory()` 레벨 역전(`UI_HIDDEN=20` 강제 언로드 제거·`RUNNING_CRITICAL=15`/`MODERATE=60+` 집중 해제) 수정 및 `SoksakApplication`·`VoiceLockManager`·`SileroVad`·`AudioRecorder` 유휴 해제 통합; `OpenWisprAccessibilityService` 버블 OFF·비게이팅 시 `TYPE_WINDOW_CONTENT_CHANGED` 조기 차단 및 `AccessibilityNodeInfo` 전수 회수; `BubbleView` 화면 꺼짐 타이머 중단·셰이더 캐싱; `SileroVad` ORT 단일 스레드 + `allow_spinning=0` + `floatBuffer` 직접 읽기; `StreamingWhisper`/`SpeakerGate` 250ms 주기 O(N log N)·O(N²) 제거 및 종료 레이스 해소; `AudioRecorder` 종료 후 PCM 버퍼 축소; `KaldiFbank` 희소 Mel 필터; `VoxLockEngine` 링 버퍼·벌크 I/O; `SettingsActivity` 백그라운드 시 실시간 목소리 테스트 중지·텍스트 입력 디바운스·대량 파일 삭제 IO 오프로딩·`UpdateCheck.due()` 적용; `VocabCorrector` 컴파일 인덱스 캐싱·`VocabRepository`/`DictationHistory` mtime 캐시·`HttpClients` 공용 풀 공유·Compose 프레임 할당 절감.
+- **2단계(Android 네이티브/JNI·`android/lib`·`sherpa-qnn.patch`)**: `LibWhisper` `WhisperContext.release()` `NonCancellable` 적용으로 코루틴 취소 시 `whisper_context`(264~450MB) 영구 누수 차단, `WhisperCpuConfig.preferredThreadCount` `by lazy` 캐싱, `voxlock_qnn_jni.c` 등록 텐서 캐시·`h`/`c` 핑퐁 스왑·`graphExecute` 구간 한정 버스트(유휴 DCVS/`rpcPollingTime=0`/`HMX_TIMEOUT=10ms` 복구), `sherpa-qnn.patch` `profileFree` 누수 수정 및 `cross_kv` 상주 3-워커풀(`TransposePool`) 적용. 네이티브·패치 변경 포함으로 전체 APK(`soksak-dev-205.apk`) 업데이트 1회가 필요하다. 폰 확인 전.
+- **3단계(Rust PC 데몬)**: `serve_live()` 1Hz 백그라운드 폴링 제거(연결 수락 시 동기 리로드로 유휴 웨이크업 0), `feed_with_timeout()` `process_group(0)` + 타임아웃 시 프로세스 그룹 종료로 64KB 초과 stdin·손자 프로세스 데드락 해소, `hyprctl` 2초 타임아웃 및 0바이트 테스트 스폰 생략, `thread::Builder` 안전 스폰, `read_header()` 버퍼링 읽기 및 `drain_bounded()` 총 데드라인 적용. 로컬 PC 데몬(`~/.local/bin/soksak-daemon`) 재설치·재시작 및 연결 테스트(`OK`) 확인.
+
 ## 2026-12-06 — 소셜 프리뷰 새 아이콘 통일, 구 LLM 잔재 문구 정리 및 설정 인덱스 실시간 요약 (`b4bf832`, build-204)
 - `docs/assets/social-preview.png`(1280×640)를 새 'S' 파동 리본 아이콘·버블로 재생성해 GitHub·웹 브랜드를 통일했다.
 - `RewriteActivity.kt`의 구 클라우드·API 키 오류 문구와 `AccessibilityConsent.kt` 영문 원문의 `rewritten` 표현을 100% 온디바이스 문구로 정리하고 `CLAUDE.md`의 아이콘·버블 메뉴 설명을 최신화했다.
