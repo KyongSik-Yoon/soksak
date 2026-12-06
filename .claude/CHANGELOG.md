@@ -3,6 +3,9 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-06 — 버블 퀵 메뉴 컴팩트 2열 컨트롤 카드 개편 (`17a21c0`, build-201)
+- 세로 행이 9개 이상 쌓여 화면을 크게 가리던 버블 퀵 메뉴(`ModelPicker.kt`)를 2×2 퀵 토글 타일(ON 시 기능 고유 색 틴트·테두리 강조) + 조건부 1줄 PC 서브 바 + 2열 모델 칩(헤더 우측 `관리 ›` 통합) + 하단 2분할 직전 작업 바로 개편해 높이를 절반 이하로 줄였다. 순수 Kotlin 변경이라 `build-200`에서 APK 재설치 없이 동적 코드 패치로 즉시 반영된다. 폰 확인 전.
+
 ## 2026-12-06 — 6개 Phase 대정비: 안정성·PC 데몬 하드닝·오디오/단어장/UX 고도화·전체 다국어·CI 마감 (`296fe4b`, `6781bc3`, build-200)
 - **Phase 1 (핵심 안정성·데이터 무결성)**:
   - `AudioRecorder.stop()`/`cancel()` 종료 순서 수정(`r.stop()` 선행·워커 백그라운드 정리·`VoxLockEngine` 동기화), `LocalWhisperStt`/`jni.c` 전사 레이스·Executor 누수·에러 전파 정리, `SpeakerGateSession` O(N²) 최적화 및 `RejectedExecutionException` 방지, `StreamingWhisper` 원음 전환 원자성·`WavIo` 스트리밍 쓰기 보강.
