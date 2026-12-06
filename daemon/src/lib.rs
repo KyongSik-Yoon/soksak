@@ -49,10 +49,13 @@ pub const OK_TYPED: &str = "OK typed";
 const MAX_HEADER_BYTES: usize = 128;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
 const CMD_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const ENTER_DELAY: Duration = Duration::from_millis(50);
 const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 const BUSY_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_HYPRCTL_STDOUT_BYTES: u64 = 64 * 1024;
 
 /// No 0/O or 1/I/L: the code is read off a terminal and typed on a phone.
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -389,16 +392,45 @@ impl FeedError {
     }
 }
 
+/// 타임아웃·오류 시 자식 셸과 그 손자 프로세스 그룹 전체를 강제 종료한다.
+/// 정상 종료한 `wl-copy` 등의 백그라운드 클립보드 홀더에는 호출하지 않는다.
+fn kill_child_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // process_group(0)으로 분리된 프로세스 그룹 전체(-pgid)에 SIGKILL 전송
+            unsafe {
+                kill(-(pid as i32), SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Runs `cmd` through the shell with `text` on stdin, enforcing `timeout` via `try_wait` polling.
 /// Output is discarded rather than piped: `wl-copy` leaves a child holding the selection, and a
 /// pipe it inherited would never close.
 pub fn feed_with_timeout(cmd: &str, text: &str, timeout: Duration) -> Result<(), FeedError> {
-    let mut child = Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    let mut child = command
         .spawn()
         .map_err(|e| FeedError::Failed(format!("{cmd}: {e}")))?;
 
@@ -408,10 +440,18 @@ pub fn feed_with_timeout(cmd: &str, text: &str, timeout: Duration) -> Result<(),
         None
     } else {
         let bytes = text.as_bytes().to_vec();
-        Some(thread::spawn(move || -> io::Result<()> {
-            let mut stdin = stdin;
-            stdin.write_all(&bytes)
-        }))
+        match thread::Builder::new()
+            .name("soksak-stdin".into())
+            .spawn(move || -> io::Result<()> {
+                let mut stdin = stdin;
+                stdin.write_all(&bytes)
+            }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                kill_child_group(&mut child);
+                return Err(FeedError::Failed(format!("{cmd}: stdin thread: {e}")));
+            }
+        }
     };
 
     let deadline = Instant::now() + timeout;
@@ -421,8 +461,7 @@ pub fn feed_with_timeout(cmd: &str, text: &str, timeout: Duration) -> Result<(),
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_group(&mut child);
                     if let Some(handle) = writer {
                         let _ = handle.join();
                     }
@@ -435,8 +474,7 @@ pub fn feed_with_timeout(cmd: &str, text: &str, timeout: Duration) -> Result<(),
                 thread::sleep(sleep_for);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_group(&mut child);
                 if let Some(handle) = writer {
                     let _ = handle.join();
                 }
@@ -448,6 +486,8 @@ pub fn feed_with_timeout(cmd: &str, text: &str, timeout: Duration) -> Result<(),
     if let Some(handle) = writer {
         match handle.join() {
             Ok(Ok(())) => {}
+            // 명령이 stdin을 끝까지 읽지 않고 정상 종료(status.success())한 경우 BrokenPipe는 정상이다.
+            Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe && status.success() => {}
             Ok(Err(e)) => return Err(FeedError::Failed(format!("{cmd}: {e}"))),
             Err(_) => return Err(FeedError::Failed(format!("{cmd}: stdin writer panicked"))),
         }
@@ -507,14 +547,47 @@ pub fn parse_hyprctl_class(json: &str) -> Option<String> {
 }
 
 fn active_window_class() -> Option<String> {
-    let out = Command::new("hyprctl")
+    let mut command = Command::new("hyprctl");
+    command
         .args(["activewindow", "-j"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    let mut child = command.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let deadline = Instant::now() + HYPRCTL_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_child_group(&mut child);
+                    return None;
+                }
+                let sleep_for = CMD_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+                thread::sleep(sleep_for);
+            }
+            Err(_) => {
+                kill_child_group(&mut child);
+                return None;
+            }
+        }
+    };
+    if !status.success() {
         return None;
     }
-    let stdout = String::from_utf8(out.stdout).ok()?;
+    let mut buf = Vec::new();
+    let _ = (&mut stdout_pipe)
+        .take(MAX_HYPRCTL_STDOUT_BYTES)
+        .read_to_end(&mut buf);
+    let stdout = String::from_utf8(buf).ok()?;
     parse_hyprctl_class(&stdout)
 }
 
@@ -616,15 +689,34 @@ fn remaining_timeout(deadline: Instant) -> Result<Duration, &'static str> {
     Ok(deadline.saturating_duration_since(now))
 }
 
-fn read_header(stream: &mut TcpStream, deadline: Instant) -> Result<String, &'static str> {
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
+/// 헤더 1줄과 같은 패킷에 함께 읽힌 본문 앞부분을 버퍼링으로 한 번에 분리한다.
+fn read_header(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(String, Vec<u8>), &'static str> {
+    let mut buf = Vec::with_capacity(MAX_HEADER_BYTES + 1);
+    let mut chunk = [0u8; MAX_HEADER_BYTES + 16];
     loop {
         let rem = remaining_timeout(deadline)?;
         let _ = stream.set_read_timeout(Some(rem));
-        match stream.read(&mut byte) {
-            Ok(1) if byte[0] == b'\n' => break,
-            Ok(1) => line.push(byte[0]),
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err("header"),
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                    if buf.len() + pos > MAX_HEADER_BYTES {
+                        return Err("header");
+                    }
+                    buf.extend_from_slice(&slice[..pos]);
+                    let leftover = slice[pos + 1..].to_vec();
+                    let line = String::from_utf8(buf).map_err(|_| "header")?;
+                    return Ok((line, leftover));
+                }
+                if buf.len() + n > MAX_HEADER_BYTES {
+                    return Err("header");
+                }
+                buf.extend_from_slice(slice);
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
                 if matches!(
@@ -634,13 +726,31 @@ fn read_header(stream: &mut TcpStream, deadline: Instant) -> Result<String, &'st
             {
                 return Err("timeout");
             }
-            _ => return Err("header"),
-        }
-        if line.len() > MAX_HEADER_BYTES {
-            return Err("header");
+            Err(_) => return Err("header"),
         }
     }
-    String::from_utf8(line).map_err(|_| "header")
+}
+
+/// 거절된 요청의 잔여 본문을 총 바이트·총 시간 상한 내에서 비운다(슬로우로리스 방지).
+fn drain_bounded(stream: &mut TcpStream, max_bytes: usize, max_duration: Duration) {
+    let deadline = Instant::now() + max_duration;
+    let mut buf = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < max_bytes {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let _ = stream.set_read_timeout(Some(rem));
+        let want = (max_bytes - drained).min(buf.len());
+        match stream.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 fn read_exact_deadline(
@@ -707,7 +817,7 @@ fn handle(
     state: &ServerState,
     deadline: Instant,
 ) -> Result<(String, &'static str), RequestError> {
-    let line = read_header(stream, deadline).map_err(RequestError::token)?;
+    let (line, leftover) = read_header(stream, deadline).map_err(RequestError::token)?;
     let header = parse_header(&line).map_err(RequestError::token)?;
 
     // 코드 검증 전 레이트 리밋 확인
@@ -735,6 +845,18 @@ fn handle(
 
     let typing = header.type_text && config.allow_type;
     let want_enter = header.enter && typing;
+    // 연결 테스트(0바이트)에서는 hyprctl 프로세스를 스폰하지 않고 데몬 설정 정책만 응답한다.
+    if header.len == 0 {
+        let test_reply = if header.type_text && !typing {
+            OK_CLIPBOARD
+        } else if want_enter && !config.allow_enter {
+            OK_TYPED
+        } else {
+            OK
+        };
+        return Ok(("connection test".into(), test_reply));
+    }
+
     let enter_allowed = if want_enter {
         config.allow_enter && {
             if config.enter_allow_classes.is_empty() {
@@ -756,12 +878,12 @@ fn handle(
         OK
     };
 
-    if header.len == 0 {
-        return Ok(("connection test".into(), reply));
-    }
-
     let mut body = vec![0u8; header.len];
-    read_exact_deadline(stream, &mut body, deadline).map_err(RequestError::token)?;
+    let prefill = leftover.len().min(header.len);
+    body[..prefill].copy_from_slice(&leftover[..prefill]);
+    if prefill < header.len {
+        read_exact_deadline(stream, &mut body[prefill..], deadline).map_err(RequestError::token)?;
+    }
     let text = String::from_utf8(body).map_err(|_| RequestError::token("utf-8"))?;
 
     // 클립보드 복사·타이핑·엔터 실행 구간을 직렬화해 동시 요청 간 충돌을 방지한다.
@@ -805,10 +927,9 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr, state: &ServerState, _guar
     };
     let _ = stream.write_all(reply.as_bytes());
     // A rejected request still has its text in flight. Closing with that unread resets the
-    // connection and the phone loses the reply, so take what is left (bounded) first.
+    // connection and the phone loses the reply, so take what is left (bounded by bytes & total time) first.
     let _ = stream.shutdown(Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-    let _ = io::copy(&mut (&stream).take(MAX_TEXT_BYTES as u64), &mut io::sink());
+    drain_bounded(&mut stream, MAX_TEXT_BYTES, DRAIN_TIMEOUT);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -836,6 +957,8 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 
 struct FileWatcher {
     dir: PathBuf,
+    code_path: PathBuf,
+    config_path: PathBuf,
     code_stamp: Option<FileStamp>,
     config_stamp: Option<FileStamp>,
     last_check: Instant,
@@ -844,10 +967,14 @@ struct FileWatcher {
 
 impl FileWatcher {
     fn new(dir: PathBuf, interval: Duration) -> Self {
-        let code_stamp = file_stamp(&dir.join("code"));
-        let config_stamp = file_stamp(&dir.join("config"));
+        let code_path = dir.join("code");
+        let config_path = dir.join("config");
+        let code_stamp = file_stamp(&code_path);
+        let config_stamp = file_stamp(&config_path);
         FileWatcher {
             dir,
+            code_path,
+            config_path,
             code_stamp,
             config_stamp,
             last_check: Instant::now(),
@@ -862,10 +989,10 @@ impl FileWatcher {
         }
         self.last_check = now;
 
-        let new_code_stamp = file_stamp(&self.dir.join("code"));
+        let new_code_stamp = file_stamp(&self.code_path);
         if new_code_stamp != self.code_stamp {
             self.code_stamp = new_code_stamp;
-            match fs::read_to_string(self.dir.join("code")) {
+            match fs::read_to_string(&self.code_path) {
                 Ok(raw) => {
                     let normalized = normalize_code(&raw);
                     if !normalized.is_empty() {
@@ -880,7 +1007,7 @@ impl FileWatcher {
             }
         }
 
-        let new_config_stamp = file_stamp(&self.dir.join("config"));
+        let new_config_stamp = file_stamp(&self.config_path);
         if new_config_stamp != self.config_stamp {
             self.config_stamp = new_config_stamp;
             match Config::load(&self.dir) {
@@ -903,11 +1030,7 @@ impl FileWatcher {
     }
 }
 
-fn serve_inner(
-    listener: TcpListener,
-    state: Arc<ServerState>,
-    watcher: Option<Arc<Mutex<FileWatcher>>>,
-) {
+fn serve_inner(listener: TcpListener, state: Arc<ServerState>, mut watcher: Option<FileWatcher>) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let Ok(peer) = stream.peer_addr() else {
@@ -916,9 +1039,8 @@ fn serve_inner(
         // 100.x rather than ::ffff:100.x in the log, now that the socket is dual-stack.
         let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
 
-        if let Some(ref w) = watcher {
-            let mut guard = w.lock().unwrap_or_else(|e| e.into_inner());
-            guard.maybe_reload(&state.live);
+        if let Some(ref mut w) = watcher {
+            w.maybe_reload(&state.live);
         }
 
         let allow_lan = state
@@ -941,7 +1063,12 @@ fn serve_inner(
         };
 
         let state = Arc::clone(&state);
-        thread::spawn(move || serve_one(stream, peer, &state, conn_guard));
+        let spawn_res = thread::Builder::new()
+            .name("soksak-conn".into())
+            .spawn(move || serve_one(stream, peer, &state, conn_guard));
+        if let Err(e) = spawn_res {
+            eprintln!("{}: rejected (thread spawn failed: {e})", peer.ip());
+        }
     }
 }
 
@@ -957,8 +1084,8 @@ pub fn serve(listener: TcpListener, code: String, config: Config) {
     serve_inner(listener, state, None);
 }
 
-/// Accepts connections while watching `dir/code` 및 `dir/config`의 mtime 변화를 최소 1초 간격으로
-/// 감지해 서비스 재시작 없이 자동 리로드한다.
+/// Accepts connections while watching `dir/code` 및 `dir/config`의 mtime 변화를 연결 수락 시
+/// 최소 1초 간격으로 감지해 서비스 재시작 없이 자동 리로드한다(유휴 상태 CPU 웨이크업 0).
 pub fn serve_live(listener: TcpListener, dir: PathBuf, code: String, config: Config) {
     let state = Arc::new(ServerState {
         live: Arc::new(RwLock::new(LiveConfig { code, config })),
@@ -967,20 +1094,7 @@ pub fn serve_live(listener: TcpListener, dir: PathBuf, code: String, config: Con
         action_lock: Arc::new(Mutex::new(())),
         rate_limiter: Arc::new(Mutex::new(RateLimiter::default())),
     });
-    let watcher = Arc::new(Mutex::new(FileWatcher::new(dir, RELOAD_INTERVAL)));
-
-    // 유휴 상태에서도 `pair --new`나 설정 변경이 1초 주기로 즉시 반영되도록 백그라운드 감시
-    let bg_live = Arc::downgrade(&state.live);
-    let bg_watcher = Arc::clone(&watcher);
-    thread::spawn(move || loop {
-        thread::sleep(RELOAD_INTERVAL);
-        let Some(live) = bg_live.upgrade() else {
-            break;
-        };
-        let mut guard = bg_watcher.lock().unwrap_or_else(|e| e.into_inner());
-        guard.maybe_reload(&live);
-    });
-
+    let watcher = FileWatcher::new(dir, RELOAD_INTERVAL);
     serve_inner(listener, state, Some(watcher));
 }
 
@@ -1216,6 +1330,62 @@ mod tests {
         let err =
             feed_with_timeout("exec sleep 30", "hello", Duration::from_millis(150)).unwrap_err();
         assert!(matches!(err, FeedError::Timeout(_)), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn feed_with_timeout_kills_grandchild_and_unblocks_large_stdin() {
+        // 64KB 파이프 버퍼를 넘는 128KB stdin + 손자 프로세스(sleep 30)가 있어도
+        // 프로세스 그룹 종료로 writer.join() 데드락 없이 제한 시간 내에 반환해야 한다.
+        let large = "A".repeat(128 * 1024);
+        let started = Instant::now();
+        let err =
+            feed_with_timeout("sleep 30 & wait", &large, Duration::from_millis(180)).unwrap_err();
+        assert!(matches!(err, FeedError::Timeout(_)), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "grandchild timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn feed_with_timeout_allows_broken_pipe_when_command_succeeds() {
+        // 128KB 입력을 읽지 않고 정상 종료하는 명령도 BrokenPipe 오판 없이 Ok여야 한다.
+        let large = "B".repeat(128 * 1024);
+        assert_eq!(
+            feed_with_timeout("true", &large, Duration::from_secs(2)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn read_header_splits_leftover_body_and_enforces_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(b"SOKSAK/1 ABCDEFGH23 5\nhello").unwrap();
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let (line, leftover) =
+            read_header(&mut server, Instant::now() + Duration::from_secs(2)).unwrap();
+        t.join().unwrap();
+        assert_eq!(line, "SOKSAK/1 ABCDEFGH23 5");
+        assert_eq!(leftover, b"hello");
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let t2 = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr2).unwrap();
+            let oversized = format!("{}\n", "X".repeat(MAX_HEADER_BYTES + 1));
+            let _ = client.write_all(oversized.as_bytes());
+        });
+        let (mut server2, _) = listener2.accept().unwrap();
+        let res = read_header(&mut server2, Instant::now() + Duration::from_secs(2));
+        t2.join().unwrap();
+        assert_eq!(res, Err("header"));
     }
 
     #[cfg(unix)]
