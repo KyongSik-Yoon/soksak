@@ -1,7 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-  <rect width="100" height="100" rx="24" fill="#3B2F4A"/>
-  <g fill="none" stroke="#F7F5FB" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M34 20H66A16 16 0 0 1 82 36V54A16 16 0 0 1 66 70H46L29 83L33 70A16 16 0 0 1 18 54V36A16 16 0 0 1 34 20Z"/>
-    <path d="M38 40V50M50 35V55M62 40V50"/>
-  </g>
+  <defs>
+    <linearGradient id="bg" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#6B52A8"/>
+      <stop offset="55%" stop-color="#3F2E68"/>
+      <stop offset="100%" stop-color="#1E1633"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#D8CAFA"/>
+    </linearGradient>
+    <linearGradient id="bot" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#C8B6F6"/>
+      <stop offset="100%" stop-color="#9A81DC"/>
+    </linearGradient>
+  </defs>
+  <rect width="100" height="100" rx="24" fill="url(#bg)"/>
+  <path d="M68,28 H46 C34,28 28,34 28,41.5 C28,49 34,53 45,53 H55" fill="none" stroke="url(#top)" stroke-width="11" stroke-linecap="round"/>
+  <path d="M45,47 H55 C66,47 72,51 72,58.5 C72,66 66,72 54,72 H32" fill="none" stroke="url(#bot)" stroke-width="11" stroke-linecap="round"/>
+  <circle cx="50" cy="50" r="4.8" fill="#322354"/>
 </svg>

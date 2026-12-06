@@ -19,6 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -73,9 +76,12 @@ fun AppBottomBar(selected: AppTab, onHome: () -> Unit, onTalk: () -> Unit, onSet
         ) {
             val home = selected == AppTab.HOME
             NavItem(label = tr("Home"), selected = home, onClick = { haptic(); if (!home) onHome() }) {
-                Icon(painterResource(R.drawable.ic_mark), null,
+                Icon(
+                    if (home) Icons.Filled.Home else Icons.Outlined.Home,
+                    contentDescription = null,
                     tint = if (home) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(24.dp))
+                    modifier = Modifier.size(22.dp),
+                )
             }
             // Talk (raised FAB)
             Column(horizontalAlignment = Alignment.CenterHorizontally) {

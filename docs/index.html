@@ -17,7 +17,7 @@
 <meta name="twitter:description" content="Floating bubble voice dictation on Android with whisper.cpp, Qualcomm QNN NPU, voice isolation, and Tailscale PC sync. 100% offline.">
 <meta name="twitter:image" content="https://soksak.ksyoon.com/assets/social-preview.png">
 <meta name="theme-color" content="#F5F3F8">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%233B2F4A'/%3E%3Cg fill='none' stroke='%23F7F5FB' stroke-width='7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M34 20H66A16 16 0 0 1 82 36V54A16 16 0 0 1 66 70H46L29 83L33 70A16 16 0 0 1 18 54V36A16 16 0 0 1 34 20Z'/%3E%3Cpath d='M38 40V50M50 35V55M62 40V50'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='.1' y1='0' x2='.9' y2='1'%3E%3Cstop offset='0%25' stop-color='%236B52A8'/%3E%3Cstop offset='55%25' stop-color='%233F2E68'/%3E%3Cstop offset='100%25' stop-color='%231E1633'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' rx='24' fill='url(%23bg)'/%3E%3Cpath d='M68,28 H46 C34,28 28,34 28,41.5 C28,49 34,53 45,53 H55' fill='none' stroke='%23F7F5FB' stroke-width='11' stroke-linecap='round'/%3E%3Cpath d='M45,47 H55 C66,47 72,51 72,58.5 C72,66 66,72 54,72 H32' fill='none' stroke='%23C8B6F6' stroke-width='11' stroke-linecap='round'/%3E%3Ccircle cx='50' cy='50' r='4.8' fill='%23322354'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&family=IBM+Plex+Mono:wght@400;500&family=Mulish:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -118,7 +118,9 @@ nav a.get { background: var(--plum); color: var(--mark); font-weight: 700; font-
 .bubble { position: relative; width: 56px; height: 56px; border-radius: 50%; border: 0; cursor: pointer; background: linear-gradient(150deg, #7a62b6, #4B3A6B); box-shadow: 0 8px 20px -6px rgba(59,47,74,.7); display: grid; place-items: center; touch-action: none; -webkit-touch-callout: none; user-select: none; transition: transform .2s ease; }
 .bubble:hover { transform: scale(1.06); }
 .bubble svg.ico { width: 34px; height: 34px; position: relative; z-index: 1; }
-.bubble .bar { transform-box: fill-box; transform-origin: center; }
+.bubble .bar { transform-box: fill-box; transform-origin: center; opacity: 0; transition: opacity .15s; }
+.bubble[data-state="rec"] .bar, .bubble[data-state="work"] .bar { opacity: 1; }
+.bubble[data-state="work"] .shell { opacity: 0; }
 .bubble .prog { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); opacity: 0; transition: opacity .2s; pointer-events: none; }
 .bubble .prog circle { fill: none; stroke-width: 3.2; }
 .bubble .prog .tr { stroke: rgba(255,255,255,.22); }
@@ -380,7 +382,7 @@ footer a { color: var(--ink-2); }
 
 <nav aria-label="주 메뉴">
   <a class="brand" href="#top">
-    <svg viewBox="0 0 100 100" aria-hidden="true"><rect width="100" height="100" rx="24" fill="#3B2F4A"/><g fill="none" stroke="#F7F5FB" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M34 20H66A16 16 0 0 1 82 36V54A16 16 0 0 1 66 70H46L29 83L33 70A16 16 0 0 1 18 54V36A16 16 0 0 1 34 20Z"/><path d="M38 40V50M50 35V55M62 40V50"/></g></svg>
+    <svg viewBox="0 0 100 100" aria-hidden="true"><defs><linearGradient id="navBg" x1=".1" y1="0" x2=".9" y2="1"><stop offset="0%" stop-color="#6B52A8"/><stop offset="55%" stop-color="#3F2E68"/><stop offset="100%" stop-color="#1E1633"/></linearGradient></defs><rect width="100" height="100" rx="24" fill="url(#navBg)"/><path d="M68,28 H46 C34,28 28,34 28,41.5 C28,49 34,53 45,53 H55" fill="none" stroke="#F7F5FB" stroke-width="11" stroke-linecap="round"/><path d="M45,47 H55 C66,47 72,51 72,58.5 C72,66 66,72 54,72 H32" fill="none" stroke="#C8B6F6" stroke-width="11" stroke-linecap="round"/><circle cx="50" cy="50" r="4.8" fill="#322354"/></svg>
     속삭
   </a>
   <a class="link hide" href="#bubble">버블</a>
@@ -407,10 +409,14 @@ footer a { color: var(--ink-2); }
     <path class="wave b" id="waveB"/><path class="wave" id="waveA"/>
     <path class="ribbon" id="rib" d="M600 110 C 760 110, 860 178, 1010 128 S 1200 70 1290 60"/>
     <text dominant-baseline="central"><textPath href="#rib" id="flowText" startOffset="60"></textPath></text>
-    <rect x="552" y="62" width="96" height="96" rx="28" fill="#3B2F4A" stroke="#F5F3F8" stroke-width="6"/>
-    <g transform="translate(565 75) scale(.7)" fill="none" stroke="#F7F5FB" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M34 20H66A16 16 0 0 1 82 36V54A16 16 0 0 1 66 70H46L29 83L33 70A16 16 0 0 1 18 54V36A16 16 0 0 1 34 20Z"/>
-      <path class="bar" d="M38 40V50"/><path class="bar" d="M50 35V55"/><path class="bar" d="M62 40V50"/>
+    <defs>
+      <linearGradient id="heroMarkBg" x1=".1" y1="0" x2=".9" y2="1"><stop offset="0%" stop-color="#6B52A8"/><stop offset="55%" stop-color="#3F2E68"/><stop offset="100%" stop-color="#1E1633"/></linearGradient>
+    </defs>
+    <rect x="552" y="62" width="96" height="96" rx="28" fill="url(#heroMarkBg)" stroke="#F5F3F8" stroke-width="6"/>
+    <g transform="translate(560 70) scale(.8)" fill="none" stroke-width="11" stroke-linecap="round">
+      <path d="M68,28 H46 C34,28 28,34 28,41.5 C28,49 34,53 45,53 H55" stroke="#FFFFFF"/>
+      <path d="M45,47 H55 C66,47 72,51 72,58.5 C72,66 66,72 54,72 H32" stroke="#C8B6F6"/>
+      <circle cx="50" cy="50" r="4.8" fill="#322354" stroke="none"/>
     </g>
   </svg>
   <div class="flow-cap"><span>소리</span><span>글</span></div>
@@ -449,9 +455,12 @@ footer a { color: var(--ink-2); }
             </div>
             <button class="bubble" id="bubbleBtn" data-state="idle" aria-label="받아쓰기 시작. 길게 누르거나 위로 밀면 모델 메뉴" aria-haspopup="menu" aria-expanded="false">
               <svg class="prog" viewBox="0 0 56 56" aria-hidden="true"><circle class="tr" cx="28" cy="28" r="25"/><circle class="val" id="bubbleProg" cx="28" cy="28" r="25"/></svg>
-              <svg class="ico" viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke="#F7F5FB" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
-                <path class="shell" d="M34 20H66A16 16 0 0 1 82 36V54A16 16 0 0 1 66 70H46L29 83L33 70A16 16 0 0 1 18 54V36A16 16 0 0 1 34 20Z"/>
-                <path class="bar" d="M38 40V50"/><path class="bar" d="M50 35V55"/><path class="bar" d="M62 40V50"/>
+              <svg class="ico" viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke="#F7F5FB" stroke-width="11.5" stroke-linecap="round">
+                <g class="shell" transform="translate(-8 -8) scale(1.16)">
+                  <path d="M68,28 H46 C34,28 28,34 28,41.5 C28,49 34,53 45,53 H55"/>
+                  <path d="M45,47 H55 C66,47 72,51 72,58.5 C72,66 66,72 54,72 H32" stroke-opacity=".72"/>
+                </g>
+                <path class="bar" d="M34 40V60" stroke-width="8"/><path class="bar" d="M50 32V68" stroke-width="8"/><path class="bar" d="M66 40V60" stroke-width="8"/>
               </svg>
             </button>
             <span class="badge" id="badge" aria-hidden="true">SA</span>
@@ -479,7 +488,7 @@ footer a { color: var(--ink-2); }
           <div class="face lock">
             <p class="time">9:41</p>
             <p class="date">11월 11일 수요일</p>
-            <button class="wbtn" id="pcWidget" aria-label="위젯을 눌러 받아쓰기 시연 시작"><svg viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke="#F7F5FB" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path class="shell" d="M34 20H66A16 16 0 0 1 82 36V54A16 16 0 0 1 66 70H46L29 83L33 70A16 16 0 0 1 18 54V36A16 16 0 0 1 34 20Z"/><path class="bar" d="M38 40V50"/><path class="bar" d="M50 35V55"/><path class="bar" d="M62 40V50"/></svg></button>
+            <button class="wbtn" id="pcWidget" aria-label="위젯을 눌러 받아쓰기 시연 시작"><svg viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke="#F7F5FB" stroke-width="12" stroke-linecap="round"><g transform="translate(-8 -8) scale(1.16)"><path d="M68,28 H46 C34,28 28,34 28,41.5 C28,49 34,53 45,53 H55"/><path d="M45,47 H55 C66,47 72,51 72,58.5 C72,66 66,72 54,72 H32" stroke-opacity=".72"/></g></svg></button>
             <p class="cap">위젯 한 번</p>
             <div class="take" aria-hidden="true">
               <div class="ring">
@@ -495,7 +504,7 @@ footer a { color: var(--ink-2); }
             <div class="ln"></div><div class="ln"></div><div class="ln s"></div>
             <span class="pill">To PC</span>
             <div class="mini">
-              <button class="bubble" id="pcBubble" data-state="idle" aria-label="버블을 눌러 받아쓰기 시연 시작"><svg viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke="#F7F5FB" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path class="shell" d="M34 20H66A16 16 0 0 1 82 36V54A16 16 0 0 1 66 70H46L29 83L33 70A16 16 0 0 1 18 54V36A16 16 0 0 1 34 20Z"/><path class="bar" d="M38 40V50"/><path class="bar" d="M50 35V55"/><path class="bar" d="M62 40V50"/></svg></button>
+              <button class="bubble" id="pcBubble" data-state="idle" aria-label="버블을 눌러 받아쓰기 시연 시작"><svg viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke="#F7F5FB" stroke-width="12" stroke-linecap="round"><g class="shell" transform="translate(-8 -8) scale(1.16)"><path d="M68,28 H46 C34,28 28,34 28,41.5 C28,49 34,53 45,53 H55"/><path d="M45,47 H55 C66,47 72,51 72,58.5 C72,66 66,72 54,72 H32" stroke-opacity=".72"/></g><path class="bar" d="M34 40V60" stroke-width="8"/><path class="bar" d="M50 32V68" stroke-width="8"/><path class="bar" d="M66 40V60" stroke-width="8"/></svg></button>
               <span class="chip"><svg viewBox="0 0 24 24" width="9" height="9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 4.5h15a1.8 1.8 0 0 1 1.8 1.8v8.4a1.8 1.8 0 0 1-1.8 1.8h-15a1.8 1.8 0 0 1-1.8-1.8V6.3A1.8 1.8 0 0 1 4.5 4.5zM8.5 20.2h7M12 16.5v3.7"/></svg>PC</span>
             </div>
           </div>
