@@ -132,6 +132,10 @@ object LocalSherpaStt {
     private val lock = Mutex()
     @Volatile private var recognizer: OfflineRecognizer? = null
     @Volatile private var loadedId: String? = null
+    @Volatile private var lastUsedAtMs: Long = 0L
+    internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+
+    val isLoaded: Boolean get() = recognizer != null
 
     @Volatile private var adspPathSet = false
 
@@ -143,8 +147,12 @@ object LocalSherpaStt {
                 // The HTP skel (libQnnHtpV81Skel.so) is loaded by the DSP from ADSP_LIBRARY_PATH;
                 // without the app's lib dir there, device creation fails with error 1008.
                 if (!adspPathSet) {
-                    OfflineRecognizer.prependAdspLibraryPath(context.applicationInfo.nativeLibraryDir)
-                    adspPathSet = true
+                    synchronized(OnDeviceStt.adspEnvLock) {
+                        if (!adspPathSet) {
+                            OfflineRecognizer.prependAdspLibraryPath(context.applicationInfo.nativeLibraryDir)
+                            adspPathSet = true
+                        }
+                    }
                 }
                 OfflineModelConfig(
                     whisper = OfflineWhisperModelConfig(
@@ -199,7 +207,12 @@ object LocalSherpaStt {
         }
     }
 
-    suspend fun transcribe(context: Context, settings: Settings, samples: FloatArray): String =
+    suspend fun transcribe(
+        context: Context,
+        settings: Settings,
+        samples: FloatArray,
+        biasPrompt: String? = null,
+    ): String =
         withContext(Dispatchers.Default) {
             lock.withLock {
                 val t0 = System.nanoTime()
@@ -240,12 +253,17 @@ object LocalSherpaStt {
                         } else ""
                         out = again.ifEmpty { RepetitionLoop.cut(out) }
                     }
-                    if (dropEchoes && retriesEcho(out, settings.quietMode) { hasSpeech(context, part, settings.quietMode) }) {
-                        out = echoRetry(context, settings, part)
-                        partLog += "hint echo, ${WhisperModelManager.SMALL_ACFT_MODEL} -> ${out.length} chars"
+                    var speechChecked: Boolean? = null
+                    val partHasSpeech: () -> Boolean = {
+                        speechChecked ?: hasSpeech(context, part, settings.quietMode).also { speechChecked = it }
+                    }
+                    if (dropEchoes && retriesEcho(out, settings.quietMode, partHasSpeech)) {
+                        val retry = echoRetry(context, settings, part, biasPrompt)
+                        out = retry.text
+                        partLog += "hint echo, ${retry.modelId ?: "none"} -> ${out.length} chars"
                     }
                     if (out.isEmpty()) return@mapNotNull null
-                    if (dropEchoes && dropsEcho(out, settings.quietMode) { hasSpeech(context, part, settings.quietMode) }) {
+                    if (dropEchoes && dropsEcho(out, settings.quietMode, partHasSpeech)) {
                         partLog += "dropped echo"
                         return@mapNotNull null
                     }
@@ -256,14 +274,56 @@ object LocalSherpaStt {
                 if (cleaned.length != text.length) {
                     partLog += "hallucination ${text.length}->${cleaned.length}"
                 }
+                lastUsedAtMs = clockMs()
                 Log.i(TAG, "${settings.sttModel}: ${samples.size / 16_000.0}s, load ${loadMs}ms, decode $partLog -> ${cleaned.length} chars")
                 cleaned
             }
         }
 
     suspend fun warm(context: Context, settings: Settings) = withContext(Dispatchers.Default) {
-        runCatching { lock.withLock { ensureLoaded(context, settings) } }
-            .onFailure { Log.w(TAG, "warm failed", it) }
+        runCatching {
+            lock.withLock {
+                ensureLoaded(context, settings)
+                lastUsedAtMs = clockMs()
+            }
+        }.onFailure { Log.w(TAG, "warm failed", it) }
+    }
+
+    /** 로드된 Sherpa 인식기와 보조 VAD를 락 보호 하에 해제한다. */
+    suspend fun release() = withContext(Dispatchers.Default) {
+        lock.withLock {
+            releaseLocked()
+        }
+    }
+
+    /**
+     * 전사 중이 아니고 마지막 사용 후 [minIdleMs] 이상 지났을 때만 안전하게 해제한다.
+     * 전사 중이라 락을 즉시 잡지 못하면 대기하지 않고 false를 반환한다.
+     */
+    suspend fun releaseIfIdle(minIdleMs: Long = 0L): Boolean = withContext(Dispatchers.Default) {
+        if (recognizer == null && echoVad == null) return@withContext false
+        if (!lock.tryLock()) return@withContext false
+        try {
+            if (recognizer == null && echoVad == null) return@withContext false
+            if (minIdleMs > 0L && lastUsedAtMs > 0L && clockMs() - lastUsedAtMs < minIdleMs) {
+                return@withContext false
+            }
+            releaseLocked()
+            true
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun releaseLocked() {
+        val hadAny = recognizer != null || echoVad != null
+        recognizer?.let { runCatching { it.release() } }
+        recognizer = null
+        loadedId = null
+        echoVad?.let { runCatching { it.close() } }
+        echoVad = null
+        lastUsedAtMs = 0L
+        if (hadAny) Log.i(TAG, "released cached sherpa recognizer")
     }
 
     /** [chunk] followed by enough silence that sherpa's token limit allows [QNN_TOKENS_PER_S]. */
@@ -337,16 +397,26 @@ object LocalSherpaStt {
     internal fun retriesEcho(text: String, quiet: Boolean, hasSpeech: () -> Boolean): Boolean =
         !quiet && HallucinationFilter.norm(text) == HINT_TEXT && hasSpeech()
 
-    /** [part] through Small ACFT on the CPU; empty when it isn't downloaded or fails, which drops the window. */
-    private suspend fun echoRetry(context: Context, settings: Settings, part: FloatArray): String {
-        val id = WhisperModelManager.SMALL_ACFT_MODEL
-        if (!WhisperModelManager.isReady(context, id)) {
-            Log.w(TAG, "hint echo over speech, and $id isn't downloaded: window dropped")
-            return ""
+    internal data class EchoRetryResult(val modelId: String?, val text: String)
+
+    /** 힌트 에코가 감지된 윈도우를 다운로드된 CPU 모델(`small-acft` 우선, 미설치 시 타 CPU 모델)로 재전사한다. */
+    private suspend fun echoRetry(
+        context: Context,
+        settings: Settings,
+        part: FloatArray,
+        biasPrompt: String? = null,
+    ): EchoRetryResult {
+        val id = OnDeviceStt.pickCpuFallbackModel(preferFast = true) { WhisperModelManager.isReady(context, it) }
+        if (id == null) {
+            Log.w(TAG, "hint echo over speech, and no CPU model is downloaded: window dropped")
+            return EchoRetryResult(null, "")
         }
-        return runCatching { LocalWhisperStt.transcribe(context, settings.copy(sttModel = id), part).trim() }
+        val text = runCatching {
+            LocalWhisperStt.transcribe(context, settings.copy(sttModel = id), part, biasPrompt = biasPrompt).trim()
+        }
             .onFailure { Log.w(TAG, "hint echo retry on $id failed", it) }
             .getOrDefault("")
+        return EchoRetryResult(id, text)
     }
 
     /**

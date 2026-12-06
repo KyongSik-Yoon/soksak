@@ -2,6 +2,7 @@ package com.voicerewriter
 
 import android.content.Context
 import android.util.Log
+import com.voicerewriter.textproc.VocabCorrector
 import com.voicerewriter.textproc.VocabEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -13,32 +14,164 @@ import java.io.File
  * Stores the personal vocabulary as JSON in filesDir/vocab.json. On-device only —
  * never uploaded. Small list, so we read/write the whole file each time.
  */
-class VocabRepository(context: Context) {
+class VocabRepository internal constructor(private val file: File) {
 
-    private val file = File(context.applicationContext.filesDir, "vocab.json")
+    constructor(context: Context) : this(File(context.applicationContext.filesDir, "vocab.json"))
 
-    suspend fun get(): List<VocabEntry> = withContext(Dispatchers.IO) {
-        if (!file.exists()) return@withContext emptyList()
+    companion object {
+        /** vocab.json 동시 읽기/쓰기 충돌을 막는 프로세스 전역 락. */
+        private val fileLock = Any()
+
+        private const val MAX_DIFF_TOKENS = 400
+        private const val MAX_HUNK_BEFORE = 4
+        private const val MAX_HUNK_AFTER = 3
+        private const val MAX_EDITS_PER_LEARN = 5
+
+        private val DIFF_TOKEN_RE = Regex("[\\p{L}\\p{N}'’.@/_+#:-]+")
+
+        /** 양쪽 끝에 동일하게 붙은 한국어 조사 접미사(긴 조사 우선 매칭). */
+        private val KOREAN_PARTICLE_SUFFIXES = listOf(
+            "에서", "에게", "으로", "까지", "부터", "처럼", "보다", "이랑",
+            "은", "는", "이", "가", "을", "를", "의", "에", "로", "과", "와", "도", "만", "랑",
+        )
+
+        /**
+         * 편집 전후 문장에서 단어 단위 LCS diff로 치환 구간을 추출하고,
+         * 양쪽 끝에 동일하게 붙은 한국어 조사를 제거해 학습할 `(wrong, right)` 목록을 반환한다.
+         */
+        internal fun extractCorrections(original: String, edited: String): List<Pair<String, String>> {
+            val a = tokenizeForDiff(original)
+            val b = tokenizeForDiff(edited)
+            if (a.isEmpty() || b.isEmpty()) return emptyList()
+            if (a.size > MAX_DIFF_TOKENS || b.size > MAX_DIFF_TOKENS) return emptyList()
+
+            val m = a.size
+            val n = b.size
+            val dp = Array(m + 1) { IntArray(n + 1) }
+            for (i in m - 1 downTo 0) {
+                for (j in n - 1 downTo 0) {
+                    dp[i][j] = if (a[i].equals(b[j], ignoreCase = true)) {
+                        dp[i + 1][j + 1] + 1
+                    } else {
+                        maxOf(dp[i + 1][j], dp[i][j + 1])
+                    }
+                }
+            }
+
+            val anchors = ArrayList<Pair<Int, Int>>()
+            var i = 0
+            var j = 0
+            while (i < m && j < n) {
+                when {
+                    a[i].equals(b[j], ignoreCase = true) -> {
+                        anchors.add(i to j)
+                        i++; j++
+                    }
+                    dp[i + 1][j] >= dp[i][j + 1] -> i++
+                    else -> j++
+                }
+            }
+            anchors.add(m to n)
+
+            val subs = ArrayList<Pair<String, String>>()
+            var prevA = 0
+            var prevB = 0
+            var changedHunks = 0
+            for ((ai, bj) in anchors) {
+                val beforeSlice = a.subList(prevA, ai)
+                val afterSlice = b.subList(prevB, bj)
+                prevA = ai + 1
+                prevB = bj + 1
+                if (beforeSlice.isEmpty() && afterSlice.isEmpty()) continue
+                changedHunks++
+                if (beforeSlice.isEmpty() || afterSlice.isEmpty()) continue
+                // 안전 상한: diff 구간이 과도하게 길면 문장 재작성으로 간주하고 학습하지 않는다.
+                if (beforeSlice.size > MAX_HUNK_BEFORE || afterSlice.size > MAX_HUNK_AFTER) continue
+                if (beforeSlice.size >= 3 && afterSlice.size >= 3) continue
+                val (wrong, right) = stripSharedKoreanParticle(
+                    beforeSlice.joinToString(" "),
+                    afterSlice.joinToString(" "),
+                )
+                if (wrong.equals(right, ignoreCase = true)) continue
+                if (isLearnableTerm(wrong) && isLearnableTerm(right)) {
+                    subs.add(wrong to right)
+                }
+            }
+            if (changedHunks > MAX_EDITS_PER_LEARN || subs.isEmpty() || subs.size > MAX_EDITS_PER_LEARN) {
+                return emptyList()
+            }
+            return subs
+        }
+
+        private fun tokenizeForDiff(text: String): List<String> =
+            DIFF_TOKEN_RE.findAll(text)
+                .map { it.value.trim('.', '\'', '’', '-', '/', ':') }
+                .filter { it.isNotEmpty() }
+                .toList()
+
+        internal fun stripSharedKoreanParticle(wrong: String, right: String): Pair<String, String> {
+            for (p in KOREAN_PARTICLE_SUFFIXES) {
+                if (wrong.endsWith(p) && right.endsWith(p)) {
+                    val wStem = wrong.substring(0, wrong.length - p.length).trim()
+                    val rStem = right.substring(0, right.length - p.length).trim()
+                    if (wStem.length >= 2 && rStem.length >= 2) {
+                        return wStem to rStem
+                    }
+                }
+            }
+            return wrong to right
+        }
+
+        private fun isLearnableTerm(s: String): Boolean {
+            if (s.length < 2 || s.length > 40) return false
+            if ('@' in s) return false
+            val lower = s.lowercase()
+            if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("www.")) return false
+            if (s.none { it.isLetter() }) return false
+            return s.all { it.isLetterOrDigit() || it in " .'’-_/+:#" }
+        }
+    }
+
+    /** 임시 파일에 쓴 뒤 renameTo로 원자적 교체한다. */
+    private fun writeAtomically(content: String) = synchronized(fileLock) {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, "${file.name}.tmp")
         try {
-            val arr = JSONArray(file.readText())
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val canonical = o.optString("canonical").trim()
-                if (canonical.isEmpty()) return@mapNotNull null
-                val aliasArr = o.optJSONArray("aliases")
-                val aliases = if (aliasArr != null)
-                    (0 until aliasArr.length()).map { aliasArr.optString(it).trim() }.filter { it.isNotEmpty() }
-                else emptyList()
-                val expansion = o.optString("expansion").trim().ifEmpty { null }
-                val source = o.optString("source").trim().ifEmpty { "manual" }
-                val learnedArr = o.optJSONArray("learnedAliases")
-                val learned = if (learnedArr != null)
-                    (0 until learnedArr.length()).map { learnedArr.optString(it).trim() }.filter { it.isNotEmpty() }
-                else emptyList()
-                VocabEntry(canonical, aliases, expansion, source, learned)
+            tmp.writeText(content)
+            if (!tmp.renameTo(file)) {
+                file.writeText(content)
+                tmp.delete()
             }
         } catch (e: Exception) {
-            Log.e("VocabRepository", "failed to read $file", e); emptyList()
+            runCatching { tmp.delete() }
+            throw e
+        }
+    }
+
+    suspend fun get(): List<VocabEntry> = withContext(Dispatchers.IO) {
+        synchronized(fileLock) {
+            if (!file.exists()) return@synchronized emptyList()
+            try {
+                val arr = JSONArray(file.readText())
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val canonical = o.optString("canonical").trim()
+                    if (canonical.isEmpty()) return@mapNotNull null
+                    val aliasArr = o.optJSONArray("aliases")
+                    val aliases = if (aliasArr != null)
+                        (0 until aliasArr.length()).map { aliasArr.optString(it).trim() }.filter { it.isNotEmpty() }
+                    else emptyList()
+                    val expansion = o.optString("expansion").trim().ifEmpty { null }
+                    val source = o.optString("source").trim().ifEmpty { "manual" }
+                    val learnedArr = o.optJSONArray("learnedAliases")
+                    val learned = if (learnedArr != null)
+                        (0 until learnedArr.length()).map { learnedArr.optString(it).trim() }.filter { it.isNotEmpty() }
+                    else emptyList()
+                    VocabEntry(canonical, aliases, expansion, source, learned)
+                }
+            } catch (e: Exception) {
+                Log.e("VocabRepository", "failed to read $file", e); emptyList()
+            }
         }
     }
 
@@ -65,33 +198,44 @@ class VocabRepository(context: Context) {
     }
 
     /**
-     * Learn name/word corrections from an inline edit. If the user changed a few
-     * individual words (and the token count lines up), remember each wrong→right so
-     * it's right next time. Conservative: skips big rewrites, numbers, emails, URLs.
-     * Returns how many corrections were learned.
+     * 인라인 편집 전후 텍스트의 단어 단위 diff로 오인식 교정 쌍을 자동 학습한다.
+     * 다단어 치환("깃 랩" → "GitLab", "위스퍼 씨피피" → "whisper.cpp")과 양쪽 공통 한국어 조사 제거를 지원한다.
+     * 학습된 `(wrong, right)` 목록을 반환한다.
      */
-    suspend fun learnFromEdit(original: String, edited: String): Int {
-        val re = Regex("[\\p{L}\\p{N}'’.@/-]+")
-        val a = re.findAll(original).map { it.value }.toList()
-        val b = re.findAll(edited).map { it.value }.toList()
-        if (a.isEmpty() || a.size != b.size) return 0 // only position-aligned word fixes
-        val nameLike = Regex("^[\\p{L}][\\p{L}'’-]+$") // alphabetic, len ≥ 2 (no numbers/@/.)
-        val subs = a.indices.mapNotNull { i ->
-            val x = a[i]; val y = b[i]
-            if (!x.equals(y, ignoreCase = true) && nameLike.matches(x) && nameLike.matches(y)) x to y else null
-        }
-        if (subs.isEmpty() || subs.size > 5) return 0 // nothing, or a big rewrite — don't pollute
+    suspend fun learnFromEditDetailed(original: String, edited: String): List<Pair<String, String>> {
+        val subs = extractCorrections(original, edited)
+        if (subs.isEmpty()) return emptyList()
         for ((wrong, right) in subs) learnAlias(wrong, right)
-        return subs.size
+        return subs
     }
 
+    /**
+     * [learnFromEditDetailed]의 기존 호출부 하위 호환 래퍼. 학습된 항목 개수를 반환한다.
+     */
+    suspend fun learnFromEdit(original: String, edited: String): Int =
+        learnFromEditDetailed(original, edited).size
+
+    /** [packageName] 앱 컨텍스트에 맞춰 320자 예산 내 바이어스 프롬프트를 생성한다. */
+    suspend fun biasPromptForPackage(packageName: String?, maxChars: Int = 320): String =
+        VocabCorrector.biasPrompt(get(), maxChars = maxChars, packageName = packageName)
+
     /** The stored file as is, for [Backup]; null when there is no dictionary yet. */
-    suspend fun rawJson(): String? = withContext(Dispatchers.IO) { file.takeIf { it.exists() }?.readText() }
+    suspend fun rawJson(): String? = withContext(Dispatchers.IO) {
+        synchronized(fileLock) { file.takeIf { it.exists() }?.readText() }
+    }
 
     /** Replaces the dictionary with a [Backup]'s array (same format as this file). */
     suspend fun replaceJson(json: String) = withContext(Dispatchers.IO) {
         JSONArray(json) // reject anything that isn't an array before overwriting
-        file.writeText(json)
+        writeAtomically(json)
+    }
+
+    /** 개인 단어장 파일을 삭제한다. */
+    suspend fun clear() = withContext(Dispatchers.IO) {
+        synchronized(fileLock) {
+            runCatching { file.delete() }
+            runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+        }
     }
 
     suspend fun save(entries: List<VocabEntry>) = withContext(Dispatchers.IO) {
@@ -108,6 +252,6 @@ class VocabRepository(context: Context) {
                         put("learnedAliases", JSONArray(e.learnedAliases.map { it.trim() }.filter { it.isNotEmpty() }))
                 })
         }
-        file.writeText(arr.toString())
+        writeAtomically(arr.toString())
     }
 }

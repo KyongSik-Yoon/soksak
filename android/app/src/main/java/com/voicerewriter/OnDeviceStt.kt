@@ -1,6 +1,14 @@
 package com.voicerewriter
 
 import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Resolves the stored [Settings.sttModel] to a concrete on-device Whisper model and runs
@@ -8,6 +16,28 @@ import android.content.Context
  * BubbleService) independent of how a stale or blank model id is handled.
  */
 object OnDeviceStt {
+
+    private const val TAG = "OnDeviceStt"
+
+    /** 유휴 상태 STT 모델을 자동 언로드하기까지의 대기 시간(10분). */
+    internal const val IDLE_UNLOAD_MS = 10 * 60 * 1000L
+
+    /** 프로세스 전역 `ADSP_LIBRARY_PATH` `setenv` 호출 직렬화용 공통 락. */
+    internal val adspEnvLock = Any()
+
+    /** 직전 전사에서 NPU 오류로 CPU 자동 폴백이 발생했을 때 사용된 CPU 모델 ID(정상 전사 시 null). */
+    @Volatile
+    var lastFallbackModel: String? = null
+        private set
+
+    internal fun resetFallbackState() {
+        lastFallbackModel = null
+    }
+
+    private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scheduleLock = Any()
+    @Volatile private var activeEngine: SpeechEngine? = null
+    @Volatile private var idleUnloadJob: Job? = null
 
     /**
      * Resolve a stored [Settings.sttModel] to a known on-device model id. A blank or unrecognized
@@ -36,21 +66,169 @@ object OnDeviceStt {
         return WhisperModelManager.MODELS.lastOrNull { ready(it.id) }?.id ?: id
     }
 
+    /** 기기에 다운로드된 CPU(WHISPER) 폴백 모델 ID를 반환한다. 없으면 null. */
+    fun findCpuFallbackModel(context: Context): String? =
+        pickCpuFallbackModel(preferFast = false) { WhisperModelManager.isReady(context, it) }
+
+    /**
+     * 다운로드된 CPU(WHISPER) 모델 후보를 선택하는 순수 헬퍼.
+     * - `preferFast = false`: NPU 전체 폴백용(정확도 높은 큰 CPU 모델 우선).
+     * - `preferFast = true`: `echoRetry` 등 단일 윈도우 재시도용(`small-acft` 우선, 미설치 시 타 CPU 모델).
+     */
+    internal fun pickCpuFallbackModel(
+        preferFast: Boolean = false,
+        ready: (String) -> Boolean,
+    ): String? {
+        val cpuModels = WhisperModelManager.MODELS.filter { it.engine == SpeechEngine.WHISPER }
+        return if (preferFast) {
+            cpuModels.firstOrNull { ready(it.id) }?.id
+        } else {
+            cpuModels.lastOrNull { ready(it.id) }?.id
+        }
+    }
+
     /** Is the model this user would actually transcribe with downloaded? */
     fun isReady(context: Context, modelId: String): Boolean =
         WhisperModelManager.isReady(context, resolveModel(context, modelId))
 
-    suspend fun transcribe(context: Context, settings: Settings, samples: FloatArray, biasPrompt: String? = null): String {
+    suspend fun transcribe(
+        context: Context,
+        settings: Settings,
+        samples: FloatArray,
+        biasPrompt: String? = null,
+        previousText: String? = null,
+    ): String {
         val id = resolveModel(context, settings.sttModel)
         val s = if (id != settings.sttModel) settings.copy(sttModel = id) else settings
-        return if (WhisperModelManager.model(id).engine == SpeechEngine.WHISPER)
-            LocalWhisperStt.transcribe(context, s, samples, biasPrompt)
-        else LocalSherpaStt.transcribe(context, s, samples) // no prompt; the dictionary still runs after
+        val engine = WhisperModelManager.model(id).engine
+        activateEngine(engine)
+        return try {
+            if (engine == SpeechEngine.WHISPER) {
+                lastFallbackModel = null
+                LocalWhisperStt.transcribe(context, s, samples, biasPrompt, previousText = previousText)
+            } else {
+                transcribeWithNpuFallback(
+                    modelId = id,
+                    runNpu = { LocalSherpaStt.transcribe(context, s, samples, biasPrompt = biasPrompt) },
+                    findCpuFallback = { findCpuFallbackModel(context) },
+                    runCpuFallback = { cpuId ->
+                        activateEngine(SpeechEngine.WHISPER)
+                        LocalWhisperStt.transcribe(
+                            context,
+                            s.copy(sttModel = cpuId),
+                            samples,
+                            biasPrompt = biasPrompt,
+                            previousText = previousText,
+                        )
+                    },
+                    onFallback = { from, to, cause ->
+                        Log.w(TAG, "NPU 전사 실패($from) → CPU 모델($to)로 1회 자동 폴백: ${cause.message}", cause)
+                    },
+                )
+            }
+        } finally {
+            scheduleIdleUnload()
+        }
+    }
+
+    /**
+     * NPU 전사 중 [NpuLoadGuard] 차단 또는 런타임 예외 발생 시 다운로드된 CPU 모델로 1회 자동 폴백한다.
+     * 코루틴 취소([CancellationException])와 OOM은 폴백하지 않고 그대로 전파한다.
+     */
+    internal suspend fun transcribeWithNpuFallback(
+        modelId: String,
+        runNpu: suspend () -> String,
+        findCpuFallback: () -> String?,
+        runCpuFallback: suspend (String) -> String,
+        onFallback: (fromModel: String, toModel: String, cause: Throwable) -> Unit = { _, _, _ -> },
+    ): String {
+        lastFallbackModel = null
+        return try {
+            runNpu()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: OutOfMemoryError) {
+            throw e
+        } catch (e: Throwable) {
+            val fallbackId = findCpuFallback() ?: throw e
+            onFallback(modelId, fallbackId, e)
+            try {
+                runCpuFallback(fallbackId).also { lastFallbackModel = fallbackId }
+            } catch (fallbackErr: Throwable) {
+                lastFallbackModel = null
+                throw fallbackErr
+            }
+        }
     }
 
     suspend fun warm(context: Context, modelId: String) {
         val id = resolveModel(context, modelId)
-        if (WhisperModelManager.model(id).engine == SpeechEngine.WHISPER) LocalWhisperStt.warm(context, id)
-        else LocalSherpaStt.warm(context, SettingsRepository(context.applicationContext).get().copy(sttModel = id))
+        val engine = WhisperModelManager.model(id).engine
+        activateEngine(engine)
+        try {
+            if (engine == SpeechEngine.WHISPER) LocalWhisperStt.warm(context, id)
+            else LocalSherpaStt.warm(context, SettingsRepository(context.applicationContext).get().copy(sttModel = id))
+        } finally {
+            scheduleIdleUnload()
+        }
+    }
+
+    /**
+     * 메모리 압박 시 상주 STT 모델을 정리한다.
+     * - `aggressive = false`: 비활성 엔진과 [IDLE_UNLOAD_MS] 이상 유휴한 모델을 언로드한다.
+     * - `aggressive = true`: 현재 유휴 상태인 활성 엔진 모델까지 모두 언로드한다.
+     */
+    fun trimMemory(aggressive: Boolean = false) {
+        val active = activeEngine
+        maintenanceScope.launch {
+            if (aggressive) {
+                LocalWhisperStt.releaseIfIdle()
+                LocalSherpaStt.releaseIfIdle()
+            } else {
+                when (active) {
+                    SpeechEngine.WHISPER -> {
+                        LocalSherpaStt.releaseIfIdle()
+                        LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS)
+                    }
+                    SpeechEngine.QNN_WHISPER -> {
+                        LocalWhisperStt.releaseIfIdle()
+                        LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS)
+                    }
+                    null -> {
+                        LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS)
+                        LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun activateEngine(engine: SpeechEngine) {
+        val prev = activeEngine
+        activeEngine = engine
+        if (prev != null && prev != engine) {
+            // 엔진 전환(CPU ↔ NPU): 새 모델을 올리기 전에 비활성 엔진 메모리를 먼저 반납한다.
+            when (engine) {
+                SpeechEngine.WHISPER -> LocalSherpaStt.release()
+                SpeechEngine.QNN_WHISPER -> LocalWhisperStt.release()
+            }
+        } else {
+            // echoRetry 등으로 임시 로드됐던 반대 엔진이 유휴 상태면 정리한다.
+            when (engine) {
+                SpeechEngine.WHISPER -> LocalSherpaStt.releaseIfIdle()
+                SpeechEngine.QNN_WHISPER -> LocalWhisperStt.releaseIfIdle()
+            }
+        }
+    }
+
+    private fun scheduleIdleUnload() {
+        synchronized(scheduleLock) {
+            idleUnloadJob?.cancel()
+            idleUnloadJob = maintenanceScope.launch {
+                delay(IDLE_UNLOAD_MS)
+                LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS)
+                LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS)
+            }
+        }
     }
 }

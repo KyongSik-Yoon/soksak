@@ -43,4 +43,28 @@ class UpdateCheckTest {
         assertNull(UpdateCheck.available)
         assertFalse(UpdateCheck.promptOpen)
     }
+
+    @Test fun `APK 다운로드는 browser_download_url을 우선 사용하고 없으면 API asset URL로 폴백한다`() {
+        val directUrl = "https://github.com/KyongSik-Yoon/soksak/releases/download/build-200/soksak-dev-200.apk"
+        val withDirect = AppUpdater.Release(
+            run = 200,
+            versionCode = 1200L,
+            assetId = 42L,
+            assetName = "soksak-dev-200.apk",
+            size = 1024L,
+            notes = "",
+            downloadUrl = directUrl,
+        )
+        val directReq = AppUpdater.apkDownloadRequest(withDirect)
+        assertEquals(directUrl, directReq.url.toString())
+        assertNull(directReq.header("Accept"))
+
+        val fallbackOnly = build(200)
+        val fallbackReq = AppUpdater.apkDownloadRequest(fallbackOnly)
+        assertEquals(
+            "https://api.github.com/repos/${AppUpdater.REPO}/releases/assets/1",
+            fallbackReq.url.toString(),
+        )
+        assertEquals("application/octet-stream", fallbackReq.header("Accept"))
+    }
 }

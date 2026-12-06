@@ -63,7 +63,9 @@ class SileroVad private constructor(
         fun create(context: Context): SileroVad? = try {
             val bytes = context.assets.open("silero_vad.onnx").use { it.readBytes() }
             val env = OrtEnvironment.getEnvironment()
-            val session = env.createSession(bytes, OrtSession.SessionOptions())
+            val session = OrtSession.SessionOptions().use { opts ->
+                env.createSession(bytes, opts)
+            }
             Log.i("SileroVad", "loaded; inputs=${session.inputNames} outputs=${session.outputNames}")
             SileroVad(env, session)
         } catch (e: Exception) {

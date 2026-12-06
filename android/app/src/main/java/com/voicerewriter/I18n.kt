@@ -20,6 +20,8 @@ object I18n {
             else -> Locale.getDefault().language == "ko"
         }
 
+    fun isKorean(): Boolean = korean
+
     internal val KO: Map<String, String> = mapOf(
         // Header / setup card
         "Settings" to "설정",
@@ -106,6 +108,11 @@ object I18n {
         "90 days" to "90일",
         "Forever" to "계속",
         "Clear all data" to "모든 데이터 지우기",
+        "Clear all data?" to "모든 데이터를 지울까요?",
+        "This permanently deletes your dictation history, stats, saved recordings, personal dictionary, and voice profile on this device. This cannot be undone." to
+            "이 기기에 저장된 받아쓰기 기록, 통계, 보관된 녹음, 개인 단어장, 목소리 프로필이 모두 영구 삭제돼요. 되돌릴 수 없어요.",
+        "Clear" to "지우기",
+        "All on-device data cleared" to "기기의 모든 데이터를 지웠어요",
         "On-device history cleared" to "기기 내 기록을 지웠어요",
 
         // Personalization
@@ -191,8 +198,8 @@ object I18n {
 
         // Quiet mode + bubble model menu
         "Quiet mode" to "조용히 말하기",
-        "For whispering in a quiet office: keeps the whole recording, stops on your own voice level instead of the speech detector, and uses its own model. Also in the bubble's menu (tap the model tab under the bubble)." to
-            "조용한 사무실에서 속삭이듯 말할 때: 녹음을 자르지 않고 전부 쓰며, 음성 감지기 대신 내 목소리 크기로 자동 중지하고, 전용 모델을 써요. 버블 아래 모델 표시를 누르면 나오는 메뉴에서도 켜고 끌 수 있어요.",
+        "For whispering in a quiet office: keeps the whole recording, stops on your own voice level instead of the speech detector, and uses its own model. Also in the bubble's menu (hold or flick up on the bubble)." to
+            "조용한 사무실에서 속삭이듯 말할 때: 녹음을 자르지 않고 전부 쓰며, 음성 감지기 대신 내 목소리 크기로 자동 중지하고, 전용 모델을 써요. 버블을 길게 누르거나 위로 밀면 나오는 메뉴에서도 켜고 끌 수 있어요.",
         "Quiet mode model" to "조용히 말하기 모델",
         "%s · tap to change" to "%s · 탭해서 변경",
         "Speech model" to "음성 모델",
@@ -213,9 +220,20 @@ object I18n {
         "PC not reachable" to "PC에 연결할 수 없어요",
         "PC refused the pairing code" to "PC가 연동 코드를 거부했어요",
         "PC could not copy the text" to "PC에서 글을 복사하지 못했어요",
+        "PC could not type the text" to "PC에서 글을 입력하지 못했어요",
+        "PC could not press Enter" to "PC에서 엔터를 누르지 못했어요",
+        "PC timed out" to "PC 응답 시간이 초과됐어요",
+        "Text is too long for PC" to "글이 너무 길어 PC로 보낼 수 없어요",
+        "PC is busy; try again" to "PC가 바빠요. 잠시 후 다시 시도해 주세요",
+        "Too many wrong codes; wait a moment" to "연동 코드 오류가 너무 많아요. 잠시 기다려 주세요",
+        "PC rejected the request" to "PC가 요청을 거부했어요",
         "PC address is not valid" to "PC 주소가 올바르지 않아요",
         "Send dictations to" to "받아쓴 글 보낼 곳",
         "On the PC" to "PC에서",
+        "PC" to "PC",
+        "PC Auto Enter" to "PC 자동 엔터",
+        "Presses Enter on the PC after typing. Only works when allow_enter = true is set in soksak-daemon config." to
+            "PC에 입력한 직후 엔터를 눌러요. PC의 soksak-daemon 설정에 allow_enter = true가 켜져 있을 때만 동작해요.",
         "Clipboard" to "클립보드",
         "Type it in" to "바로 입력",
         "Copied to its clipboard; paste it where you want it." to "PC 클립보드에 넣어요. 원하는 곳에 붙여넣으세요.",
@@ -223,6 +241,19 @@ object I18n {
             "PC에서 포커스된 창에 바로 입력하고 클립보드에도 넣어요. 컴퓨터가 허용해야 해요: soksak-daemon 설정 파일에 allow_type = true.",
         "Connected. This computer only allows its clipboard; typing needs allow_type = true in its soksak-daemon config." to
             "연결됐어요. 이 컴퓨터는 클립보드만 허용해요. 바로 입력하려면 soksak-daemon 설정 파일에 allow_type = true가 필요해요.",
+        "Connected. Typing works, but this computer did not allow Auto Enter (set allow_enter = true in its soksak-daemon config)." to
+            "연결됐어요. 바로 입력은 되지만 자동 엔터는 허용되지 않았어요(soksak-daemon 설정 파일에 allow_enter = true 필요).",
+        "Paste pairing link" to "연동 링크 붙여넣기",
+        "No soksak://pair link found on clipboard." to "클립보드에 soksak://pair 연동 링크가 없어요.",
+        "Filled from pairing link (%s)." to "연동 링크에서 불러왔어요 (%s).",
+        "Invalid pairing link." to "올바르지 않은 연동 링크예요.",
+        "Paired with %s" to "%s와 연동했어요",
+        "Save profile" to "프로필 저장",
+        "Save PC profile" to "PC 프로필 저장",
+        "Give this computer a short name so you can switch between PCs quickly." to
+            "여러 PC를 빠르게 전환할 수 있도록 짧은 이름을 붙여 주세요.",
+        "e.g. Work laptop" to "예: 업무용 노트북",
+        "Saved PCs" to "저장된 PC",
         "This phone only" to "이 폰만",
         "Phone and PC" to "폰과 PC",
         "PC only" to "PC만",
@@ -346,6 +377,267 @@ object I18n {
         "Allow Soksak to install updates, then come back and tap Update." to
             "속삭의 앱 설치를 허용한 뒤 돌아와 업데이트를 눌러 주세요.",
         "Later" to "나중에",
+
+        // Phase 3 & 4: Audio focus, external mic, Auto Enter exclusions, Voice lock test, Home/Vocab/Compare/Rewrite, Bubble/Tile
+        "Mic busy" to "마이크 점유",
+        "Cancelled" to "취소됨",
+        "Undone" to "실행 취소",
+        "Can't undo" to "취소 불가",
+        "Fix last word" to "방금 말 고치기",
+        "Undo last insert" to "직전 입력 되돌리기",
+        "Soksak bubble" to "속삭 버블",
+        "Auto Enter excluded apps" to "자동 엔터 제외 앱",
+        "%s excluded" to "%s개 제외",
+        "Package names where Auto Enter is skipped (comma or newline separated, e.g. com.kakao.talk, com.Slack)." to
+            "자동 엔터를 적용하지 않을 앱 패키지명을 입력하세요(쉼표나 줄바꿈 구분, 예: com.kakao.talk, com.Slack).",
+        "Audio focus while recording" to "녹음 중 오디오 포커스",
+        "Choose what happens to music or videos playing on your phone while you dictate." to
+            "받아쓰는 동안 재생 중인 음악이나 동영상을 어떻게 처리할지 선택해요.",
+        "Lower volume" to "소리 줄이기",
+        "Pause" to "일시정지",
+        "Prefer Bluetooth or external mic" to "블루투스·외부 마이크 우선",
+        "Route recording to a connected Bluetooth or wired microphone when available" to
+            "블루투스나 유선 외부 마이크가 연결되어 있으면 우선 사용해요",
+        "Voice test & tuning" to "목소리 테스트 · 보강",
+        "Live voice test" to "실시간 목소리 테스트",
+        "Speak normally to check your CAM++ match score and microphone level in real time." to
+            "평소처럼 말하면서 CAM++ 유사도 점수와 마이크 입력 크기를 실시간으로 확인해요.",
+        "Start" to "시작",
+        "Stop" to "중지",
+        "Play" to "재생",
+        "Similarity %s" to "유사도 %s",
+        "Clipping" to "클리핑",
+        "Input %s dB" to "입력 %s dB",
+        "Silence" to "무음",
+        "Matched your voice" to "내 목소리 일치",
+        "Below threshold" to "기준 미만",
+        "Threshold %s" to "기준선 %s",
+        "Couldn't start live voice test." to "실시간 목소리 테스트를 시작할 수 없어요.",
+        "Reinforce with current room sample" to "현재 환경 샘플 보강",
+        "Record 3 seconds of your voice here to adapt your profile to this environment." to
+            "지금 환경에서 3초간 목소리를 녹음해 기존 프로필을 보강해요.",
+        "Recording sample… %ss / 3.0s" to "샘플 녹음 중… %s초 / 3.0초",
+        "Updating voice profile…" to "목소리 프로필 보강 중…",
+        "Add room sample" to "현재 환경 샘플 보강",
+        "Profile updated (similarity %s)." to "프로필을 보강했어요 (유사도 %s).",
+        "Search history…" to "기록 검색…",
+        "All" to "전체",
+        "Sending to PC…" to "PC로 보내는 중…",
+        "Changes saved" to "변경 사항을 저장했어요",
+        "Learned: '%s' → '%s'" to "학습됨: '%s' → '%s'",
+        "Learned %s: '%s' → '%s'" to "%s개 학습됨: '%s' → '%s'",
+        "Not your voice" to "내 목소리 아님",
+        "Nothing recognized" to "인식 결과 없음",
+        "Transcription error" to "변환 오류",
+        "Retry with model" to "모델 선택해 다시 시도",
+        "original" to "원래 모델",
+        "No matching dictations" to "일치하는 기록이 없어요",
+        "Try a different keyword or app filter." to "다른 검색어나 앱 필터를 선택해 보세요.",
+        "Recording" to "녹음",
+        "This recording is no longer on the device." to "이 녹음은 더 이상 기기에 없어요.",
+        "Models" to "모델",
+        "No on-device model is downloaded." to "다운로드된 기기 내 모델이 없어요.",
+        "Pick a recent dictation. It is re-run on every downloaded model with your current language, dictionary and style example." to
+            "최근 받아쓰기를 고르면 현재 언어·단어장·말투 예시로 다운로드된 모든 모델에서 다시 돌려 봐요.",
+        "Run all on every model (to log)" to "모든 녹음을 전체 모델로 실행 (로그)",
+        "Running %s…" to "%s 실행 중…",
+        "No saved recordings yet. Dictate something first (with history on)." to
+            "저장된 녹음이 아직 없어요. 기록 보관을 켠 상태에서 먼저 받아써 보세요.",
+        "(not transcribed)" to "(변환되지 않음)",
+        "(empty)" to "(비어 있음)",
+        "Edit word" to "단어 수정",
+        "Search dictionary…" to "단어장 검색…",
+        "Names and terms the recognizer gets wrong. We snap near-misses back to the correct spelling after you speak, fully on-device. Add known mishearings as aliases (comma-separated) for the tricky ones." to
+            "음성 인식이 자주 틀리는 이름과 용어를 등록하세요. 말한 뒤 비슷한 오인식을 기기 안에서 올바른 표기로 자동 교정해요. 자주 틀리는 표현은 쉼표로 구분해 별칭으로 넣으세요.",
+        "Word, or phrase to expand" to "단어 또는 확장할 문구",
+        "Aliases (optional, comma-separated)" to "별칭 (선택, 쉼표로 구분)",
+        "Expands to (optional snippet, e.g. an email)" to "확장 결과 (선택, 예: 이메일 주소)",
+        "Add" to "추가",
+        "No words yet." to "아직 등록된 단어가 없어요.",
+        "No matching words." to "일치하는 단어가 없어요.",
+        "Empty transcript. Try again." to "인식된 내용이 없어요. 다시 시도해 주세요.",
+        "That recording is no longer on this device." to "해당 녹음이 더 이상 이 기기에 없어요.",
+        "Didn't sound like your registered voice, so nothing was typed. Retry to transcribe it anyway." to
+            "등록된 내 목소리와 달라 입력하지 않았어요. 다시 시도를 누르면 그대로 변환할 수 있어요.",
+        "Didn't catch any audio. Tap and speak a little longer." to "소리가 잡히지 않았어요. 탭해서 조금 더 길게 말해 주세요.",
+
+        // Phase 5: Bubble pills, notifications, LockHandle, Home saved units
+        "No voice" to "음성 없음",
+        "Not sent" to "미전송",
+        "Copied" to "복사됨",
+        "No access" to "권한 끊김",
+        "No PC" to "PC 미연결",
+        "PC clip" to "PC 복사",
+        "PC typed" to "PC 입력",
+        "To PC" to "PC 전송",
+        "Not you" to "타인 음성",
+        "No text" to "결과 없음",
+        "Failed" to "실패",
+        "Tap to dictate · hold for the menu" to "탭해서 받아쓰기 · 길게 눌러 메뉴 열기",
+        "Soksak: dictate to PC" to "속삭: PC로 받아쓰기",
+        "%sm" to "%s분",
+        "%sh" to "%s시간",
+        "%s (loading)" to "%s (불러오는 중)",
+
+        // Phase 5: AccessibilityConsent
+        "Turn on auto-insert" to "자동 입력 켜기",
+        "Soksak uses Android's Accessibility service for one job: typing your dictated and rewritten text into the field you're focused on." to
+            "속삭은 Android 접근성 서비스를 오직 한 가지 목적에만 사용해요: 받아쓴 글을 현재 선택된 입력창에 바로 써 넣는 일이에요.",
+        "What it accesses" to "접근하는 내용",
+        "The text field you're currently focused in, so it can place your text there." to
+            "글을 써 넣을 수 있도록 현재 포커스된 텍스트 입력창만 확인해요.",
+        "How it's used" to "사용 방식",
+        "Only to insert your text. Nothing is collected, stored, logged, or sent off your phone." to
+            "오직 글을 입력하는 데만 쓰여요. 화면 내용을 수집·저장·기록하거나 기기 밖으로 보내지 않아요.",
+        "You stay in control" to "언제든 제어 가능",
+        "Turn it off anytime in Android Settings → Accessibility, or skip it and paste manually." to
+            "Android 설정 → 접근성에서 언제든 끌 수 있고, 건너뛰고 직접 붙여넣기로 써도 돼요.",
+        "I understand, open settings" to "이해했어요, 설정 열기",
+        "Not now" to "나중에",
+
+        // Phase 5: OnboardingActivity
+        "%s arriving · %s%% · keep going" to "%s 받는 중 · %s%% · 계속 진행하세요",
+        "Talk anywhere.\nKeep everything." to "어디서든 말하세요.\n내 폰에만 남겨요.",
+        "Soksak turns your voice into text, right on your phone. Setup takes a minute." to
+            "속삭은 내 폰에서 바로 목소리를 글로 바꿔요. 설정은 1분이면 끝나요.",
+        "WhatsApp · Gmail · Slack · Notes · anywhere you type" to "카카오톡 · Gmail · Slack · 메모 · 입력하는 모든 곳",
+        "Get started" to "시작하기",
+        "100% on-device · open source" to "100% 기기 내 처리 · 오픈소스",
+        "Your voice never leaves this phone" to "목소리는 이 폰 밖으로 나가지 않아요",
+        "Other dictation apps send your voice to a server. Soksak doesn't, so it sets itself up here. Takes about a minute." to
+            "다른 받아쓰기 앱은 목소리를 서버로 보내요. 속삭은 보내지 않아서 이 기기에 바로 준비해요. 약 1분 걸려요.",
+        "Setting up" to "준비 중",
+        "Works offline · no account · nothing uploaded" to "오프라인 동작 · 계정 없음 · 업로드 없음",
+        "Try again" to "다시 시도",
+        "Continue" to "계속",
+        "Continue while it sets up" to "준비하는 동안 계속하기",
+        "READY" to "준비됨",
+        "FAILED" to "실패",
+        "STARTING" to "시작 중",
+        "Let Soksak hear you" to "속삭이 목소리를 들을 수 있게 해 주세요",
+        "This is the one thing it genuinely can't work without. Your audio is turned into text by the model you just downloaded. Never saved to a file, never uploaded." to
+            "이 권한 없이는 받아쓰기가 동작할 수 없어요. 방금 받은 기기 내 모델이 목소리를 글로 바꾸며, 외부로 업로드하지 않아요.",
+        "Microphone allowed" to "마이크 허용됨",
+        "Microphone is blocked" to "마이크 권한이 차단되어 있어요",
+        "Android won't ask again. Open App info → Permissions → Microphone and switch it on." to
+            "Android에서 권한을 다시 묻지 않아요. 앱 정보 → 권한 → 마이크에서 직접 켜 주세요.",
+        "Open settings" to "설정 열기",
+        "Allow microphone" to "마이크 허용",
+        "Set up later" to "나중에 설정하기",
+        "Auto-insert is on" to "자동 입력이 켜졌어요",
+        "Your text will drop straight into whatever you're typing in." to "받아쓴 글이 지금 입력 중인 창에 바로 들어가요.",
+        "No problem, clipboard it is" to "괜찮아요, 클립보드로 쓸게요",
+        "Without auto-insert, Soksak copies your finished text so you can paste it yourself. You can enable auto-insert anytime in Settings." to
+            "자동 입력 없이도 받아쓴 글을 클립보드에 복사해 드려요. 설정에서 언제든 자동 입력을 켤 수 있어요.",
+        "Let it type for you" to "대신 입력할 수 있게 해 주세요",
+        "It only inserts your text. It never reads your screen." to "받아쓴 글만 입력해요. 화면 내용은 읽지 않아요.",
+        "Downloaded app" to "설치된 앱",
+        "Find this switch and turn it on." to "이 스위치를 찾아 켜 주세요.",
+        "Android will ask you to confirm. That's normal." to "Android가 확인 창을 띄울 수 있어요. 정상적인 절차예요.",
+        "Open Accessibility settings" to "접근성 설정 열기",
+        "I've already turned it on" to "이미 켰어요",
+        "Skip, I'll paste manually" to "건너뛰기, 직접 붙여넣을게요",
+        "Show the tap-to-talk bubble" to "탭해서 말하는 버블 띄우기",
+        "Appears when there's a text field to type into, and goes away when you're done." to
+            "입력할 수 있는 창이 있을 때 나타나고, 끝나면 사라져요.",
+        "Allow" to "허용",
+        "Try it once" to "한 번 말해 보세요",
+        "Tap the circle and read this aloud, or say anything you like." to
+            "동그라미를 눌러 아래 문장을 읽거나, 아무 말이나 해 보세요.",
+        "Let's meet with Sarah at two thirty tomorrow to go over the launch plan." to
+            "내일 오후 두 시 반에 지수랑 만나서 출시 일정 같이 확인해 보자.",
+        "Speech model %s%% · almost there" to "음성 모델 %s%% · 거의 다 됐어요",
+        "Needs the microphone · go back a step" to "마이크 권한이 필요해요 · 이전 단계로 돌아가세요",
+        "Tap to talk" to "눌러서 말하기",
+        "That was all on your phone." to "모든 과정이 이 폰 안에서 끝났어요.",
+        "No account, no upload, no server. Here's what you just said:" to "계정도, 업로드도, 서버도 없어요. 방금 하신 말이에요:",
+        "Soksak wrote" to "속삭이 받아쓴 글",
+        "Nice, that worked" to "좋아요, 잘 동작했어요",
+        "Skip for now" to "지금은 건너뛰기",
+        "You're all set." to "준비가 모두 끝났어요.",
+        "Tap the bubble to talk, and tap again to finish. Hold it for models and settings. Everything stays on your phone." to
+            "버블을 눌러 말하고, 다시 눌러 끝내세요. 길게 누르면 모델과 설정 메뉴가 열려요. 모든 내용은 이 폰에만 남아요.",
+        "Downloading" to "받는 중",
+        "Teach it your words" to "자주 쓰는 단어 가르치기",
+        "Names, jargon, contacts. All learned on-device." to "이름, 전문 용어, 연락처까지 모두 기기 안에서 학습해요.",
+        "%s set up" to "%s개 설정됨",
+        "Set up" to "설정하기",
+        "Every permission here can be changed later in Settings." to "모든 권한은 나중에 설정에서 언제든 바꿀 수 있어요.",
+        "Start using Soksak" to "속삭 시작하기",
+
+        // Phase 5: RewriteActivity
+        "Dictation corrections" to "받아쓰기 교정",
+        "Tap to fix a mis-heard name after dictation." to "받아쓰기 후 잘못 인식된 이름이나 단어를 탭해서 바로 고쳐요.",
+        "Dictated ✓" to "받아쓰기 완료 ✓",
+        "Got a name wrong? Tap to fix." to "틀린 단어가 있나요? 탭해서 고치세요.",
+        "No connection. Check your network, or switch to on-device in Settings." to
+            "네트워크에 연결할 수 없어요. 연결을 확인하거나 설정에서 기기 내 모델로 전환해 주세요.",
+        "That took too long. Try again." to "응답 시간이 초과됐어요. 다시 시도해 주세요.",
+        "Check your API key in Settings." to "설정에서 API 키를 확인해 주세요.",
+        "Microphone permission denied." to "마이크 권한이 거부됐어요.",
+        "Nothing to insert. Try again." to "입력할 내용이 없어요. 다시 시도해 주세요.",
+        "On-device model not downloaded. Open Settings → Models & language." to
+            "기기 내 모델이 아직 없어요. 설정 → 모델 · 언어에서 받아 주세요.",
+        "Finishing setup" to "준비 마무리 중",
+        "Your speech model is still downloading. I'll start listening the moment it's ready." to
+            "음성 모델을 아직 받는 중이에요. 준비가 끝나면 바로 듣기 시작할게요.",
+        "Speak now. I'll stop when you pause." to "지금 말씀하세요. 말을 멈추면 자동으로 끝나요.",
+        "Speak now. Tap Done when you're finished." to "지금 말씀하세요. 다 말하면 완료를 누르세요.",
+        "Discard" to "버리기",
+        "Insert" to "입력",
+        "Your recording is saved on this device. Nothing was lost." to
+            "녹음은 이 기기에 안전하게 저장돼 있어요. 잃어버린 내용은 없어요.",
+        "Record again" to "다시 녹음",
+
+        // Phase 5: LearnedVocabActivity, ContactsImportActivity, FixDictationActivity
+        "Learned words" to "학습된 단어",
+        "When you fix a name while reviewing dictation, Soksak remembers it so it's right next time. Tap ✕ to undo anything it learned by mistake." to
+            "받아쓰기를 수정할 때 고친 이름이나 단어를 속삭이 기억해 다음부터 올바르게 써요. 잘못 학습된 항목은 ✕를 눌러 취소할 수 있어요.",
+        "No auto-learned words yet." to "아직 자동으로 학습된 단어가 없어요.",
+        "heard \"%s\", inserts \"%s\"" to "\"%s\"로 들리면 \"%s\"(으)로 입력",
+        "Undo" to "되돌리기",
+        "Names are split into individual words so company/role labels don't get added as one entry. Uncheck anything you don't want." to
+            "회사명이나 직함이 한꺼번에 들어가지 않도록 이름을 단어별로 나눴어요. 필요 없는 항목은 체크를 풀어 주세요.",
+        "Contacts permission denied. Enable it in system settings to import." to
+            "연락처 권한이 거부됐어요. 가져오려면 시스템 설정에서 권한을 허용해 주세요.",
+        "Reading contacts…" to "연락처 읽는 중…",
+        "No new names found." to "새로 추가할 이름이 없어요.",
+        "Select all" to "전체 선택",
+        "Added %s to dictionary" to "단어장에 %s개를 추가했어요",
+        "Add %s to dictionary" to "단어장에 %s개 추가",
+        "Fix a word" to "단어 고치기",
+        "No recent dictation to fix." to "고칠 최근 받아쓰기가 없어요.",
+        "Close" to "닫기",
+        "Tap the word the recognizer got wrong, then type the correct spelling. We'll remember it for next time." to
+            "잘못 인식된 단어를 누르고 올바른 표기를 입력하세요. 다음부터 기억해서 맞게 써요.",
+        "Correct \"%s\"" to "\"%s\" 고치기",
+        "Correct spelling" to "올바른 표기",
+        "Learned: %s → %s" to "학습됨: %s → %s",
+
+        // Phase 5: DeviceFit & AppUpdater
+        "This phone is about %sMB short of free space for the speech model. Free some up and reopen Soksak, or the download will stop partway." to
+            "음성 모델을 받기엔 저장 공간이 약 %sMB 부족해요. 공간을 조금 비우고 속삭을 다시 열어 주세요. 그렇지 않으면 다운로드가 중간에 멈출 수 있어요.",
+        "unknown RAM" to "RAM 확인 불가",
+        "This device: %s — recommended: %s" to "이 기기: %s — 추천: %s",
+        "GitHub's hourly limit for anonymous checks is used up. Try again later." to
+            "GitHub 익명 확인 시간당 한도를 모두 썼어요. 잠시 후 다시 시도해 주세요.",
+        "Couldn't find %s." to "%s을(를) 찾을 수 없어요.",
+        "GitHub returned %s." to "GitHub에서 오류 %s을(를) 반환했어요.",
+        "release %s" to "릴리스 %s",
+        "Release %s has no %s." to "릴리스 %s에 %s 파일이 없어요.",
+        "GitHub didn't return a download link (%s)." to "GitHub에서 다운로드 링크를 받지 못했어요 (%s).",
+        "the releases" to "릴리스 목록",
+        "Latest release '%s' is not an app build." to "최신 릴리스 '%s'는 앱 빌드가 아니에요.",
+        "Build %s has no APK attached." to "빌드 %s에 APK 파일이 없어요.",
+        "the code patch" to "코드 패치",
+        "Empty code patch." to "코드 패치 파일이 비어 있어요.",
+        "Code patch download too large." to "코드 패치 용량이 너무 커요.",
+        "Code patch size out of bounds: %s" to "코드 패치 크기가 허용 범위를 벗어났어요: %s",
+        "Code patch exceeds expected size (%s bytes)." to "코드 패치 크기가 예상 크기(%s바이트)를 초과했어요.",
+        "Code patch size mismatch: expected %s, got %s." to "코드 패치 크기가 일치하지 않아요(예상 %s, 실제 %s).",
+        "the APK" to "APK 파일",
+        "Empty download." to "다운로드된 파일이 비어 있어요.",
+        "Installer opened. Confirm there to finish." to "설치 화면을 열었어요. 거기서 확인을 누르면 완료돼요.",
     )
 }
 

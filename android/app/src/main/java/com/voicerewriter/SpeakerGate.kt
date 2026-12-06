@@ -2,7 +2,9 @@ package com.voicerewriter
 
 import android.util.Log
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 
@@ -39,6 +41,8 @@ object SpeakerGate {
 
     private const val MAX_GAP_SAMPLES = (0.30 * SR).toInt() // 4800
     internal const val SEG_PAD_SAMPLES = (0.15 * SR).toInt() // 2400
+    /** 이 마진보다 더 이전에서 끝난 세그먼트는 이후 오디오와 절대 병합되지 않는다. */
+    internal const val FINALIZED_MARGIN_SAMPLES = SEG_PAD_SAMPLES + MAX_GAP_SAMPLES // 7200
     private const val EDGE_PAD_SAMPLES = (0.10 * SR).toInt() // 1600
     private const val FADE_SAMPLES = (0.010 * SR).toInt() // 160 (10 ms)
 
@@ -76,6 +80,46 @@ object SpeakerGate {
         var inSeg = false
         var start = 0
         for (i in probs.indices) {
+            val active = probs[i] >= SPEECH_END_PROB
+            if (active && !inSeg) {
+                inSeg = true
+                start = i * VAD_CHUNK
+            } else if (!active && inSeg) {
+                inSeg = false
+                segs.add(Segment(start, i * VAD_CHUNK))
+            }
+        }
+        if (inSeg) segs.add(Segment(start, probs.size * VAD_CHUNK))
+        if (segs.isEmpty()) return emptyList()
+
+        val merged = ArrayList<Segment>()
+        var cs = max(0, segs[0].start - SEG_PAD_SAMPLES)
+        var ce = min(nSamples, segs[0].end + SEG_PAD_SAMPLES)
+        for (k in 1 until segs.size) {
+            val s2 = max(0, segs[k].start - SEG_PAD_SAMPLES)
+            val e2 = min(nSamples, segs[k].end + SEG_PAD_SAMPLES)
+            if (s2 - ce <= MAX_GAP_SAMPLES) {
+                ce = max(ce, e2)
+            } else {
+                merged.add(Segment(cs, ce))
+                cs = s2
+                ce = e2
+            }
+        }
+        merged.add(Segment(cs, ce))
+        return merged
+    }
+
+    /**
+     * [probs] 리스트의 [startFrame] 인덱스부터 활성 세그먼트를 추출한다.
+     * 이미 병합·채점이 완전히 끝난 앞선 세그먼트를 건너뛰어 O(N²) 재스캔과 `toFloatArray()` 복사를 없앤다.
+     */
+    internal fun activeSegmentsFrom(probs: List<Float>, nSamples: Int, startFrame: Int = 0): List<Segment> {
+        val segs = ArrayList<Segment>()
+        var inSeg = false
+        var start = 0
+        val from = startFrame.coerceIn(0, probs.size)
+        for (i in from until probs.size) {
             val active = probs[i] >= SPEECH_END_PROB
             if (active && !inSeg) {
                 inSeg = true
@@ -311,19 +355,23 @@ class SpeakerGateSession(
     private val threshold: Float = SpeakerGate.SIM_THRESHOLD,
     /** 로그에서 어느 오디오 경로(mic / isolated / mic-fallback)의 게이트인지 구분한다. */
     private val label: String = "mic",
+    private val onClose: (() -> Unit)? = null,
 ) {
     private val lock = Any()
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "SpeakerGateScorer").apply { isDaemon = true }
     }
+    private val closeNotified = AtomicBoolean(false)
 
     private val probs = ArrayList<Float>()
     private val scored = ArrayList<SpeakerGate.ScoredWindow>()
+    private val scoredKeys = HashSet<Long>()
 
     private var totalSamples = 0
     private var scoringInFlight = false
-    private var lastScoredSegmentsHash = 0
     private var scoredUpToSample = 0
+    /** 병합·채점이 완전히 완료된 앞선 세그먼트까지의 VAD 프레임 커서. */
+    private var settledProbCursor = 0
 
     // 타겟 화자 기준 Auto-stop 상태
     private var targetSpeechStarted = false
@@ -340,13 +388,21 @@ class SpeakerGateSession(
 
     @Volatile private var stopped = false
 
+    private fun windowKey(start: Int, end: Int): Long =
+        (start.toLong() shl 32) or (end.toLong() and 0xFFFF_FFFFL)
+
+    private fun notifyClosed() {
+        if (closeNotified.compareAndSet(false, true)) {
+            onClose?.invoke()
+        }
+    }
+
     /**
      * 매 VAD 프레임마다 호출한다. Auto-stop 조건을 만족하면 true를 반환한다.
      * [allowAutoStop]이 false이면(예: VoxLock이 정상 음성을 통과시키는 중의 보조 micGate)
      * 백그라운드 채점과 상태 갱신만 수행하고 자동 중지를 발동·소비하지 않는다.
      */
     fun onVadFrame(prob: Float, endSample: Int, allowAutoStop: Boolean = true): Boolean {
-        var shouldSchedule = false
         var fireNow = false
 
         synchronized(lock) {
@@ -362,11 +418,15 @@ class SpeakerGateSession(
                 rawLatestActiveSample = endSample
             }
 
-            // 아직 채점할 활성 세그먼트 여지가 있으면 백그라운드 스레드 깨움
+            // 아직 채점할 활성 세그먼트 여지가 있으면 백그라운드 스레드 깨움 (종료 레이스 차단 위해 lock 내부에서 제출)
             if (!scoringInFlight && totalSamples - scoredUpToSample >= SpeakerGate.HOP_SAMPLES) {
                 if (rawLatestActiveSample > scoredUpToSample || totalSamples - rawLatestActiveSample <= SpeakerGate.SEG_PAD_SAMPLES + SpeakerGate.HOP_SAMPLES) {
                     scoringInFlight = true
-                    shouldSchedule = true
+                    try {
+                        executor.execute { runBackgroundScoring() }
+                    } catch (_: RejectedExecutionException) {
+                        scoringInFlight = false
+                    }
                 }
             }
 
@@ -381,9 +441,6 @@ class SpeakerGateSession(
             }
         }
 
-        if (shouldSchedule) {
-            executor.execute { runBackgroundScoring() }
-        }
         return fireNow
     }
 
@@ -447,15 +504,17 @@ class SpeakerGateSession(
 
     /** [StreamingWhisper]가 녹음 중 조각 `[from, to)`를 읽을 때 확정된 비타겟 세그먼트만 0 마스킹한다. */
     fun maskStreamingChunk(from: Int, to: Int, rawSlice: ShortArray): ShortArray {
+        val effectiveTo = min(to, from + rawSlice.size)
+        if (rawSlice.isEmpty() || effectiveTo <= from) return rawSlice
         val snapshotProbs: FloatArray
         val snapshotScored: List<SpeakerGate.ScoredWindow>
         val curTotal: Int
         synchronized(lock) {
+            if (scored.isEmpty()) return rawSlice
             snapshotProbs = probs.toFloatArray()
             snapshotScored = scored.toList()
             curTotal = totalSamples
         }
-        if (rawSlice.isEmpty() || snapshotScored.isEmpty()) return rawSlice
 
         val segments = SpeakerGate.activeSegments(snapshotProbs, curTotal)
         // 아직 끝나가는 진행 중인 마지막 세그먼트는 미확정 창이 있을 수 있으므로
@@ -464,19 +523,19 @@ class SpeakerGateSession(
         val zeroRanges = ArrayList<SpeakerGate.Segment>()
         for (seg in segments) {
             if (seg.end > curTotal - settledMargin) continue
-            if (seg.end <= from || seg.start >= to) continue
+            if (seg.end <= from || seg.start >= effectiveTo) continue
             val wins = snapshotScored.filter { w -> w.end > seg.start && w.start < seg.end }
             val streamingFloor = min(threshold, SpeakerGate.FALLBACK_SIM)
             if (wins.isNotEmpty() && wins.none { it.similarity >= streamingFloor }) {
-                zeroRanges.add(SpeakerGate.Segment(max(seg.start, from), min(seg.end, to)))
+                zeroRanges.add(SpeakerGate.Segment(max(seg.start, from), min(seg.end, effectiveTo)))
             }
         }
         if (zeroRanges.isEmpty()) return rawSlice
 
         val copy = rawSlice.copyOf()
         for (zr in zeroRanges) {
-            val rs = zr.start - from
-            val re = zr.end - from
+            val rs = (zr.start - from).coerceIn(0, copy.size)
+            val re = (zr.end - from).coerceIn(rs, copy.size)
             for (i in rs until re) copy[i] = 0
         }
         return copy
@@ -488,7 +547,10 @@ class SpeakerGateSession(
                 val task = nextWindowTask() ?: break
                 val sim = runCatching { scorer(task.start, task.end - task.start) }.getOrDefault(-1f)
                 synchronized(lock) {
-                    scored.add(SpeakerGate.ScoredWindow(task.start, task.end, sim))
+                    val key = windowKey(task.start, task.end)
+                    if (scoredKeys.add(key)) {
+                        scored.add(SpeakerGate.ScoredWindow(task.start, task.end, sim))
+                    }
                     scoredUpToSample = max(scoredUpToSample, task.end)
                     if (sim >= threshold) {
                         if (!targetSpeechStarted) {
@@ -514,16 +576,31 @@ class SpeakerGateSession(
     private fun nextWindowTask(): SpeakerGate.Segment? = synchronized(lock) {
         if (stopped) return null
         val nSamples = totalSamples
-        val segs = SpeakerGate.activeSegments(probs.toFloatArray(), nSamples)
+        val segs = SpeakerGate.activeSegmentsFrom(probs, nSamples, settledProbCursor)
+        var canAdvanceCursor = true
         for (seg in segs) {
             val len = seg.end - seg.start
-            if (len < SpeakerGate.MIN_SEG_SAMPLES) continue
+            // 이후 어떤 프레임이 와도 병합될 수 없는 확정 세그먼트인지 판정(엄격 부등호: MAX_GAP 경계 포함 병합 배제)
+            val segFinalized = seg.end < nSamples - SpeakerGate.FINALIZED_MARGIN_SAMPLES
+            if (len < SpeakerGate.MIN_SEG_SAMPLES) {
+                if (canAdvanceCursor && segFinalized) {
+                    settledProbCursor = max(settledProbCursor, seg.end / SpeakerGate.VAD_CHUNK)
+                } else {
+                    canAdvanceCursor = false
+                }
+                continue
+            }
 
             // 진행 중 아직 0.8s에 도달하지 않은 마지막 세그먼트는 녹음 중에는 기다렸다가 채점
             val segSettled = seg.end <= nSamples - SpeakerGate.SEG_PAD_SAMPLES
             if (len <= SpeakerGate.WIN_SAMPLES) {
                 if (segSettled && !alreadyScoredLocked(seg.start, seg.end)) {
                     return SpeakerGate.Segment(seg.start, seg.end)
+                }
+                if (canAdvanceCursor && segFinalized) {
+                    settledProbCursor = max(settledProbCursor, seg.end / SpeakerGate.VAD_CHUNK)
+                } else {
+                    canAdvanceCursor = false
                 }
                 continue
             }
@@ -543,75 +620,99 @@ class SpeakerGateSession(
                     return SpeakerGate.Segment(tailStart, seg.end)
                 }
             }
+            if (canAdvanceCursor && segFinalized) {
+                settledProbCursor = max(settledProbCursor, seg.end / SpeakerGate.VAD_CHUNK)
+            } else {
+                canAdvanceCursor = false
+            }
         }
         null
     }
 
     private fun alreadyScoredLocked(s: Int, e: Int): Boolean =
-        scored.any { it.start == s && it.end == e }
+        scoredKeys.contains(windowKey(s, e))
 
     /** Stops the scorer without applying the gate: a take that is cancelled, too short, or not transcribed through it. */
     fun discard() {
-        stopped = true
-        executor.shutdownNow()
+        synchronized(lock) {
+            if (!stopped) {
+                stopped = true
+                executor.shutdownNow()
+            }
+        }
+        notifyClosed()
     }
 
     /**
      * 녹음 종료 시 백그라운드 채점기를 멈추고 남은 미채점 창을 모두 마무리한 뒤 마스킹/트리밍된 결과를 반환한다.
      */
     fun finishAndApply(rawFull: ShortArray, trimTails: Boolean = true): SpeakerGate.GateResult {
-        stopped = true
-        executor.shutdown()
-        runCatching { executor.awaitTermination(1500, TimeUnit.MILLISECONDS) }
-
-        val finalProbs: FloatArray
-        val existingScored: ArrayList<SpeakerGate.ScoredWindow>
-        synchronized(lock) {
-            finalProbs = probs.toFloatArray()
-            existingScored = ArrayList(scored)
-        }
-
-        // 아직 채점되지 않은 끝부분 세그먼트/꼬리 창을 빠짐없이 채점
-        val segs = SpeakerGate.activeSegments(finalProbs, rawFull.size)
-        for (seg in segs) {
-            val len = seg.end - seg.start
-            if (len < SpeakerGate.MIN_SEG_SAMPLES) continue
-            val expected = SpeakerGate.scoreSegment(seg.start, seg.end) { ws, wlen ->
-                val found = existingScored.firstOrNull { it.start == ws && it.end == ws + wlen }
-                if (found != null) found.similarity else runCatching { scorer(ws, wlen) }.getOrDefault(-1f)
+        try {
+            synchronized(lock) {
+                stopped = true
+                executor.shutdown()
             }
-            for (w in expected) {
-                if (existingScored.none { it.start == w.start && it.end == w.end }) {
-                    existingScored.add(w)
-                    if (w.similarity >= threshold) synchronized(lock) { targetSpeechStarted = true }
+            runCatching { executor.awaitTermination(1500, TimeUnit.MILLISECONDS) }
+
+            val finalProbs: FloatArray
+            val existingScored: ArrayList<SpeakerGate.ScoredWindow>
+            synchronized(lock) {
+                finalProbs = probs.toFloatArray()
+                existingScored = ArrayList(scored)
+            }
+
+            // O(1) 조회용 맵으로 기존 채점 창을 인덱싱
+            val scoredMap = HashMap<Long, Float>(existingScored.size * 2 + 16)
+            for (w in existingScored) {
+                scoredMap[windowKey(w.start, w.end)] = w.similarity
+            }
+
+            // 아직 채점되지 않은 끝부분 세그먼트/꼬리 창을 빠짐없이 채점
+            val segs = SpeakerGate.activeSegments(finalProbs, rawFull.size)
+            for (seg in segs) {
+                val len = seg.end - seg.start
+                if (len < SpeakerGate.MIN_SEG_SAMPLES) continue
+                val expected = SpeakerGate.scoreSegment(seg.start, seg.end) { ws, wlen ->
+                    val key = windowKey(ws, ws + wlen)
+                    scoredMap[key] ?: runCatching { scorer(ws, wlen) }.getOrDefault(-1f)
+                }
+                for (w in expected) {
+                    val key = windowKey(w.start, w.end)
+                    if (!scoredMap.containsKey(key)) {
+                        scoredMap[key] = w.similarity
+                        existingScored.add(w)
+                        if (w.similarity >= threshold) synchronized(lock) { targetSpeechStarted = true }
+                    }
                 }
             }
-        }
 
-        val res = SpeakerGate.applyGateMask(rawFull, finalProbs, existingScored, threshold, trimTails = trimTails)
-        // 게이트가 받아쓰기에서 지운 말소리 및 세그먼트별 유사도 분포(진단용).
-        val keepStr = if (res.keepRanges.isEmpty()) "none" else res.keepRanges.take(8).joinToString(" ") {
-            "%.1f-%.1fs".format(it.start / sr, it.end / sr)
-        }
-        Log.i(
-            "SpeakerGate",
-            "[$label] kept %.1fs of %.1fs of speech (keep: %s); segs: %s".format(
-                res.keepRanges.sumOf { it.end - it.start } / sr,
-                segs.sumOf { it.end - it.start } / sr,
-                keepStr,
-                SpeakerGate.formatSegmentScores(segs, existingScored, threshold),
-            ),
-        )
-        if (res.samples.isEmpty() || res.keepRanges.isEmpty()) {
-            // VAD는 있으나 타겟 창이 끝내 나오지 않았을 때: 무음이 너무 짧았거나 속삭임에 가까웠다면 원본 유지가 안전할지 판단
-            return res
-        }
-        val start = res.trimStart.coerceIn(0, res.samples.size)
-        val end = res.trimEnd.coerceIn(start, res.samples.size)
-        return if (end - start >= SpeakerGate.SR / 4) {
-            res.copy(samples = res.samples.copyOfRange(start, end))
-        } else {
-            res
+            val res = SpeakerGate.applyGateMask(rawFull, finalProbs, existingScored, threshold, trimTails = trimTails)
+            // 게이트가 받아쓰기에서 지운 말소리 및 세그먼트별 유사도 분포(진단용).
+            val keepStr = if (res.keepRanges.isEmpty()) "none" else res.keepRanges.take(8).joinToString(" ") {
+                "%.1f-%.1fs".format(it.start / sr, it.end / sr)
+            }
+            Log.i(
+                "SpeakerGate",
+                "[$label] kept %.1fs of %.1fs of speech (keep: %s); segs: %s".format(
+                    res.keepRanges.sumOf { it.end - it.start } / sr,
+                    segs.sumOf { it.end - it.start } / sr,
+                    keepStr,
+                    SpeakerGate.formatSegmentScores(segs, existingScored, threshold),
+                ),
+            )
+            if (res.samples.isEmpty() || res.keepRanges.isEmpty()) {
+                // VAD는 있으나 타겟 창이 끝내 나오지 않았을 때: 무음이 너무 짧았거나 속삭임에 가까웠다면 원본 유지가 안전할지 판단
+                return res
+            }
+            val start = res.trimStart.coerceIn(0, res.samples.size)
+            val end = res.trimEnd.coerceIn(start, res.samples.size)
+            return if (end - start >= SpeakerGate.SR / 4) {
+                res.copy(samples = res.samples.copyOfRange(start, end))
+            } else {
+                res
+            }
+        } finally {
+            notifyClosed()
         }
     }
 }

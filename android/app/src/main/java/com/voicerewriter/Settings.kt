@@ -58,8 +58,14 @@ data class Settings(
     val pcHost: String = "",
     /** Ask the PC to type the text into its focused window, not only copy it. See [PcLink]. */
     val pcType: Boolean = false,
+    /** PC에서 바로 입력 직후 Enter 키 전송 요청 여부(데몬의 `allow_enter = true` 필요). */
+    val pcEnter: Boolean = false,
     /** That daemon's pairing code. A secret: kept out of backups. */
     val pcCode: String = "",
+    /** 저장된 멀티 PC 프로필 목록(JSON 배열, 연동 코드 포함 — 백업 제외). */
+    val pcProfiles: String = "",
+    /** 현재 활성화된 PC 프로필 ID. */
+    val pcActiveProfile: String = "",
     /**
      * Show the result and wait before inserting it. Off by default: the field the user is
      * already looking at is a better place to read new text than a sheet showing it out of
@@ -72,6 +78,12 @@ data class Settings(
     val speakerGate: Boolean = true,
     /** 시끄러운 환경에서 실시간 VoxLock 음성 분리 ON/OFF (버블 메뉴 수동 토글). */
     val voiceIsolation: Boolean = false,
+    /** 녹음 중 오디오 포커스 정책: "off" / "duck" / "pause". */
+    val audioFocusMode: String = AUDIO_FOCUS_OFF,
+    /** 블루투스/유선 외부 마이크가 연결돼 있으면 우선 라우팅. */
+    val preferExternalMic: Boolean = false,
+    /** 자동 엔터를 적용하지 않을 앱 패키지 목록(줄바꿈·쉼표 구분). */
+    val autoEnterExcludePackages: String = "",
 ) {
     /** The settings a dictation runs with: Quiet mode swaps in its own model and bypasses speaker lock. */
     fun forDictation(): Settings =
@@ -112,6 +124,20 @@ data class Settings(
      * The setting, not [PcLink.mode]: a widget take with no PC address is "PC only" too.
      */
     fun fieldOnScreen(): Boolean = !bubbleOnlyOnFields && pcSend != PcLink.PC_ONLY
+
+    /** [packageName]이 자동 엔터 제외 목록에 포함되는지 판정한다. */
+    fun isAutoEnterExcluded(packageName: String?): Boolean {
+        val pkg = packageName?.trim()?.lowercase().orEmpty()
+        if (pkg.isEmpty() || autoEnterExcludePackages.isBlank()) return false
+        return excludedPackageSet().contains(pkg)
+    }
+
+    /** 자동 엔터 제외 패키지 목록을 소문자 정규화 집합으로 파싱한다. */
+    fun excludedPackageSet(): Set<String> = autoEnterExcludePackages
+        .split(',', '\n', ';', ' ')
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+        .toSet()
 }
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
@@ -135,11 +161,17 @@ class SettingsRepository(private val context: Context) {
         val PC_HOST = stringPreferencesKey("pcHost")
         val PC_CODE = stringPreferencesKey("pcCode")
         val PC_TYPE = booleanPreferencesKey("pcType")
+        val PC_ENTER = booleanPreferencesKey("pcEnter")
+        val PC_PROFILES = stringPreferencesKey("pcProfiles")
+        val PC_ACTIVE_PROFILE = stringPreferencesKey("pcActiveProfile")
         val REVIEW_BEFORE_INSERT = booleanPreferencesKey("reviewBeforeInsert")
         val BUBBLE_ONLY_ON_FIELDS = booleanPreferencesKey("bubbleOnlyOnFields")
         val HAS_COMPLETED_ONBOARDING = booleanPreferencesKey("hasCompletedOnboarding")
         val SPEAKER_GATE = booleanPreferencesKey("speakerGate")
         val VOICE_ISOLATION = booleanPreferencesKey("voiceIsolation")
+        val AUDIO_FOCUS_MODE = stringPreferencesKey("audioFocusMode")
+        val PREFER_EXTERNAL_MIC = booleanPreferencesKey("preferExternalMic")
+        val AUTO_ENTER_EXCLUDE_PACKAGES = stringPreferencesKey("autoEnterExcludePackages")
 
         /**
          * Preferences of features this build no longer has (LLM polish/rewrite, rule-based
@@ -174,11 +206,18 @@ class SettingsRepository(private val context: Context) {
             pcHost = p[Keys.PC_HOST] ?: defaults.pcHost,
             pcCode = p[Keys.PC_CODE] ?: defaults.pcCode,
             pcType = p[Keys.PC_TYPE] ?: defaults.pcType,
+            pcEnter = p[Keys.PC_ENTER] ?: defaults.pcEnter,
+            pcProfiles = p[Keys.PC_PROFILES] ?: defaults.pcProfiles,
+            pcActiveProfile = p[Keys.PC_ACTIVE_PROFILE] ?: defaults.pcActiveProfile,
             reviewBeforeInsert = p[Keys.REVIEW_BEFORE_INSERT] ?: defaults.reviewBeforeInsert,
             bubbleOnlyOnFields = p[Keys.BUBBLE_ONLY_ON_FIELDS] ?: defaults.bubbleOnlyOnFields,
             hasCompletedOnboarding = p[Keys.HAS_COMPLETED_ONBOARDING] ?: defaults.hasCompletedOnboarding,
             speakerGate = p[Keys.SPEAKER_GATE] ?: defaults.speakerGate,
             voiceIsolation = p[Keys.VOICE_ISOLATION] ?: defaults.voiceIsolation,
+            audioFocusMode = (p[Keys.AUDIO_FOCUS_MODE] ?: defaults.audioFocusMode)
+                .takeIf { it in AUDIO_FOCUS_MODES } ?: defaults.audioFocusMode,
+            preferExternalMic = p[Keys.PREFER_EXTERNAL_MIC] ?: defaults.preferExternalMic,
+            autoEnterExcludePackages = p[Keys.AUTO_ENTER_EXCLUDE_PACKAGES] ?: defaults.autoEnterExcludePackages,
         )
     }
 
@@ -202,11 +241,17 @@ class SettingsRepository(private val context: Context) {
             p[Keys.PC_HOST] = s.pcHost
             p[Keys.PC_CODE] = s.pcCode
             p[Keys.PC_TYPE] = s.pcType
+            p[Keys.PC_ENTER] = s.pcEnter
+            p[Keys.PC_PROFILES] = s.pcProfiles
+            p[Keys.PC_ACTIVE_PROFILE] = s.pcActiveProfile
             p[Keys.REVIEW_BEFORE_INSERT] = s.reviewBeforeInsert
             p[Keys.BUBBLE_ONLY_ON_FIELDS] = s.bubbleOnlyOnFields
             p[Keys.HAS_COMPLETED_ONBOARDING] = s.hasCompletedOnboarding
             p[Keys.SPEAKER_GATE] = s.speakerGate
             p[Keys.VOICE_ISOLATION] = s.voiceIsolation
+            p[Keys.AUDIO_FOCUS_MODE] = s.audioFocusMode.takeIf { it in AUDIO_FOCUS_MODES } ?: AUDIO_FOCUS_OFF
+            p[Keys.PREFER_EXTERNAL_MIC] = s.preferExternalMic
+            p[Keys.AUTO_ENTER_EXCLUDE_PACKAGES] = s.autoEnterExcludePackages
             Keys.RETIRED_STRINGS.forEach { p.remove(it) }
             Keys.RETIRED_BOOLEANS.forEach { p.remove(it) }
             p.remove(Keys.RETIRED_TEMPERATURE)
@@ -237,5 +282,10 @@ fun nextAutoEnter(current: Double): Double {
     val i = AUTO_ENTER_CHOICES.indexOf(current)
     return AUTO_ENTER_CHOICES[(i + 1).mod(AUTO_ENTER_CHOICES.size)]
 }
+
+const val AUDIO_FOCUS_OFF = "off"
+const val AUDIO_FOCUS_DUCK = "duck"
+const val AUDIO_FOCUS_PAUSE = "pause"
+val AUDIO_FOCUS_MODES = listOf(AUDIO_FOCUS_OFF, AUDIO_FOCUS_DUCK, AUDIO_FOCUS_PAUSE)
 
 const val DEFAULT_PROMPT_EXAMPLE = "GitLab에 MR 올리고, worktree 정리한 다음 Claude Code로 테스트 돌려줘."

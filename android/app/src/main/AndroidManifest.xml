@@ -16,6 +16,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
+        android:name=".SoksakApplication"
         android:appComponentFactory="com.voicerewriter.patch.PatchAppComponentFactory"
         tools:replace="android:appComponentFactory"
         android:allowBackup="false"
@@ -38,12 +39,21 @@
         <activity
             android:name=".HomeActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize"
             android:label="@string/app_name"
             android:theme="@style/Theme.Soksak.Splash">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="soksak"
+                    android:host="pair" />
             </intent-filter>
         </activity>
 
@@ -63,27 +73,27 @@
         <activity
             android:name=".VocabActivity"
             android:exported="false"
-            android:label="Personal dictionary" />
+            android:label="@string/title_personal_dictionary" />
         <activity
             android:name=".CompareActivity"
             android:exported="false"
-            android:label="Compare models" />
+            android:label="@string/title_compare_models" />
         <activity
             android:name=".LearnedVocabActivity"
             android:exported="false"
-            android:label="Learned words" />
+            android:label="@string/title_learned_words" />
         <activity
             android:name=".LicensesActivity"
             android:exported="false"
-            android:label="Open source licenses" />
+            android:label="@string/title_open_source_licenses" />
         <activity
             android:name=".ContactsImportActivity"
             android:exported="false"
-            android:label="Import from contacts" />
+            android:label="@string/title_import_contacts" />
         <activity
             android:name=".FixDictationActivity"
             android:exported="false"
-            android:label="Fix a word"
+            android:label="@string/title_fix_word"
             android:excludeFromRecents="true"
             android:theme="@style/Theme.Soksak.Translucent" />
 
@@ -124,6 +134,18 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="floating_rewrite_launcher" />
+        </service>
+
+        <!-- 퀵 설정 타일: 상태바에서 플로팅 버블 켜기/끄기 -->
+        <service
+            android:name=".BubbleTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_mark"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
         </service>
 
         <!-- Writes dictated/rewritten text into the focused field of other apps -->
@@ -172,6 +194,7 @@
                 android:resource="@xml/widget_dictate" />
         </receiver>
 
+        <!-- adb shell am broadcast 및 외부 자동화 제어용으로 exported 유지; 리시버에서 허용 액션만 엄격 검증 -->
         <receiver
             android:name=".BubbleControlReceiver"
             android:exported="true">

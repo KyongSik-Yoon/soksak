@@ -423,12 +423,12 @@ footer a { color: var(--ink-2); }
       <h2 class="r" style="--i:1">쓰던 앱 그대로,<br><em>버블 하나.</em></h2>
       <p class="lede r" style="--i:2">키보드를 바꾸지 않습니다. 화면 가장자리에 떠 있는 버블을 누르고 말하면, 쓰던 앱의 커서 자리에 글이 들어갑니다.</p>
       <ul class="points r" style="--i:3">
-        <li><b>누르고 말하기</b>말이 멈추면 알아서 끝내고 글을 넣습니다. 말하는 동안에는 화면이 잠기지 않고, 멈춘 뒤 남은 변환 양은 버블 테두리 링으로 보여 줍니다.</li>
-        <li><b>자동 엔터</b>켜 두면 글을 넣고 1~5초 뒤 Enter까지 눌러 보냅니다. 기다리는 동안 버블에 ⏎와 줄어드는 링이 돌고, 그사이 버블을 누르면 보내지 않습니다. 입력창이 커져 보내기 버튼이 키보드 뒤로 밀려나도 찾아서 누릅니다.</li>
-        <li><b>가장자리로 비키기</b>버블을 항상 띄워 두면, 쓰지 않을 때 화면 끝의 얇은 탭으로 들어가 앱의 버튼을 가리지 않습니다. 탭을 누르거나 키보드가 올라오면 다시 미끄러져 나옵니다.</li>
-        <li><b>길게 누르기</b>버블을 길게 누르거나 위로 휙 밀면, 모델과 조용히 말하기 · 내 목소리만 토글을 고르는 메뉴가 버블 옆에 뜹니다.</li>
+        <li><b>누르고 말하기</b>말이 멈추면 알아서 끝내고 글을 넣습니다. 말하는 동안에는 화면이 잠기지 않고, 멈춘 뒤 남은 변환 양은 버블 테두리 링으로 보여 줍니다. 도중에 아래로 밀어 취소하거나 방금 넣은 글을 되돌릴 수도 있습니다.</li>
+        <li><b>자동 엔터</b>켜 두면 글을 넣고 1~5초 뒤 Enter까지 눌러 보냅니다. 기다리는 동안 버블에 ⏎와 줄어드는 링이 돌고, 그사이 버블을 누르면 보내지 않습니다. 메신저처럼 원치 않는 앱은 제외 목록으로 빼 둘 수 있고, 입력창이 커져 보내기 버튼이 키보드 뒤로 밀려나도 찾아서 누릅니다.</li>
+        <li><b>가장자리로 비키기</b>버블을 항상 띄워 두면, 쓰지 않을 때 화면 끝의 얇은 탭으로 들어가 앱의 버튼을 가리지 않습니다. 탭을 누르거나 키보드가 올라오면 다시 미끄러져 나오고, 상단 퀵 설정 타일로도 한 번에 켜고 끕니다.</li>
+        <li><b>길게 누르기</b>버블을 길게 누르거나 위로 휙 밀면, 모델 전환 · 조용히 말하기 · 내 목소리만 · PC 프로필 · 방금 말 고치기 메뉴가 버블 옆에 뜹니다.</li>
         <li><b>포커스는 그대로</b>화면을 띄우지 않아 대상 앱의 커서와 키보드가 남습니다. 삼성 노트처럼 입력창을 따로 그리는 앱에도 키보드처럼 넣습니다.</li>
-        <li><b>단어장</b>"클로드 코드"를 <code>Claude Code</code>로. 조사와 어미가 붙어도 찾아 바꿉니다.</li>
+        <li><b>단어장</b>"클로드 코드"를 <code>Claude Code</code>로, <code>Next.js</code>·<code>C++</code> 같은 기호 용어도 조사·어미를 살려 바꿉니다. 틀린 단어를 고치면 스스로 배워 다음부터 바로 적습니다.</li>
       </ul>
     </div>
     <div class="stage r" style="--i:2">
@@ -517,8 +517,8 @@ footer a { color: var(--ink-2); }
     <p class="status r" style="--i:5;margin-top:22px" id="pcStatus">위젯이나 버블을 눌러 보세요</p>
     <div class="facts r" style="--i:6">
       <div class="fact"><b>한 번</b>잠금화면 위젯을 누르면 폰을 열지 않고 바로 듣습니다. 버블을 항상 띄워 두었다면 잠금화면에도 같은 자리에 탭이 떠서, 그 탭을 눌러도 됩니다. 2.2초 조용하면 알아서 끝내고 보냅니다.</div>
-      <div class="fact"><b>서버 없이</b>폰에서 내 컴퓨터로 Tailscale을 타고 바로 갑니다. 컴퓨터에는 작은 프로그램 하나만 띄웁니다. <a href="https://github.com/KyongSik-Yoon/soksak/tree/main/daemon">soksak-daemon</a></div>
-      <div class="fact"><b>클립보드 또는 바로 입력</b>기본은 컴퓨터 클립보드에 넣습니다. 컴퓨터에서 허용해 두면 쓰던 입력창에 바로 입력합니다.</div>
+      <div class="fact"><b>QR 연동 · 여러 대의 PC</b>터미널에서 <code>soksak-daemon pair --qr</code>로 띄운 QR을 찍어 바로 연동합니다. 여러 PC를 프로필로 저장해 버블 메뉴에서 한 번에 전환하고, <code>soksak-daemon doctor</code>로 연결 상태를 한눈에 점검합니다.</div>
+      <div class="fact"><b>클립보드 · 바로 입력 · 자동 엔터</b>기본은 컴퓨터 클립보드에 넣습니다. 컴퓨터 설정에서 허용해 두면 쓰던 입력창에 바로 입력하거나 엔터까지 누릅니다. <a href="https://github.com/KyongSik-Yoon/soksak/tree/main/daemon">soksak-daemon</a></div>
     </div>
   </div>
 </section>
@@ -629,7 +629,7 @@ footer a { color: var(--ink-2); }
     </div>
     <p class="status r" style="--i:5;margin-top:20px" id="vcStatus">탭을 눌러 두 가지 보호 방식을 바꿔 볼 수 있습니다</p>
     <div class="facts r" style="--i:6">
-      <div class="fact"><b>한 번, 5초</b>조용한 곳에서 예시 문장을 한 번 읽으면 끝납니다. 목소리 특징 파일은 기기 안에만 저장됩니다.</div>
+      <div class="fact"><b>실시간 테스트 · 보강</b>조용한 곳에서 짧은 문구 세 개를 읽으면 목소리 특징이 기기 안에만 저장됩니다. 실시간 유사도 미터로 점수를 확인하고 현재 환경 샘플로 보강할 수 있습니다.</div>
       <div class="fact"><b>평소엔 가볍게</b>상시 화자 게이트(CAM++)가 쉬는 틈의 TV·타인 말소리를 걸러 내고, 자동 중지가 끊기지 않게 지킵니다.</div>
       <div class="fact"><b>겹칠 땐 NPU로</b>카페처럼 말이 동시에 겹치면 버블 메뉴에서 <code>내 목소리만</code>을 켭니다. 조용히 말하기 중에는 자동으로 쉬어 갑니다.</div>
     </div>
@@ -644,7 +644,7 @@ footer a { color: var(--ink-2); }
     <div class="device r" style="--i:3">
       <div class="pipe">
         <div class="step"><b>소리</b>마이크로 들어온 말. 목소리를 등록해 두면 주변 말소리를 폰 안에서 먼저 걸러 냅니다.</div>
-        <div class="step"><b>Whisper</b>지원 Snapdragon은 NPU, 그 밖의 폰은 CPU. NPU가 같은 말을 되풀이하다 멈추면 그 구간을 나눠 다시 풉니다. 클라우드 엔진은 없습니다.</div>
+        <div class="step"><b>Whisper</b>지원 Snapdragon은 NPU, 그 밖의 폰은 CPU. NPU에 오류가 나면 설치된 CPU 모델로 자동 폴백하고, 반복이 생기면 구간을 나눠 다시 풉니다. 클라우드 엔진은 없습니다.</div>
         <div class="step"><b>단어장</b>이름과 개발 용어를 가르친 대로 고칩니다.</div>
         <div class="step"><b>글</b>쓰던 앱의 입력창으로 들어갑니다.</div>
       </div>
@@ -686,14 +686,14 @@ footer a { color: var(--ink-2); }
       <li><b>APK 받기</b><a href="https://github.com/KyongSik-Yoon/soksak/releases/latest">최신 Release</a>에서 <code>soksak-dev-N.apk</code>를 받아 엽니다. 출처를 알 수 없는 앱 설치를 허용해야 합니다.</li>
       <li><b>권한 주기</b>마이크, 다른 앱 위에 표시, 접근성 서비스. 접근성은 글을 입력창에 넣는 데만 씁니다.</li>
       <li><b>모델 기다리기</b>안내를 따라가는 동안 음성 모델을 받습니다. 그 뒤로는 인터넷 없이 동작합니다.</li>
-      <li><b>말하기</b>아무 입력창에서 버블을 누르고 말합니다. 새 빌드가 나오면 앱이 알려 줍니다.</li>
+      <li><b>말하기</b>아무 입력창에서 버블을 누르고 말합니다. 한국어·영어 전체 화면을 지원하며, 순수 로직 업데이트는 APK 재설치 없이 동적 코드 패치로 재시작만으로 바로 반영됩니다.</li>
     </ol>
     <div class="cta" style="justify-content:flex-start"><a class="btn primary" href="https://github.com/KyongSik-Yoon/soksak/releases/latest">최신 APK 받기</a></div>
 
     <div class="sub2">
       <p class="eyebrow">모델</p>
       <h2>네 가지 Whisper.</h2>
-      <p class="lede">처음에는 이 저장소 Release에서 Small ACFT 하나만 받습니다. 나머지는 설정에서 고를 때 내려받고, 버블을 길게 눌러 바로 바꿉니다. NPU 모델은 지원 Snapdragon 칩용 번들이 있는 경우에만 목록에 보입니다. Google Drive 자동 백업과 기기 이전에서는 빠져 있어, 단어장과 설정은 파일 하나로 직접 백업하고 복원합니다.</p>
+      <p class="lede">처음에는 이 저장소 Release에서 Small ACFT 하나만 받습니다. 나머지는 설정에서 고를 때 내려받고, 버블을 길게 눌러 바로 바꿉니다. NPU 모델은 지원 Snapdragon 칩용 번들이 있는 경우에만 목록에 보입니다. 최대 500건의 받아쓰기 기록은 기기 안에서 검색·WAV 재생·PC 재전송을 지원하며, Google Drive 자동 백업에서는 빠져 있어 단어장과 설정은 파일 하나로 직접 백업하고 복원합니다.</p>
       <div class="tbl">
         <table>
           <thead><tr><th>모델</th><th>엔진</th><th>쓰임</th></tr></thead>

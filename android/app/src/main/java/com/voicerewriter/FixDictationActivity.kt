@@ -61,14 +61,13 @@ class FixDictationActivity : ComponentActivity() {
         val words = remember(text) { Regex("[\\p{L}\\p{N}'’.@/-]+").findAll(text).map { it.value }.toList() }
 
         Column(modifier = Modifier.fillMaxWidth().systemBarsPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Fix a word", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text(tr("Fix a word"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             if (words.isEmpty()) {
-                Text("No recent dictation to fix.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                TextButton(onClick = { finish() }) { Text("Close") }
+                Text(tr("No recent dictation to fix."), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = { finish() }) { Text(tr("Close")) }
                 return@Column
             }
-            Text("Tap the word the recognizer got wrong, then type the correct spelling. " +
-                "We'll remember it for next time.",
+            Text(tr("Tap the word the recognizer got wrong, then type the correct spelling. We'll remember it for next time."),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
 
@@ -77,18 +76,18 @@ class FixDictationActivity : ComponentActivity() {
                     AssistChip(onClick = { editing = w; correction = w }, label = { Text(w) })
                 }
             }
-            TextButton(onClick = { finish() }) { Text("Done") }
+            TextButton(onClick = { finish() }) { Text(tr("Done")) }
         }
 
         val wrong = editing
         if (wrong != null) {
             AlertDialog(
                 onDismissRequest = { editing = null },
-                title = { Text("Correct \"$wrong\"") },
+                title = { Text(trf("Correct \"%s\"", wrong)) },
                 text = {
                     OutlinedTextField(
                         value = correction, onValueChange = { correction = it },
-                        label = { Text("Correct spelling") }, singleLine = true,
+                        label = { Text(tr("Correct spelling")) }, singleLine = true,
                     )
                 },
                 confirmButton = {
@@ -97,13 +96,13 @@ class FixDictationActivity : ComponentActivity() {
                         if (fixed.isNotEmpty() && !fixed.equals(wrong, ignoreCase = true)) {
                             scope.launch {
                                 learn(repo, wrong = wrong, right = fixed)
-                                Toast.makeText(this@FixDictationActivity, "Learned: $wrong → $fixed", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@FixDictationActivity, trf("Learned: %s → %s", wrong, fixed), Toast.LENGTH_SHORT).show()
                                 finish()
                             }
                         } else editing = null
-                    }) { Text("Save") }
+                    }) { Text(tr("Save")) }
                 },
-                dismissButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },
+                dismissButton = { TextButton(onClick = { editing = null }) { Text(tr("Cancel")) } },
             )
         }
     }

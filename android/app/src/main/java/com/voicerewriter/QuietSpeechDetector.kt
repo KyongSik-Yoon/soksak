@@ -125,10 +125,14 @@ class QuietSpeechDetector(private val hangoverSamples: Int, private val minSpeec
     private fun band(x: Double): Double = section(LP, lp, section(HP, hp, x))
 
     /** [feed] for raw microphone samples: the level is taken in the 500-2500 Hz band. */
-    fun feedPcm(buf: ShortArray, n: Int, end: Int): Boolean {
+    fun feedPcm(buf: ShortArray, n: Int, end: Int): Boolean = feedPcm(buf, 0, n, end)
+
+    /** 오프셋 기반 오버로드: 프레임별 `copyOfRange` 할당 없이 슬라이스를 직접 처리한다. */
+    fun feedPcm(buf: ShortArray, offset: Int, len: Int, end: Int): Boolean {
+        if (len <= 0) return false
         var sum = 0.0
-        for (i in 0 until n) { val v = band(buf[i] / 32768.0); sum += v * v }
-        return feed(kotlin.math.sqrt(sum / n).toFloat(), end, n)
+        for (i in offset until offset + len) { val v = band(buf[i] / 32768.0); sum += v * v }
+        return feed(kotlin.math.sqrt(sum / len).toFloat(), end, len)
     }
     /** Whether the frame last given to [feed] counted as speech. */
     var lastFrameSpeech = false

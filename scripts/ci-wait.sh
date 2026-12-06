@@ -41,14 +41,45 @@ if [ "$CONCL" = "success" ]; then
   api "releases/tags/build-$RUN_NO" | py '
 import sys, json
 r = json.load(sys.stdin)
-for a in r.get("assets", []): print("APK:", a["browser_download_url"])' || true
+for a in r.get("assets", []):
+    name = a.get("name", "")
+    url = a["browser_download_url"]
+    if name.endswith(".apk"):
+        print("APK:", url)
+    elif name.endswith(".json") or name.endswith(".dex.gz"):
+        print("PATCH:", url)
+    else:
+        print("ASSET:", url)' || true
   echo "Phone: open Soksak → Update (or Settings → Updates → Check)."
   exit 0
 fi
 
-echo "---- failure excerpt ----"
-gh api "repos/$REPO/actions/jobs/$JOB_ID/logs" \
-  | sed 's/^[0-9TZ:.-]* //' \
-  | grep -aE "^e: |error:|FAILED|Test.*>.*FAILED|AssertionError|Expected|What went wrong" \
-  | head -60
+# Android 잡이 선행 잡(sherpa-qnn 등) 실패로 skipped 된 경우 실제 실패한 잡의 로그를 출력한다.
+FAILED_JOBS=$(api "actions/runs/$RUN_ID/jobs" | py '
+import sys, json
+jobs = json.load(sys.stdin).get("jobs", [])
+failed = [x for x in jobs if x.get("conclusion") in ("failure", "timed_out")]
+if not failed:
+    failed = [x for x in jobs if x.get("conclusion") not in ("success", "skipped", None)]
+for x in failed:
+    print("%s\t%s\t%s" % (x["id"], x.get("conclusion", ""), x.get("name", "")))')
+
+if [ -z "$FAILED_JOBS" ] && [ "$JOB_ID" != "0" ]; then
+  FAILED_JOBS="${JOB_ID}	${CONCL}	Android"
+fi
+
+TMP_LOG=$(mktemp)
+trap 'rm -f "$TMP_LOG"' EXIT
+
+while IFS=$'\t' read -r FAIL_ID FAIL_CONCL FAIL_NAME; do
+  [ -z "$FAIL_ID" ] && continue
+  echo "---- failure excerpt: ${FAIL_NAME} (${FAIL_CONCL}, job ${FAIL_ID}) ----"
+  gh api "repos/$REPO/actions/jobs/$FAIL_ID/logs" 2>/dev/null \
+    | sed 's/^[0-9TZ:.-]* //' > "$TMP_LOG" || true
+  if grep -aEq "^e: |error:|fatal:|FAILED|Test.*>.*FAILED|AssertionError|Expected|What went wrong|^missing( symbol)?:" "$TMP_LOG"; then
+    grep -aE "^e: |error:|fatal:|FAILED|Test.*>.*FAILED|AssertionError|Expected|What went wrong|^missing( symbol)?:" "$TMP_LOG" | head -60 || true
+  else
+    tail -60 "$TMP_LOG"
+  fi
+done <<< "$FAILED_JOBS"
 exit 1

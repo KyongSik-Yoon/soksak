@@ -29,6 +29,30 @@ class SettingsSyncTest {
         )
     }
 
+    @Test fun autoEnterPickedOnTheBubbleIsReported() {
+        assertEquals(
+            SettingsSync.Changes(autoEnterSeconds = 2.0),
+            SettingsSync.changedByOthers(base, base.copy(autoEnterSeconds = 2.0)),
+        )
+        val armed = base.copy(autoEnterSeconds = 3.0)
+        assertEquals(
+            SettingsSync.Changes(autoEnterSeconds = 0.0),
+            SettingsSync.changedByOthers(armed, armed.copy(autoEnterSeconds = 0.0)),
+        )
+    }
+
+    @Test fun pcEnterAndActiveProfileAreReported() {
+        val after = base.copy(pcEnter = true, pcActiveProfile = "pc-work")
+        assertEquals(
+            SettingsSync.Changes(pcEnter = true, pcActiveProfile = "pc-work"),
+            SettingsSync.changedByOthers(base, after),
+        )
+        assertEquals(
+            SettingsSync.Changes(pcEnter = false, pcActiveProfile = "pc-home"),
+            SettingsSync.changedByOthers(after, after.copy(pcEnter = false, pcActiveProfile = "pc-home")),
+        )
+    }
+
     @Test fun typedFieldsAreLeftToTheScreen() {
         // Saved on every keystroke; applying an older save back would eat what was typed since.
         val after = base.copy(pcHost = "100.64.0.9", promptExample = "x", pcCode = "ABCDE")

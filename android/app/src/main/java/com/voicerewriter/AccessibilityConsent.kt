@@ -40,7 +40,7 @@ fun AccessibilityConsentDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
         onDismissRequest = onDismiss,
         title = {
             Text(
-                "Turn on auto-insert",
+                tr("Turn on auto-insert"),
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
                 color = cs.onSurface,
@@ -49,33 +49,32 @@ fun AccessibilityConsentDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
         text = {
             Column {
                 Text(
-                    "Soksak uses Android's Accessibility service for one job: typing your dictated " +
-                        "and rewritten text into the field you're focused on.",
+                    tr("Soksak uses Android's Accessibility service for one job: typing your dictated and rewritten text into the field you're focused on."),
                     style = MaterialTheme.typography.bodyLarge,
                     color = cs.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(14.dp))
                 DisclosureBullet(
-                    "What it accesses",
-                    "The text field you're currently focused in, so it can place your text there.",
+                    tr("What it accesses"),
+                    tr("The text field you're currently focused in, so it can place your text there."),
                 )
                 Spacer(Modifier.height(10.dp))
                 DisclosureBullet(
-                    "How it's used",
-                    "Only to insert your text. Nothing is collected, stored, logged, or sent off your phone.",
+                    tr("How it's used"),
+                    tr("Only to insert your text. Nothing is collected, stored, logged, or sent off your phone."),
                 )
                 Spacer(Modifier.height(10.dp))
                 DisclosureBullet(
-                    "You stay in control",
-                    "Turn it off anytime in Android Settings → Accessibility, or skip it and paste manually.",
+                    tr("You stay in control"),
+                    tr("Turn it off anytime in Android Settings → Accessibility, or skip it and paste manually."),
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text("I understand, open settings") }
+            TextButton(onClick = onConfirm) { Text(tr("I understand, open settings")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Not now") }
+            TextButton(onClick = onDismiss) { Text(tr("Not now")) }
         },
     )
 }

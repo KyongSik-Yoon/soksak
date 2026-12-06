@@ -16,6 +16,7 @@ object VoxLockQnn {
     const val FIXED_SEG_LEN = (FIXED_FRAMES - 1) * VoxLockEngine.HOP + VoxLockEngine.NFFT // 3584
 
     @Volatile private var loaded = false
+    @Volatile private var adspPathSet = false
 
     private fun ensureLoaded(nativeLibDir: String? = null): Boolean {
         if (loaded) return true
@@ -66,8 +67,15 @@ object VoxLockQnn {
             return null
         }
 
-        runCatching { OfflineRecognizer.prependAdspLibraryPath(nativeLibDir) }
-        runCatching { nativePrependAdspPath(nativeLibDir) }
+        if (!adspPathSet) {
+            synchronized(OnDeviceStt.adspEnvLock) {
+                if (!adspPathSet) {
+                    runCatching { OfflineRecognizer.prependAdspLibraryPath(nativeLibDir) }
+                    runCatching { nativePrependAdspPath(nativeLibDir) }
+                    adspPathSet = true
+                }
+            }
+        }
 
         val handle = try {
             nativeOpen(binFile.absolutePath)

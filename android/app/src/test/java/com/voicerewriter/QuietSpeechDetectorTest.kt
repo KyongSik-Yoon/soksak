@@ -148,4 +148,22 @@ class QuietSpeechDetectorTest {
         // A whispered "네" (~0.3s, 6x the room) must survive, which Silero would miss.
         assertTrue(QuietSpeechDetector.hasSpeech(audio(1.0 to 0.001f, 0.3 to 0.006f, 1.0 to 0.001f)))
     }
+
+    @Test fun `오프셋 기반 feedPcm은 copyOfRange 분할 호출과 동일한 결과를 낸다`() {
+        val raw = realTake(whisperSec = 3.0, tailSec = 4.0)
+        val pcm = ShortArray(raw.size) { (raw[it] * 32767).toInt().coerceIn(-32768, 32767).toShort() }
+        val dCopy = QuietSpeechDetector(hangoverSamples = 3 * 16000, minSpeechSamples = (0.4 * 16000).toInt())
+        val dZeroAlloc = QuietSpeechDetector(hangoverSamples = 3 * 16000, minSpeechSamples = (0.4 * 16000).toInt())
+
+        var off = 0
+        while (off + n <= pcm.size) {
+            val end = off + n
+            val r1 = dCopy.feedPcm(pcm.copyOfRange(off, end), n, end)
+            val r2 = dZeroAlloc.feedPcm(pcm, off, n, end)
+            assertEquals(r1, r2)
+            assertEquals(dCopy.lastFrameSpeech, dZeroAlloc.lastFrameSpeech)
+            off = end
+        }
+        assertEquals(dCopy.floor, dZeroAlloc.floor, 1e-7f)
+    }
 }

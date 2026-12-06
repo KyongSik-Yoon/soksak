@@ -12,9 +12,12 @@ private const val LOG_TAG = "LibWhisper"
 
 class WhisperContext private constructor(private var ptr: Long) {
     // Meet Whisper C++ constraint: Don't access from more than one thread at a time.
-    private val scope: CoroutineScope = CoroutineScope(
-        Executors.newSingleThreadExecutor().asCoroutineDispatcher()
-    )
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "WhisperContext").apply { isDaemon = true }
+    }
+    private val dispatcher = executor.asCoroutineDispatcher()
+    private val scope: CoroutineScope = CoroutineScope(dispatcher)
+    @Volatile private var released = false
 
     /**
      * [beamSize] > 1 selects beam search over greedy decoding; [singleSegment] forces the whole
@@ -34,7 +37,10 @@ class WhisperContext private constructor(private var ptr: Long) {
         require(ptr != 0L)
         val numThreads = WhisperCpuConfig.preferredThreadCount
         Log.d(LOG_TAG, "Selecting $numThreads threads")
-        WhisperLib.fullTranscribe(ptr, numThreads, data, prompt, language, beamSize, singleSegment, audioCtxFloor)
+        val rc = WhisperLib.fullTranscribe(ptr, numThreads, data, prompt, language, beamSize, singleSegment, audioCtxFloor)
+        if (rc != 0) {
+            throw IllegalStateException("whisper_full failed with code $rc")
+        }
         val textCount = WhisperLib.getTextSegmentCount(ptr)
         return@withContext buildString {
             for (i in 0 until textCount) {
@@ -57,16 +63,29 @@ class WhisperContext private constructor(private var ptr: Long) {
         return@withContext WhisperLib.benchGgmlMulMat(nthreads)
     }
 
-    suspend fun release() = withContext(scope.coroutineContext) {
-        if (ptr != 0L) {
-            WhisperLib.freeContext(ptr)
-            ptr = 0
+    suspend fun release() {
+        if (released) return
+        try {
+            withContext(scope.coroutineContext) {
+                if (ptr != 0L) {
+                    WhisperLib.freeContext(ptr)
+                    ptr = 0L
+                }
+            }
+        } finally {
+            released = true
+            dispatcher.close()
+            executor.shutdown()
         }
     }
 
     protected fun finalize() {
-        runBlocking {
-            release()
+        if (!released && ptr != 0L) {
+            runCatching {
+                runBlocking {
+                    release()
+                }
+            }
         }
     }
 
@@ -157,7 +176,7 @@ private class WhisperLib {
             beamSize: Int,
             singleSegment: Boolean,
             audioCtxFloor: Int,
-        )
+        ): Int
         external fun getTextSegmentCount(contextPtr: Long): Int
         external fun getTextSegment(contextPtr: Long, index: Int): String
         external fun getTextSegmentT0(contextPtr: Long, index: Int): Long

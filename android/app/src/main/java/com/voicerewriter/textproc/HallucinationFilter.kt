@@ -37,18 +37,31 @@ object HallucinationFilter {
         "subtitles by",
     ).map(::norm)
 
-    /** [promptParts]: the Style example and the glossary as handed to Whisper. */
-    fun clean(text: String, vararg promptParts: String?): String {
+    /**
+     * [promptParts]: Whisper에 전달한 스타일 예시·용어집 등 프롬프트 조각.
+     * [previousText]: 스트리밍 직전 청크 텍스트(앞 문장 끝 에코 환각 제거용).
+     */
+    fun clean(text: String, vararg promptParts: String?, previousText: String = ""): String {
         val t = text.trim()
         if (t.isEmpty()) return t
-        if (promptParts.any { isEcho(t, it) }) return ""
+        val echoSources = buildList(promptParts.size + 1) {
+            for (part in promptParts) if (!part.isNullOrBlank()) add(part)
+            if (previousText.isNotBlank()) add(previousText)
+        }
+        if (echoSources.any { isEcho(t, it) }) return ""
         val sentences = splitSentences(t)
-        val kept = sentences.filterNot { s -> norm(s).let { n -> n.isNotEmpty() && STOCK.any { n.contains(it) } && isMostlyStock(n) } }
+        val kept = sentences.filterNot { s ->
+            norm(s).let { n -> n.isNotEmpty() && STOCK.any { n.contains(it) } && isMostlyStock(n) }
+        }.toMutableList()
+        // 정상 문장 뒤에 프롬프트/직전 문장 조각이 에코로 붙은 경우 끝 에코 문장만 제거한다.
+        while (kept.isNotEmpty() && echoSources.any { isEcho(kept.last(), it) }) {
+            kept.removeAt(kept.lastIndex)
+        }
         // Untouched text goes back as it was ("3.5 버전" must not become "3. 5 버전").
         return if (kept.size == sentences.size) t else kept.joinToString(" ").trim()
     }
 
-    private fun isEcho(text: String, source: String?): Boolean {
+    internal fun isEcho(text: String, source: String?): Boolean {
         if (source.isNullOrBlank()) return false
         val n = norm(text)
         return n.length >= MIN_ECHO_CHARS && norm(source).contains(n)

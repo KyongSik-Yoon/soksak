@@ -3,4 +3,10 @@
     <string name="accessibility_description">Lets Soksak show the dictation bubble when you tap a text field, and type dictated text directly into it.</string>
     <string name="widget_label">Soksak dictation</string>
     <string name="widget_description">Tap to start dictating; tap again to stop.</string>
+    <string name="title_personal_dictionary">Personal dictionary</string>
+    <string name="title_compare_models">Compare models</string>
+    <string name="title_learned_words">Learned words</string>
+    <string name="title_open_source_licenses">Open source licenses</string>
+    <string name="title_import_contacts">Import from contacts</string>
+    <string name="title_fix_word">Fix a word</string>
 </resources>

@@ -174,4 +174,38 @@ class AutoEnterTest {
         assertEquals(AutoEnter.Outcome.NOTHING, AutoEnter.judgeByCursor(24496, 24496, stillPartial = true))
         assertEquals(AutoEnter.Outcome.SENT, AutoEnter.judgeByCursor(24496, 0, stillPartial = false))
     }
+
+    @Test fun `shouldArm는 지연 시간과 제외 패키지 목록을 대소문자 무관하게 판정한다`() {
+        val excluded = setOf("com.kakao.talk", " com.Slack.Android ")
+        // 0ms 이하면 항상 무장하지 않는다.
+        assertFalse(AutoEnter.shouldArm(0L, "com.example.chat", emptySet()))
+        assertFalse(AutoEnter.shouldArm(-500L, "com.example.chat", emptySet()))
+        // 패키지가 null이거나 공백이면 무장하지 않는다.
+        assertFalse(AutoEnter.shouldArm(2000L, null, emptySet()))
+        assertFalse(AutoEnter.shouldArm(2000L, "", emptySet()))
+        assertFalse(AutoEnter.shouldArm(2000L, "   ", emptySet()))
+        // 제외 목록에 없으면 무장한다.
+        assertTrue(AutoEnter.shouldArm(2000L, "com.example.chat", emptySet()))
+        assertTrue(AutoEnter.shouldArm(2000L, "com.example.chat", excluded))
+        assertTrue(AutoEnter.shouldArm(2000L, "com.example.chat", setOf("", "  ")))
+        // 제외 목록과 일치하면 대소문자·앞뒤 공백에 관계없이 무장하지 않는다.
+        assertFalse(AutoEnter.shouldArm(2000L, "com.kakao.talk", excluded))
+        assertFalse(AutoEnter.shouldArm(2000L, "COM.KAKAO.TALK", excluded))
+        assertFalse(AutoEnter.shouldArm(2000L, " com.slack.android ", excluded))
+    }
+
+    @Test fun `Settings의 자동 엔터 제외 목록 파싱이 shouldArm과 일관되게 동작한다`() {
+        val settings = Settings(
+            autoEnterSeconds = 2.0,
+            autoEnterExcludePackages = "com.kakao.talk, com.Slack.Android\norg.telegram.messenger ; ",
+        )
+        val excluded = settings.excludedPackageSet()
+        assertEquals(setOf("com.kakao.talk", "com.slack.android", "org.telegram.messenger"), excluded)
+        assertTrue(settings.isAutoEnterExcluded("COM.KAKAO.TALK"))
+        assertFalse(settings.isAutoEnterExcluded("com.example.other"))
+        assertFalse(settings.isAutoEnterExcluded(null))
+        assertFalse(AutoEnter.shouldArm(settings.autoEnterMs(), "com.kakao.talk", excluded))
+        assertFalse(AutoEnter.shouldArm(settings.autoEnterMs(), "com.slack.android", excluded))
+        assertTrue(AutoEnter.shouldArm(settings.autoEnterMs(), "com.example.other", excluded))
+    }
 }

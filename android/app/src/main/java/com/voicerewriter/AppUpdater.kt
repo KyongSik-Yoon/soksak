@@ -32,7 +32,7 @@ object AppUpdater {
     const val REPO = "KyongSik-Yoon/soksak"
     private const val TAG_PREFIX = "build-"
     private const val VERSION_BASE = 1000L
-    private const val MAX_PATCH_DEX_BYTES = 20 * 1024 * 1024
+    internal const val MAX_PATCH_DEX_BYTES = 20 * 1024 * 1024
 
     data class PatchOffer(
         val manifestAssetId: Long,
@@ -60,6 +60,7 @@ object AppUpdater {
         val notes: String,
         val patch: PatchOffer? = null,
         val compatiblePatch: PatchManifest? = null,
+        val downloadUrl: String = "",
     ) {
         /** 현재 설치된 APK 위에 서명된 코드 패치만으로 즉시 반영 가능한지 여부. */
         val canApplyCodePatch: Boolean get() = patch != null && compatiblePatch != null
@@ -72,9 +73,9 @@ object AppUpdater {
 
     /** The message for a failed API call. */
     internal fun failure(code: Int, what: String): String = when (code) {
-        403 -> "GitHub's hourly limit for anonymous checks is used up. Try again later."
-        404 -> "Couldn't find $what."
-        else -> "GitHub returned $code."
+        403 -> tr("GitHub's hourly limit for anonymous checks is used up. Try again later.")
+        404 -> trf("Couldn't find %s.", what)
+        else -> trf("GitHub returned %s.", code)
     }
 
     internal fun formatSize(bytes: Long): String = when {
@@ -113,11 +114,11 @@ object AppUpdater {
             .header("Accept", "application/vnd.github+json")
             .build()
         val assetId = http.newCall(rel).execute().use { res ->
-            if (!res.isSuccessful) throw IllegalStateException(failure(res.code, "release $tag"))
+            if (!res.isSuccessful) throw IllegalStateException(failure(res.code, trf("release %s", tag)))
             val assets = JSONObject(res.body?.string().orEmpty()).optJSONArray("assets")
             (0 until (assets?.length() ?: 0)).map { assets!!.getJSONObject(it) }
                 .firstOrNull { it.optString("name") == name }?.getLong("id")
-                ?: throw IllegalStateException("Release $tag has no $name.")
+                ?: throw IllegalStateException(trf("Release %s has no %s.", tag, name))
         }
         val dl = Request.Builder()
             .url("https://api.github.com/repos/$REPO/releases/assets/$assetId")
@@ -125,7 +126,7 @@ object AppUpdater {
             .build()
         noRedirect.newCall(dl).execute().use { res ->
             res.header("Location")?.takeIf { res.isRedirect }
-                ?: throw IllegalStateException("GitHub didn't return a download link (${res.code}).")
+                ?: throw IllegalStateException(trf("GitHub didn't return a download link (%s).", res.code))
         }
     }
 
@@ -144,11 +145,11 @@ object AppUpdater {
             .build()
         http.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
-            if (res.code != 200) throw IllegalStateException(failure(res.code, "the releases"))
+            if (res.code != 200) throw IllegalStateException(failure(res.code, tr("the releases")))
             val o = JSONObject(body)
             val tag = o.optString("tag_name")
             val run = tag.removePrefix(TAG_PREFIX).toIntOrNull()
-                ?: throw IllegalStateException("Latest release '$tag' is not an app build.")
+                ?: throw IllegalStateException(trf("Latest release '%s' is not an app build.", tag))
             val assets = o.optJSONArray("assets")
             var asset: JSONObject? = null
             var manifestAsset: JSONObject? = null
@@ -162,7 +163,7 @@ object AppUpdater {
                     dexGzAsset == null && name.startsWith("soksak-patch-") && name.endsWith(".dex.gz") -> dexGzAsset = a
                 }
             }
-            asset ?: throw IllegalStateException("Build $run has no APK attached.")
+            asset ?: throw IllegalStateException(trf("Build %s has no APK attached.", run))
             val patchOffer = if (manifestAsset != null && dexGzAsset != null) {
                 PatchOffer(
                     manifestAssetId = manifestAsset.getLong("id"),
@@ -173,7 +174,11 @@ object AppUpdater {
                 )
             } else null
 
-            val compatiblePatch = if (patchOffer != null && CodePatchRuntime.isSigningConfigured) {
+            val compatiblePatch = if (
+                patchOffer != null &&
+                CodePatchRuntime.isSupported &&
+                CodePatchRuntime.isSigningConfigured
+            ) {
                 runCatching { fetchCompatibleManifest(patchOffer, run) }.getOrNull()
             } else null
 
@@ -186,6 +191,7 @@ object AppUpdater {
                 notes = o.optString("body"),
                 patch = patchOffer,
                 compatiblePatch = compatiblePatch,
+                downloadUrl = asset.optString("browser_download_url"),
             )
         }
     }
@@ -239,7 +245,7 @@ object AppUpdater {
         val app = context.applicationContext
         val offer = release.patch
         val manifest = release.compatiblePatch
-        if (offer != null && manifest != null) {
+        if (offer != null && manifest != null && CodePatchRuntime.isSupported) {
             try {
                 downloadAndApplyCodePatch(app, offer, manifest, onProgress)
                 return
@@ -270,8 +276,8 @@ object AppUpdater {
                     .build()
             }
             val gzBytes = http.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) throw IllegalStateException(failure(res.code, "the code patch"))
-                val body = res.body ?: throw IllegalStateException("Empty code patch.")
+                if (!res.isSuccessful) throw IllegalStateException(failure(res.code, tr("the code patch")))
+                val body = res.body ?: throw IllegalStateException(tr("Empty code patch."))
                 val total = body.contentLength().takeIf { it > 0 } ?: offer.gzSize.takeIf { it > 0 } ?: manifest.gzSize
                 val out = ByteArrayOutputStream()
                 body.byteStream().use { input ->
@@ -282,25 +288,13 @@ object AppUpdater {
                         if (n < 0) break
                         out.write(buf, 0, n)
                         done += n
-                        if (done > MAX_PATCH_DEX_BYTES) throw IllegalStateException("Code patch download too large.")
+                        if (done > MAX_PATCH_DEX_BYTES) throw IllegalStateException(tr("Code patch download too large."))
                         if (total > 0) onProgress((done.toFloat() / total).coerceIn(0f, 0.95f))
                     }
                 }
                 out.toByteArray()
             }
-            val decompressed = ByteArrayOutputStream(manifest.dexSize.coerceAtMost(MAX_PATCH_DEX_BYTES.toLong()).toInt())
-            GZIPInputStream(gzBytes.inputStream()).use { gz ->
-                val buf = ByteArray(1 shl 15)
-                var totalOut = 0
-                while (true) {
-                    val n = gz.read(buf)
-                    if (n < 0) break
-                    totalOut += n
-                    if (totalOut > MAX_PATCH_DEX_BYTES) throw IllegalStateException("Code patch exceeds size limit.")
-                    decompressed.write(buf, 0, n)
-                }
-            }
-            decompressed.toByteArray()
+            decompressAndVerifyDex(gzBytes, manifest.dexSize)
         }
 
         CodePatchRuntime.stageAndActivate(
@@ -312,9 +306,47 @@ object AppUpdater {
             dexBytes = dexBytes,
         )
         onProgress(1f)
-        lastResult.value = "Code patch applied. Restarting…"
+        lastResult.value = tr("Code patch applied. Restarting…")
         withContext(Dispatchers.Main) { CodePatchRuntime.restartApp(app) }
     }
+
+    /** `.dex.gz`를 상한 보호 하에 해제하고 매니페스트의 [expectedDexSize]와 정확히 일치하는지 검증한다. */
+    internal fun decompressAndVerifyDex(gzBytes: ByteArray, expectedDexSize: Long): ByteArray {
+        if (expectedDexSize <= 0L || expectedDexSize > MAX_PATCH_DEX_BYTES) {
+            throw IllegalStateException(trf("Code patch size out of bounds: %s", expectedDexSize))
+        }
+        val initialCap = expectedDexSize.coerceIn(1024L, (1 shl 20).toLong()).toInt()
+        val decompressed = ByteArrayOutputStream(initialCap)
+        GZIPInputStream(gzBytes.inputStream()).use { gz ->
+            val buf = ByteArray(1 shl 15)
+            var totalOut = 0L
+            while (true) {
+                val n = gz.read(buf)
+                if (n < 0) break
+                totalOut += n
+                if (totalOut > expectedDexSize || totalOut > MAX_PATCH_DEX_BYTES) {
+                    throw IllegalStateException(trf("Code patch exceeds expected size (%s bytes).", expectedDexSize))
+                }
+                decompressed.write(buf, 0, n)
+            }
+        }
+        val result = decompressed.toByteArray()
+        if (result.size.toLong() != expectedDexSize) {
+            throw IllegalStateException(trf("Code patch size mismatch: expected %s, got %s.", expectedDexSize, result.size))
+        }
+        return result
+    }
+
+    /** `browser_download_url`이 있으면 우선 사용해 익명 GitHub API 쿼터 소모를 줄인다. */
+    internal fun apkDownloadRequest(release: Release): Request =
+        if (release.downloadUrl.isNotBlank()) {
+            Request.Builder().url(release.downloadUrl).build()
+        } else {
+            Request.Builder()
+                .url("https://api.github.com/repos/$REPO/releases/assets/${release.assetId}")
+                .header("Accept", "application/octet-stream")
+                .build()
+        }
 
     private suspend fun downloadAndOpenApkInstaller(
         app: Context,
@@ -325,13 +357,10 @@ object AppUpdater {
             val dir = java.io.File(app.cacheDir, "updates").apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() } // older downloads
             val out = java.io.File(dir, "soksak-${release.run}.apk")
-            val req = Request.Builder()
-                .url("https://api.github.com/repos/$REPO/releases/assets/${release.assetId}")
-                .header("Accept", "application/octet-stream")
-                .build()
+            val req = apkDownloadRequest(release)
             http.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) throw IllegalStateException(failure(res.code, "the APK"))
-                val body = res.body ?: throw IllegalStateException("Empty download.")
+                if (!res.isSuccessful) throw IllegalStateException(failure(res.code, tr("the APK")))
+                val body = res.body ?: throw IllegalStateException(tr("Empty download."))
                 val total = body.contentLength().takeIf { it > 0 } ?: release.size
                 out.outputStream().use { o ->
                     body.byteStream().use { input ->
@@ -355,6 +384,6 @@ object AppUpdater {
             .setDataAndType(uri, "application/vnd.android.package-archive")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         withContext(Dispatchers.Main) { app.startActivity(view) }
-        lastResult.value = "Installer opened. Confirm there to finish."
+        lastResult.value = tr("Installer opened. Confirm there to finish.")
     }
 }

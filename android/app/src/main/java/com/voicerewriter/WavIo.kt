@@ -13,18 +13,27 @@ import java.io.FileOutputStream
 object WavIo {
 
     private const val HEADER_BYTES = 44
+    private const val WRITE_CHUNK_BYTES = 8192 // 8KB (4096 samples)
 
     /** Write [samples] as a 16 kHz mono PCM16 WAV. Overwrites [file]. */
     fun write(file: File, samples: ShortArray, sampleRate: Int = AudioRecorder.SAMPLE_RATE) {
         FileOutputStream(file).use { out ->
             out.write(header(samples.size, sampleRate))
-            val bytes = ByteArray(samples.size * 2)
-            var j = 0
-            for (s in samples) {
-                bytes[j++] = (s.toInt() and 0xFF).toByte()
-                bytes[j++] = ((s.toInt() shr 8) and 0xFF).toByte()
+            val chunk = ByteArray(WRITE_CHUNK_BYTES)
+            val samplesPerChunk = WRITE_CHUNK_BYTES / 2
+            var pos = 0
+            val total = samples.size
+            while (pos < total) {
+                val count = minOf(total - pos, samplesPerChunk)
+                var j = 0
+                for (i in pos until pos + count) {
+                    val s = samples[i].toInt()
+                    chunk[j++] = (s and 0xFF).toByte()
+                    chunk[j++] = ((s shr 8) and 0xFF).toByte()
+                }
+                out.write(chunk, 0, j)
+                pos += count
             }
-            out.write(bytes)
         }
     }
 

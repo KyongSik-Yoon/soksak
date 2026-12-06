@@ -53,4 +53,13 @@ class WavIoTest {
         assertTrue(floats[1] > 0.99f && floats[1] <= 1f)
         assertEquals(-1f, floats[2], 1e-6f)
     }
+
+    @Test fun `8KB 스트리밍 청크 쓰기는 여러 청크와 잔여 샘플을 정확히 왕복 저장한다`() {
+        // 4096 샘플(8KB)의 배수가 아닌 21,003 샘플로 다중 청크 + 잔여 경계를 검증한다.
+        val samples = ShortArray(21_003) { ((it * 131 - 30_000) and 0xFFFF).toShort() }
+        val f = tempFile()
+        WavIo.write(f, samples)
+        assertEquals(44L + samples.size * 2L, f.length())
+        assertArrayEquals(samples, WavIo.read(f))
+    }
 }

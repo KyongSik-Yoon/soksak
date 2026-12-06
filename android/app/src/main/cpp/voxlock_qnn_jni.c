@@ -76,8 +76,6 @@ typedef struct {
     QnnHtpDevice_PerfInfrastructure_t* htp_perf_infra;
     uint32_t power_config_id;
     bool has_power_config;
-
-    float* f32_scratch;
 } VoxLockQnnSession;
 
 static void qnn_log_callback(const char* fmt, QnnLog_Level_t level, uint64_t timestamp, va_list args) {
@@ -273,15 +271,26 @@ static float f16_to_f32(uint16_t h) {
     return out;
 }
 
+#define F32_CHUNK_ELEMS 4096u
+
 static bool write_f32_to_slot(VoxLockQnnSession* s, uint32_t slot, JNIEnv* env, jfloatArray arr, size_t elems) {
     void* dst = s->host_bufs[slot];
     if (s->dtypes[slot] == QNN_DATATYPE_FLOAT_32) {
         (*env)->GetFloatArrayRegion(env, arr, 0, (jsize)elems, (jfloat*)dst);
         return true;
     }
-    (*env)->GetFloatArrayRegion(env, arr, 0, (jsize)elems, (jfloat*)s->f32_scratch);
+    float chunk[F32_CHUNK_ELEMS];
     uint16_t* out = (uint16_t*)dst;
-    for (size_t i = 0; i < elems; ++i) out[i] = f32_to_f16(s->f32_scratch[i]);
+    size_t off = 0;
+    while (off < elems) {
+        size_t take = elems - off;
+        if (take > F32_CHUNK_ELEMS) take = F32_CHUNK_ELEMS;
+        (*env)->GetFloatArrayRegion(env, arr, (jsize)off, (jsize)take, (jfloat*)chunk);
+        for (size_t i = 0; i < take; ++i) {
+            out[off + i] = f32_to_f16(chunk[i]);
+        }
+        off += take;
+    }
     return true;
 }
 
@@ -291,9 +300,18 @@ static void read_slot_to_f32(VoxLockQnnSession* s, uint32_t slot, JNIEnv* env, j
         (*env)->SetFloatArrayRegion(env, arr, 0, (jsize)elems, (const jfloat*)src);
         return;
     }
+    float chunk[F32_CHUNK_ELEMS];
     const uint16_t* inp = (const uint16_t*)src;
-    for (size_t i = 0; i < elems; ++i) s->f32_scratch[i] = f16_to_f32(inp[i]);
-    (*env)->SetFloatArrayRegion(env, arr, 0, (jsize)elems, (const jfloat*)s->f32_scratch);
+    size_t off = 0;
+    while (off < elems) {
+        size_t take = elems - off;
+        if (take > F32_CHUNK_ELEMS) take = F32_CHUNK_ELEMS;
+        for (size_t i = 0; i < take; ++i) {
+            chunk[i] = f16_to_f32(inp[off + i]);
+        }
+        (*env)->SetFloatArrayRegion(env, arr, (jsize)off, (jsize)take, (const jfloat*)chunk);
+        off += take;
+    }
 }
 
 static void copy_slot_elements(VoxLockQnnSession* s, uint32_t src_slot, uint32_t dst_slot, size_t elems) {
@@ -479,7 +497,6 @@ static void destroy_session(VoxLockQnnSession* s) {
     free(s->buf_bytes);
     free(s->dtypes);
     free(s->mem_handles);
-    free(s->f32_scratch);
     free(s->exec_in);
     free(s->exec_out);
     if (s->in_tensors) {
@@ -682,14 +699,12 @@ Java_com_voicerewriter_VoxLockQnn_nativeOpen(JNIEnv* env, jclass cls, jstring jb
     s->mem_handles = (Qnn_MemHandle_t*)calloc(total, sizeof(Qnn_MemHandle_t));
     if (!s->host_bufs || !s->buf_bytes || !s->dtypes || !s->mem_handles) goto fail;
 
-    bool has_fp16 = false;
     for (uint32_t i = 0; i < s->num_in; ++i) {
         const Qnn_Tensor_t* t = &s->in_tensors[i];
         const char* name = tensor_name(t);
         size_t elems = tensor_elems(t);
         Qnn_DataType_t dt = tensor_dtype(t);
         if (dt != QNN_DATATYPE_FLOAT_32 && dt != QNN_DATATYPE_FLOAT_16) goto fail;
-        if (dt == QNN_DATATYPE_FLOAT_16) has_fp16 = true;
         s->dtypes[i] = dt;
         s->buf_bytes[i] = elems * dtype_bpe(dt);
         if (strcmp(name, "wav") == 0 && elems == EXPECTED_WAV_ELEMS) s->idx_wav = (int)i;
@@ -705,7 +720,6 @@ Java_com_voicerewriter_VoxLockQnn_nativeOpen(JNIEnv* env, jclass cls, jstring jb
         size_t elems = tensor_elems(t);
         Qnn_DataType_t dt = tensor_dtype(t);
         if (dt != QNN_DATATYPE_FLOAT_32 && dt != QNN_DATATYPE_FLOAT_16) goto fail;
-        if (dt == QNN_DATATYPE_FLOAT_16) has_fp16 = true;
         uint32_t slot = s->num_in + i;
         s->dtypes[slot] = dt;
         s->buf_bytes[slot] = elems * dtype_bpe(dt);
@@ -717,10 +731,6 @@ Java_com_voicerewriter_VoxLockQnn_nativeOpen(JNIEnv* env, jclass cls, jstring jb
         s->idx_h < 0 || s->idx_c < 0 || s->idx_frames < 0 || s->idx_h_out < 0 || s->idx_c_out < 0) {
         LOGE("unexpected VoxLock QNN tensor signature");
         goto fail;
-    }
-    if (has_fp16) {
-        s->f32_scratch = (float*)malloc(EXPECTED_KV_ELEMS * sizeof(float));
-        if (!s->f32_scratch) goto fail;
     }
 
     // libcdsprpc.so rpcmem 0-복사 공유 버퍼 시도 (sherpa-qnn.patch 동일 패턴)
@@ -771,6 +781,9 @@ Java_com_voicerewriter_VoxLockQnn_nativeOpen(JNIEnv* env, jclass cls, jstring jb
                     s->rpc_free(s->rpc_block);
                     s->rpc_block = NULL;
                 }
+            } else if (s->rpc_block) {
+                s->rpc_free(s->rpc_block);
+                s->rpc_block = NULL;
             }
         }
     }

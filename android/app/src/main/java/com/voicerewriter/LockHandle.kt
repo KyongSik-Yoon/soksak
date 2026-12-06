@@ -209,6 +209,7 @@ class LockHandle(private val svc: AccessibilityService) {
         if (existing != null && p != null) {
             existing.dockedLeft = place.left
             existing.dark = place.dark
+            existing.contentDescription = tr("Soksak: dictate to PC")
             if (p.x != x || p.y != y || p.height != place.height) {
                 p.x = x; p.y = y; p.height = place.height
                 runCatching { wm.updateViewLayout(existing, p) }
@@ -220,7 +221,7 @@ class LockHandle(private val svc: AccessibilityService) {
             state = BubbleView.State.TUCKED
             dockedLeft = place.left
             dark = place.dark
-            contentDescription = "Soksak: dictate to PC"
+            contentDescription = tr("Soksak: dictate to PC")
         }
         val lp = WindowManager.LayoutParams(
             w,

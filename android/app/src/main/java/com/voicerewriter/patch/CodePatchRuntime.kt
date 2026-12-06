@@ -26,6 +26,7 @@ object CodePatchRuntime {
     private const val ACTIVE_FILE = "active.json"
     private const val BOOT_FILE = "boot.json"
     private const val VERSION_BASE = 1000L
+    internal const val MIN_SUPPORTED_API = 29
     internal const val MAX_BOOT_FAILURES = 2
     private const val BOOT_HEALTHY_DELAY_MS = 4000L
 
@@ -61,7 +62,11 @@ object CodePatchRuntime {
 
     val baseFingerprint: String get() = PatchBase.FINGERPRINT
     val apkRun: Int get() = PatchBase.APK_RUN
+    val isSupported: Boolean get() = isSupportedApi(Build.VERSION.SDK_INT)
     val isSigningConfigured: Boolean get() = signingPublicKey() != null
+
+    /** Android 10(API 29) 이상에서만 AppComponentFactory.instantiateClassLoader 훅이 동작한다. */
+    internal fun isSupportedApi(sdkInt: Int): Boolean = sdkInt >= MIN_SUPPORTED_API
 
     private fun signingPublicKey(): PublicKey? =
         PatchSignature.decodePublicKey(PatchBase.SIGNING_PUBLIC_KEY_BASE64, PatchBase.SIGNING_KEY_ALGORITHM)
@@ -88,6 +93,7 @@ object CodePatchRuntime {
      */
     fun bootstrapClassLoader(baseCl: ClassLoader, aInfo: ApplicationInfo): ClassLoader {
         return try {
+            if (!isSupported) return baseCl
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isAuxiliaryProcess(Application.getProcessName())) {
                 return baseCl
             }
@@ -127,30 +133,66 @@ object CodePatchRuntime {
     }
 
     /**
-     * Application 생성 직후 호출된다. 미확정 패치가 부팅 초기에 크래시하면
-     * 다음 실행에서 즉시 원본 APK로 롤백하도록 핸들러와 안정화 타이머를 등록한다.
+     * Application 생성 직후 호출된다. 미확정 패치가 부팅 초기에 크래시하거나,
+     * 확정 이후에도 바이너리 비호환([LinkageError])이 발생하면 원본 APK로 롤백하도록
+     * 미처리 예외 핸들러와 안정화 타이머를 등록한다.
      */
     fun onApplicationCreated() {
         val run = activeRun
-        if (run <= 0 || bootConfirmed) return
+        if (run <= 0) return
         if (!healthScheduled.compareAndSet(false, true)) return
 
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            if (!bootConfirmed) {
-                activeDir?.let { dir ->
-                    runCatching {
-                        writeBoot(dir, BootState(run = run, failures = MAX_BOOT_FAILURES, confirmed = false))
-                    }
-                }
-                Log.e(TAG, "Crash before code patch build-$run stabilized; scheduled rollback on next launch", throwable)
-            }
+            handleUncaughtCrash(activeDir, run, bootConfirmed, throwable)
             prev?.uncaughtException(thread, throwable)
         }
 
-        Handler(Looper.getMainLooper()).postDelayed({
-            markBootHealthy()
-        }, BOOT_HEALTHY_DELAY_MS)
+        if (!bootConfirmed) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                markBootHealthy()
+            }, BOOT_HEALTHY_DELAY_MS)
+        }
+    }
+
+    /** 패치 DEX와 호스트 APK 사이의 바이너리 비호환 크래시([LinkageError]) 여부를 cause 체인까지 판별한다. */
+    internal fun isLinkageCrash(throwable: Throwable?): Boolean {
+        var cur = throwable
+        var depth = 0
+        while (cur != null && depth < 16) {
+            if (cur is LinkageError) return true
+            val next = cur.cause
+            if (next === cur) break
+            cur = next
+            depth++
+        }
+        return false
+    }
+
+    internal fun shouldRollbackOnCrash(bootConfirmed: Boolean, throwable: Throwable?): Boolean =
+        !bootConfirmed || isLinkageCrash(throwable)
+
+    internal fun handleUncaughtCrash(dir: File?, run: Int, confirmed: Boolean, throwable: Throwable): Boolean {
+        if (dir == null || run <= 0) return false
+        if (isLinkageCrash(throwable)) {
+            runCatching { clearActivePatch(dir) }
+            Log.e(TAG, "LinkageError with code patch build-$run; cleared active patch immediately", throwable)
+            return true
+        }
+        if (!confirmed) {
+            runCatching {
+                writeBoot(dir, BootState(run = run, failures = MAX_BOOT_FAILURES, confirmed = false))
+            }
+            Log.e(TAG, "Crash before code patch build-$run stabilized; scheduled rollback on next launch", throwable)
+            return true
+        }
+        return false
+    }
+
+    internal fun clearActivePatch(dir: File) {
+        clearFiles(dir)
+        activeRun = 0
+        bootConfirmed = true
     }
 
     fun markBootHealthy() {
@@ -174,6 +216,9 @@ object CodePatchRuntime {
         signatureBase64: String,
         dexBytes: ByteArray,
     ) {
+        if (!isSupported) {
+            throw UnsupportedOperationException("Dynamic code patches require Android 10 (API 29) or newer.")
+        }
         val key = signingPublicKey()
             ?: throw IllegalStateException("This build has no patch signing key (install a CI build first).")
         if (baseFingerprint != PatchBase.FINGERPRINT) {
@@ -191,14 +236,26 @@ object CodePatchRuntime {
         val tmpDex = File(dir, "$dexName.tmp")
         val finalDex = File(dir, dexName)
 
-        tmpDex.delete()
+        if (tmpDex.exists()) {
+            tmpDex.setWritable(true)
+            tmpDex.delete()
+        }
         tmpDex.writeBytes(dexBytes)
+        // 최종 경로로 이동하기 전에 읽기 전용으로 잠가 쓰기 가능한 상태로 노출되는 창을 없앤다.
+        if (!tmpDex.setReadOnly()) {
+            tmpDex.setWritable(true)
+            tmpDex.delete()
+            throw IllegalStateException("Could not mark code patch read-only.")
+        }
         if (finalDex.exists()) finalDex.delete()
         if (!tmpDex.renameTo(finalDex)) {
+            tmpDex.setWritable(true)
             tmpDex.delete()
             throw IllegalStateException("Could not move code patch into place.")
         }
-        finalDex.setReadOnly()
+        if (finalDex.canWrite()) {
+            finalDex.setReadOnly()
+        }
 
         writeBoot(dir, BootState(run = run, failures = 0, confirmed = false))
         writeActive(dir, ActivePatch(baseFingerprint, run, dexName, dexSha256, signatureBase64))
@@ -209,10 +266,8 @@ object CodePatchRuntime {
     /** 적용된 패치를 지우고 원본 APK 코드로 되돌린다. */
     fun clearPatch(context: Context) {
         val dir = File(context.applicationContext.filesDir, DIR_NAME)
-        clearFiles(dir)
-        activeRun = 0
+        clearActivePatch(dir)
         rolledBackRun = 0
-        bootConfirmed = true
     }
 
     /** 새 프로세스에서 패치(또는 복구된 원본)를 로드하도록 `:restart` 프로세스를 거쳐 앱을 재시작한다. */

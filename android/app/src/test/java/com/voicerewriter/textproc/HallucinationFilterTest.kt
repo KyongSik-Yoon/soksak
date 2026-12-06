@@ -43,4 +43,34 @@ class HallucinationFilterTest {
         val t = "유튜브 영상 끝에 나오는 구독과 좋아요 문구를 인식기에서 걸러내는 기능 만들어줘."
         assertEquals(t, clean(t))
     }
+
+    @Test fun dropsWholePreviousTextEcho() {
+        val prev = "어제 배포한 서버 로그를 먼저 확인해줘."
+        assertEquals("", HallucinationFilter.clean("서버 로그를 먼저 확인해줘.", DEFAULT_PROMPT_EXAMPLE, previousText = prev))
+    }
+
+    @Test fun dropsTrailingPreviousTextEchoSentenceButKeepsRealSpeech() {
+        val prev = "어제 배포한 서버 로그를 먼저 확인해줘."
+        val raw = "에러가 있으면 바로 롤백해줘. 서버 로그를 먼저 확인해줘."
+        assertEquals("에러가 있으면 바로 롤백해줘.", HallucinationFilter.clean(raw, DEFAULT_PROMPT_EXAMPLE, previousText = prev))
+    }
+
+    @Test fun dropsTrailingPromptEchoSentenceButKeepsRealSpeech() {
+        val raw = "로그인 버그 수정해줘. 정리한 다음 Claude Code로 테스트 돌려줘."
+        assertEquals("로그인 버그 수정해줘.", clean(raw))
+    }
+
+    @Test fun dropsTrailingEchoFollowedByStockSentence() {
+        val prev = "배포 파이프라인 상태 점검해줘."
+        val raw = "알림 설정도 같이 봐줘. 배포 파이프라인 상태 점검해줘. 시청해주셔서 감사합니다."
+        assertEquals("알림 설정도 같이 봐줘.", HallucinationFilter.clean(raw, DEFAULT_PROMPT_EXAMPLE, previousText = prev))
+    }
+
+    @Test fun keepsNonTrailingShortPromptOverlapAndShortPreviousText() {
+        assertEquals("테스트 돌려줘. 그리고 결과 알려줘.", clean("테스트 돌려줘. 그리고 결과 알려줘."))
+        assertEquals(
+            "다음 단계 진행해. 확인해줘.",
+            HallucinationFilter.clean("다음 단계 진행해. 확인해줘.", previousText = "먼저 확인해줘."),
+        )
+    }
 }

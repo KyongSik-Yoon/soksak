@@ -18,14 +18,16 @@ import androidx.core.app.CoreComponentFactory
 class PatchAppComponentFactory : CoreComponentFactory() {
 
     override fun instantiateClassLoader(cl: ClassLoader, aInfo: ApplicationInfo): ClassLoader {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !CodePatchRuntime.isSupported) {
             return super.instantiateClassLoader(cl, aInfo)
         }
         return CodePatchRuntime.bootstrapClassLoader(cl, aInfo)
     }
 
     override fun instantiateApplication(cl: ClassLoader, className: String): Application {
-        CodePatchRuntime.onApplicationCreated()
+        if (CodePatchRuntime.isSupported) {
+            CodePatchRuntime.onApplicationCreated()
+        }
         return super.instantiateApplication(cl, className)
     }
 }

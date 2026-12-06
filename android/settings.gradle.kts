@@ -15,9 +15,6 @@ dependencyResolutionManagement {
         google()
         maven("https://maven-central.storage-download.googleapis.com/maven2/")
         mavenCentral()
-        // Vendored sherpa-onnx AAR (Moonshine / SenseVoice). No official Maven artifact; CI
-        // downloads the release AAR into app/libs (gitignored).
-        flatDir { dirs("app/libs") }
     }
 }
 

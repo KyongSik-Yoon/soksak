@@ -1,11 +1,24 @@
 package com.voicerewriter
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.sqrt
+
+/** 실시간 Voice Lock 유사도 테스트 측정 결과(top-level 및 [VoiceLockManager.LiveVoiceProbe] 양쪽 호환). */
+typealias LiveVoiceProbe = VoiceLockManager.LiveVoiceProbe
 
 /**
  * 내 목소리 학습 프로필과 온디바이스 화자 게이트/음성 분리 모델을 관리한다.
@@ -77,6 +90,8 @@ object VoiceLockManager {
         activeAssets(soc).map { it.fileName }
 
     private val modelLock = Any()
+    private val activeEmbedderUsers = AtomicInteger(0)
+    private val activeStreamUsers = AtomicInteger(0)
     @Volatile private var cachedEmbedder: CampPlusEmbedder? = null
     @Volatile private var cachedChunkModel: VoxLockEngine.ChunkModel? = null
     @Volatile private var cachedQnnModel: VoxLockQnn.Model? = null
@@ -157,6 +172,14 @@ object VoiceLockManager {
         }
     }
 
+    /** 실시간 Voice Lock 테스트 미터 1회 측정값. */
+    data class LiveVoiceProbe(
+        val similarity: Float,
+        val rmsDb: Float,
+        val clipped: Boolean,
+        val speech: Boolean,
+    )
+
     /** 등록 문구 녹음 하나: 원본, 말소리만 모은 것, 그 CAM++ 임베딩. */
     class EnrollClip(val raw: ShortArray, val voiced: FloatArray, val embedding: FloatArray)
 
@@ -174,10 +197,14 @@ object VoiceLockManager {
         require(voiced.size >= (VoiceEnrollment.MIN_CLIP_VOICED_S * VoxLockEngine.SR).toInt()) {
             "Didn't catch enough of your voice. Please read the phrase again."
         }
-        val embedder = acquireEmbedder(context)
+        val embedder = retainEmbedder(context)
             ?: throw IllegalStateException("Could not initialize speaker embedding model.")
-        val emb = embedder.embed(voiced)
-            ?: throw IllegalStateException("Could not extract your voice signature. Please speak a little louder.")
+        val emb = try {
+            embedder.embed(voiced)
+                ?: throw IllegalStateException("Could not extract your voice signature. Please speak a little louder.")
+        } finally {
+            releaseEmbedder()
+        }
         EnrollClip(samples, voiced, emb)
     }
 
@@ -215,10 +242,14 @@ object VoiceLockManager {
         var off = 0
         for (c in clips) { c.voiced.copyInto(voiced, off); off += c.voiced.size }
 
-        val embedder = acquireEmbedder(context)
+        val embedder = retainEmbedder(context)
             ?: throw IllegalStateException("Could not initialize speaker embedding model.")
-        val start = VoiceEnrollment.bestWindowStart(voiced.size, VoxLockEngine.SAMPLE, VoxLockEngine.SR / 2, 40) { st ->
-            embedder.embed(voiced, st, VoxLockEngine.SAMPLE)?.let { VoiceEnrollment.cosine(it, mean) }
+        val start = try {
+            VoiceEnrollment.bestWindowStart(voiced.size, VoxLockEngine.SAMPLE, VoxLockEngine.SR / 2, 40) { st ->
+                embedder.embed(voiced, st, VoxLockEngine.SAMPLE)?.let { VoiceEnrollment.cosine(it, mean) }
+            }
+        } finally {
+            releaseEmbedder()
         }
         val fitted = if (start != null) voiced.copyOfRange(start, start + VoxLockEngine.SAMPLE) else VoxLockEngine.fitSample(voiced)
         val voiceTensors = VoxLockEngine.computeEnrollment(modelFile(context, ENROLL_FILE), fitted)
@@ -237,6 +268,215 @@ object VoiceLockManager {
             cachedVoice = voiceTensors
         }
         Log.i(TAG, "enrolled voice profile from ${clips.size} clips (${voicedLen / VoxLockEngine.SR.toFloat()}s speech)")
+    }
+
+    /**
+     * 기존 등록 프로필 임베딩에 새 환경(근접/차량 등) 발화 샘플의 임베딩을 L2 정규화 가중 평균으로 보강하고,
+     * 기존 프로필과 새 샘플 간의 코사인 유사도를 반환한다.
+     */
+    suspend fun appendProfileSample(
+        context: Context,
+        pcm: ShortArray,
+        weight: Float = 0.25f,
+    ): Result<Float> = withContext(Dispatchers.IO) {
+        runCatching {
+            check(isModelsReady(context)) { "Voice lock models are not downloaded yet." }
+            val existing = getEnrolledEmbedding(context)
+                ?: throw IllegalStateException("No enrolled voice profile.")
+            val voiced = voicedOf(context, WavIo.toFloats(pcm))
+            require(voiced.size >= (VoiceEnrollment.MIN_CLIP_VOICED_S * VoxLockEngine.SR).toInt()) {
+                "Didn't catch enough of your voice. Please read the phrase again."
+            }
+            val embedder = retainEmbedder(context)
+                ?: throw IllegalStateException("Could not initialize speaker embedding model.")
+            val extra = try {
+                embedder.embed(voiced)
+                    ?: throw IllegalStateException("Could not extract your voice signature. Please speak a little louder.")
+            } finally {
+                releaseEmbedder()
+            }
+            val sim = VoiceEnrollment.cosine(existing, extra)
+            val blended = VoiceEnrollment.blendEmbeddings(existing, extra, weight = weight)
+            writeEmbedding(File(profileDir(context), PROFILE_EMB_FILE), blended)
+            synchronized(modelLock) {
+                cachedEmbedding = blended
+            }
+            Log.i(
+                TAG,
+                "appended profile sample (sim=%.2f, weight=%.2f, voiced=%.1fs)".format(
+                    sim, weight, voiced.size / VoxLockEngine.SR.toFloat(),
+                ),
+            )
+            sim
+        }
+    }
+
+    /**
+     * 마이크를 열어 0.3초마다 최근 0.8초 윈도우를 CAM++ 임베딩으로 채점해 등록 프로필과의 코사인 유사도·
+     * RMS dB·클리핑·말소리 여부를 메인 스레드 [onReading]으로 전달한다.
+     * 반환된 람다를 호출하면 녹음기와 모델 참조를 안전하게 정리한다.
+     */
+    @SuppressLint("MissingPermission")
+    fun startLiveTest(
+        context: Context,
+        onReading: (LiveVoiceProbe) -> Unit,
+        onError: (String) -> Unit,
+    ): () -> Unit {
+        val app = context.applicationContext
+        val mainHandler = Handler(Looper.getMainLooper())
+        val stopped = AtomicBoolean(false)
+        val recordLock = Any()
+        var activeRecord: AudioRecord? = null
+
+        val thread = Thread({
+            val enrolled = getEnrolledEmbedding(app)
+            if (enrolled == null) {
+                if (!stopped.get()) mainHandler.post { onError("No enrolled voice profile.") }
+                return@Thread
+            }
+            val embedder = retainEmbedder(app)
+            if (embedder == null) {
+                if (!stopped.get()) mainHandler.post { onError("Could not initialize speaker embedding model.") }
+                return@Thread
+            }
+            val vad = SileroVad.create(app)
+            var rec: AudioRecord? = null
+            try {
+                if (stopped.get()) return@Thread
+                val sr = AudioRecorder.SAMPLE_RATE
+                val chunk = SileroVad.CHUNK // 512 samples (~32ms)
+                val winSamples = SpeakerGate.WIN_SAMPLES // 12800 samples (0.8s)
+                val hopSamples = (0.30 * sr).toInt() // 4800 samples (0.3s)
+                val minBuf = maxOf(
+                    AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT),
+                    sr * 2,
+                )
+                rec = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    sr,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf,
+                )
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    if (!stopped.get()) mainHandler.post { onError("Couldn't initialize the microphone.") }
+                    return@Thread
+                }
+                synchronized(recordLock) {
+                    if (stopped.get()) return@Thread
+                    activeRecord = rec
+                }
+                rec.startRecording()
+
+                val ring = FloatArray(winSamples)
+                val windowCopy = FloatArray(winSamples)
+                val readBuf = ShortArray(chunk)
+                val vadBuf = FloatArray(chunk)
+                var ringPos = 0
+                var filled = 0
+                var sinceScore = 0
+                var hopSq = 0.0
+                var hopN = 0
+                var hopClipped = false
+                var hopSpeech = false
+
+                while (!stopped.get()) {
+                    val n = rec.read(readBuf, 0, chunk)
+                    if (n <= 0) {
+                        if (n < 0) break
+                        continue
+                    }
+                    for (i in 0 until n) {
+                        val s = readBuf[i].toInt()
+                        if (abs(s) >= 32700) hopClipped = true
+                        hopSq += s.toDouble() * s
+                        val f = s / 32768f
+                        ring[ringPos] = f
+                        ringPos = (ringPos + 1) % winSamples
+                        if (i < chunk) vadBuf[i] = f
+                    }
+                    hopN += n
+                    filled = minOf(winSamples, filled + n)
+                    sinceScore += n
+
+                    if (vad != null && n == chunk) {
+                        val prob = runCatching { vad.process(vadBuf) }.getOrDefault(0f)
+                        if (prob >= SpeakerGate.SPEECH_END_PROB) hopSpeech = true
+                    } else if (vad == null && n > 0) {
+                        var sq = 0.0
+                        for (i in 0 until n) {
+                            val f = readBuf[i] / 32768.0
+                            sq += f * f
+                        }
+                        if (sqrt(sq / n) >= 0.01) hopSpeech = true
+                    }
+
+                    if (sinceScore >= hopSamples) {
+                        val rmsDb = if (hopN > 0) {
+                            (10.0 * log10(maxOf(hopSq / hopN, 1e-3) / (32768.0 * 32768.0))).toFloat()
+                        } else -99f
+
+                        val rawSim = if (hopSpeech && filled >= CampPlusEmbedder.MIN_SAMPLES) {
+                            val count = filled
+                            val start = (ringPos - count + winSamples) % winSamples
+                            val firstPart = minOf(count, winSamples - start)
+                            ring.copyInto(windowCopy, 0, start, start + firstPart)
+                            if (firstPart < count) {
+                                ring.copyInto(windowCopy, firstPart, 0, count - firstPart)
+                            }
+                            embedder.scoreSimilarity(enrolled, windowCopy, 0, count)
+                        } else {
+                            0f
+                        }
+
+                        val probe = LiveVoiceProbe(
+                            similarity = rawSim.coerceIn(0f, 1f),
+                            rmsDb = rmsDb,
+                            clipped = hopClipped,
+                            speech = hopSpeech,
+                        )
+                        if (!stopped.get()) {
+                            mainHandler.post {
+                                if (!stopped.get()) onReading(probe)
+                            }
+                        }
+                        sinceScore = 0
+                        hopSq = 0.0
+                        hopN = 0
+                        hopClipped = false
+                        hopSpeech = false
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "live voice test error", t)
+                if (!stopped.get()) {
+                    val msg = t.message?.takeIf { it.isNotBlank() } ?: "Live voice test failed."
+                    mainHandler.post { onError(msg) }
+                }
+            } finally {
+                synchronized(recordLock) { activeRecord = null }
+                if (rec != null) {
+                    runCatching { rec.stop() }
+                    runCatching { rec.release() }
+                }
+                runCatching { vad?.close() }
+                releaseEmbedder()
+            }
+        }, "VoiceLockLiveTest").apply {
+            isDaemon = true
+            start()
+        }
+
+        return {
+            if (stopped.compareAndSet(false, true)) {
+                synchronized(recordLock) {
+                    activeRecord?.let { runCatching { it.stop() } }
+                }
+                if (Thread.currentThread() !== thread) {
+                    thread.interrupt()
+                }
+            }
+        }
     }
 
     /** 말소리 프레임만 모은다(Silero 별도 인스턴스, 로드 실패 시 20ms 에너지 기준). */
@@ -298,9 +538,40 @@ object VoiceLockManager {
         }
     }
 
+    /** 활성 사용 카운트를 올린 채 임베더를 획득한다. 사용 완료 시 반드시 [releaseEmbedder]를 호출해야 한다. */
+    internal fun retainEmbedder(context: Context): CampPlusEmbedder? = synchronized(modelLock) {
+        val loaded = cachedEmbedder ?: CampPlusEmbedder.open(modelFile(context, CAMPPLUS_FILE))
+            ?.also { cachedEmbedder = it }
+        if (loaded != null) activeEmbedderUsers.incrementAndGet()
+        loaded
+    }
+
+    internal fun releaseEmbedder() {
+        activeEmbedderUsers.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
+    }
+
     /** 수동 토글 시 일시적인 NPU 로드 가드를 초기화한다. */
     fun resetNpuGuard(context: Context) {
         VoxLockQnn.resetGuard(modelsDir(context))
+    }
+
+    private fun trackedRunner(delegate: VoxLockEngine.ChunkRunner): VoxLockEngine.ChunkRunner {
+        val closed = AtomicBoolean(false)
+        return object : VoxLockEngine.ChunkRunner() {
+            override val fixedFrames: Int? get() = delegate.fixedFrames
+            override fun run(seg: FloatArray, kFrames: Int, h: FloatArray, c: FloatArray, outFrames: FloatArray) {
+                delegate.run(seg, kFrames, h, c, outFrames)
+            }
+            override fun close() {
+                try {
+                    delegate.close()
+                } finally {
+                    if (closed.compareAndSet(false, true)) {
+                        activeStreamUsers.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
+                    }
+                }
+            }
+        }
     }
 
     fun openVoxLockStream(context: Context): VoxLockEngine.Stream? {
@@ -309,20 +580,45 @@ object VoiceLockManager {
         if (soc != null && VoxLockQnn.isAvailable) {
             val qnnFile = modelFile(context, qnnChunkFileName(soc))
             if (qnnFile.isFile && qnnFile.length() > MIN_MODEL_BYTES) {
-                val qnnModel = cachedQnnModel ?: synchronized(modelLock) {
-                    cachedQnnModel ?: VoxLockQnn.open(context, qnnFile)?.also { cachedQnnModel = it }
+                synchronized(modelLock) {
+                    val qnnModel = cachedQnnModel ?: VoxLockQnn.open(context, qnnFile)?.also { cachedQnnModel = it }
+                    val runner = qnnModel?.createRunner(voice)
+                    if (runner != null) {
+                        activeStreamUsers.incrementAndGet()
+                        return VoxLockEngine.Stream(trackedRunner(runner))
+                    }
                 }
-                val runner = qnnModel?.createRunner(voice)
-                if (runner != null) return VoxLockEngine.Stream(runner)
             }
         }
         val cpuFile = modelFile(context, CHUNK_FILE)
         if (!cpuFile.isFile || cpuFile.length() <= MIN_MODEL_BYTES) return null
-        val model = cachedChunkModel ?: synchronized(modelLock) {
-            cachedChunkModel ?: VoxLockEngine.ChunkModel.open(cpuFile)
-                ?.also { cachedChunkModel = it }
-        } ?: return null
-        return VoxLockEngine.Stream(model.createRunner(voice))
+        synchronized(modelLock) {
+            val model = cachedChunkModel ?: VoxLockEngine.ChunkModel.open(cpuFile)
+                ?.also { cachedChunkModel = it } ?: return null
+            val runner = model.createRunner(voice)
+            activeStreamUsers.incrementAndGet()
+            return VoxLockEngine.Stream(trackedRunner(runner))
+        }
+    }
+
+    /**
+     * 메모리 압박 시 사용 중이 아닌 Voice Lock 세션과 엔진을 안전하게 해제한다.
+     * 녹음·등록으로 활성 참조가 잡힌 세션은 건드리지 않는다.
+     */
+    fun trimMemory() {
+        synchronized(modelLock) {
+            if (activeEmbedderUsers.get() == 0) {
+                cachedEmbedder?.close()
+                cachedEmbedder = null
+            }
+            if (activeStreamUsers.get() == 0) {
+                cachedQnnModel?.close()
+                cachedQnnModel = null
+                cachedChunkModel?.close()
+                cachedChunkModel = null
+                cachedVoice = null
+            }
+        }
     }
 
     fun closeSessions() {

@@ -247,6 +247,14 @@ abstract class PackageCodePatchTask : DefaultTask() {
             ?: error("Android SDK d8 not found under $btRoot")
 
         val outRoot = outputDir.get().asFile.apply { mkdirs() }
+        // 이전 빌드 잔여 패치 파일을 제거해 구 버전 패치가 함께 패키징·업로드되지 않게 막는다.
+        outRoot.listFiles()
+            ?.filter {
+                it.isFile &&
+                    it.name.startsWith("soksak-patch-") &&
+                    (it.name.endsWith(".dex.gz") || it.name.endsWith(".json"))
+            }
+            ?.forEach { it.delete() }
         val tmpOut = File(outRoot, ".tmp-d8").apply {
             deleteRecursively()
             mkdirs()
@@ -326,6 +334,8 @@ val generatePatchBase = tasks.register<GeneratePatchBaseTask>("generatePatchBase
     baseFiles.from(
         file("src/main/AndroidManifest.xml"),
         file("build.gradle.kts"),
+        file("../build.gradle.kts"),
+        file("../gradle.properties"),
         fileTree("src/main/res"),
         fileTree("src/main/assets"),
         fileTree("src/main/cpp"),

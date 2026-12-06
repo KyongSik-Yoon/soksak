@@ -65,16 +65,18 @@ object DeviceFit {
     /** One line for the user, or null when there is nothing worth saying. */
     fun explain(plan: Plan): String? =
         if (plan.storageShortMb > 0)
-            "This phone is about ${plan.storageShortMb}MB short of free space for the speech model. " +
-                "Free some up and reopen Soksak, or the download will stop partway."
+            trf(
+                "This phone is about %sMB short of free space for the speech model. Free some up and reopen Soksak, or the download will stop partway.",
+                plan.storageShortMb,
+            )
         else null
 
     /** Short label for Settings, where the user is choosing a model themselves. */
     fun recommendationLabel(context: Context): String {
         val plan = plan(context)
         val ramGb = totalRamBytes(context).toDouble() / GIB
-        val ram = if (ramGb > 0) String.format("%.1fGB RAM", ramGb) else "unknown RAM"
+        val ram = if (ramGb > 0) String.format("%.1fGB RAM", ramGb) else tr("unknown RAM")
         val stt = WhisperModelManager.model(plan.sttModel).label
-        return "This device: $ram — recommended: $stt"
+        return trf("This device: %s — recommended: %s", ram, stt)
     }
 }

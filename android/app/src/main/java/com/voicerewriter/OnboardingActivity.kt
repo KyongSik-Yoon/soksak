@@ -59,7 +59,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -119,14 +118,6 @@ class OnboardingActivity : ComponentActivity() {
 
 // Onboarding downloads exactly one Whisper model ([DeviceFit.plan]) — no model choice is put to
 // the user. Anything else (a different size, cloud) stays reachable from Settings.
-
-// Read aloud at the try-it step: one ordinary sentence, with a time and a name in it.
-private const val TRY_IT_SCRIPT =
-    "Let's meet with Sarah at two thirty tomorrow to go over the launch plan."
-
-// Apps named on the welcome screen. Concrete names beat "works anywhere" — but we name them
-// as text rather than drawing real icons, which would need <queries> manifest entries.
-private const val WELCOME_APPS = "WhatsApp · Gmail · Slack · Notes · anywhere you type"
 
 private const val LAST_STEP = 5
 
@@ -250,7 +241,7 @@ private fun OnboardingScreen(onLaunchDictation: () -> Unit, onGoHome: () -> Unit
             // Steps past the download step keep an ambient status, so a silent background
             // download doesn't read as nothing happening. Never a blocker — just a signal.
             if (step in 2 until LAST_STEP && dl == "downloading") {
-                DownloadStatusChip(pct = dlPct, label = "Speech model")
+                DownloadStatusChip(pct = dlPct, label = tr("Speech model"))
             }
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -331,7 +322,7 @@ private fun TopBar(progress: Float, onBack: () -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Icon(
-            Icons.Filled.ChevronLeft, contentDescription = "Back",
+            Icons.Filled.ChevronLeft, contentDescription = tr("Back"),
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(30.dp).clip(CircleShape).clickable { onBack() }.padding(3.dp),
         )
@@ -404,7 +395,7 @@ private fun DownloadStatusChip(pct: Float, label: String) {
     ) {
         Box(Modifier.size(6.dp).clip(CircleShape).background(cs.primary))
         Text(
-            "$label arriving · ${(pct * 100).toInt()}% · keep going",
+            trf("%s arriving · %s%% · keep going", label, (pct * 100).toInt()),
             style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
         )
     }
@@ -456,24 +447,26 @@ private fun WelcomeStep(onNext: () -> Unit) {
             LogoCircle(118)
             Spacer(Modifier.height(30.dp))
             Text(
-                "Talk anywhere.\nKeep everything.", style = MaterialTheme.typography.displaySmall,
+                tr("Talk anywhere.\nKeep everything."), style = MaterialTheme.typography.displaySmall,
                 fontWeight = FontWeight.ExtraBold, color = cs.onBackground, textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(14.dp))
             Text(
-                "Soksak turns your voice into text, right on your phone. Setup takes a minute.",
+                tr("Soksak turns your voice into text, right on your phone. Setup takes a minute."),
                 style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(18.dp))
+            // Apps named on the welcome screen. Concrete names beat "works anywhere" — but we name them
+            // as text rather than drawing real icons, which would need <queries> manifest entries.
             Text(
-                WELCOME_APPS,
+                tr("WhatsApp · Gmail · Slack · Notes · anywhere you type"),
                 style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
         }
-        Cta("Get started", onClick = onNext)
+        Cta(tr("Get started"), onClick = onNext)
         Spacer(Modifier.height(18.dp))
-        Eyebrow("100% on-device · open source")
+        Eyebrow(tr("100% on-device · open source"))
     }
 }
 
@@ -502,19 +495,19 @@ private fun PrivacyStep(
             Spacer(Modifier.height(4.dp))
             IconTile(Icons.Filled.VerifiedUser, size = 56, corner = 16, iconSize = 27)
             Spacer(Modifier.height(16.dp))
-            Text("Your voice never leaves this phone", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
+            Text(tr("Your voice never leaves this phone"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
             Spacer(Modifier.height(10.dp))
             Text(
-                "Other dictation apps send your voice to a server. Soksak doesn't, so it sets itself up here. Takes about a minute.",
+                tr("Other dictation apps send your voice to a server. Soksak doesn't, so it sets itself up here. Takes about a minute."),
                 style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant,
             )
             Spacer(Modifier.height(20.dp))
 
-            ModelCard(icon = Icons.Filled.Mic, name = "Setting up", state = dl, pct = dlPct)
+            ModelCard(icon = Icons.Filled.Mic, name = tr("Setting up"), state = dl, pct = dlPct)
 
             if (dl == "error") {
                 Spacer(Modifier.height(16.dp))
-                Text(dlError ?: "Download failed", style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4502E))
+                Text(dlError ?: tr("Download failed"), style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4502E))
             }
             if (fitNote != null) {
                 Spacer(Modifier.height(16.dp))
@@ -527,16 +520,16 @@ private fun PrivacyStep(
             Spacer(Modifier.height(20.dp))
             // Concrete and testable by the user later, which is what makes it land as proof
             // rather than as marketing. A cloud app cannot make this claim.
-            Eyebrow("Works offline · no account · nothing uploaded")
+            Eyebrow(tr("Works offline · no account · nothing uploaded"))
         },
         actions = {
             // The button always just moves on. Making someone sit and watch a large download
             // reads as stuck, not as progress, and it was the single biggest place onboarding
             // lost people; the download keeps running regardless of where they are.
             when {
-                dl == "error" -> Cta("Try again", onClick = onRetry)
-                dl == "done" -> Cta("Continue", onClick = onNext)
-                else -> Cta("Continue while it sets up", onClick = onNext)
+                dl == "error" -> Cta(tr("Try again"), onClick = onRetry)
+                dl == "done" -> Cta(tr("Continue"), onClick = onNext)
+                else -> Cta(tr("Continue while it sets up"), onClick = onNext)
             }
         },
     )
@@ -561,10 +554,10 @@ private fun ModelCard(icon: ImageVector, name: String, state: String, pct: Float
             )
             Text(
                 when (state) {
-                    "done" -> "READY"
+                    "done" -> tr("READY")
                     "downloading" -> "${(pct * 100).toInt()}%"
-                    "error" -> "FAILED"
-                    else -> "STARTING"
+                    "error" -> tr("FAILED")
+                    else -> tr("STARTING")
                 },
                 style = MonoEyebrow, fontSize = 9.5.sp,
                 color = if (state == "done") Color(0xFF3E8E5A) else cs.onSurfaceVariant,
@@ -587,30 +580,30 @@ private fun MicStep(granted: Boolean, blocked: Boolean, onAllow: () -> Unit, onS
             Spacer(Modifier.height(20.dp))
             IconTile(Icons.Filled.Mic)
             Spacer(Modifier.height(24.dp))
-            Text("Let Soksak hear you", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
+            Text(tr("Let Soksak hear you"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
             Spacer(Modifier.height(12.dp))
             Text(
-                "This is the one thing it genuinely can't work without. Your audio is turned into text by the model you just downloaded. Never saved to a file, never uploaded.",
+                tr("This is the one thing it genuinely can't work without. Your audio is turned into text by the model you just downloaded. Never saved to a file, never uploaded."),
                 style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant,
             )
             Spacer(Modifier.height(24.dp))
             when {
-                granted -> SuccessPill("Microphone allowed")
+                granted -> SuccessPill(tr("Microphone allowed"))
                 blocked -> Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFFFBEAE2))
                         .border(1.dp, Color(0xFFE9C3B2), RoundedCornerShape(12.dp)).padding(14.dp),
                 ) {
-                    Text("Microphone is blocked", style = MaterialTheme.typography.titleSmall, color = Color(0xFFB4502E))
+                    Text(tr("Microphone is blocked"), style = MaterialTheme.typography.titleSmall, color = Color(0xFFB4502E))
                     Spacer(Modifier.height(4.dp))
-                    Text("Android won't ask again. Open App info → Permissions → Microphone and switch it on.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    Text(tr("Android won't ask again. Open App info → Permissions → Microphone and switch it on."), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                 }
             }
         },
         actions = {
             when {
-                granted -> Cta("Continue", onClick = onNext)
-                blocked -> Cta("Open settings", onClick = onAllow)
-                else -> { Cta("Allow microphone", onClick = onAllow); SubLink("Set up later", onClick = onSkip) }
+                granted -> Cta(tr("Continue"), onClick = onNext)
+                blocked -> Cta(tr("Open settings"), onClick = onAllow)
+                else -> { Cta(tr("Allow microphone"), onClick = onAllow); SubLink(tr("Set up later"), onClick = onSkip) }
             }
         },
     )
@@ -631,16 +624,16 @@ private fun A11yStep(
                         Icon(Icons.Filled.Check, null, tint = Color(0xFF3E8E5A), modifier = Modifier.size(36.dp))
                     }
                     Spacer(Modifier.height(22.dp))
-                    Text("Auto-insert is on", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
+                    Text(tr("Auto-insert is on"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
                     Spacer(Modifier.height(10.dp))
-                    Text("Your text will drop straight into whatever you're typing in.", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, textAlign = TextAlign.Center)
+                    Text(tr("Your text will drop straight into whatever you're typing in."), style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, textAlign = TextAlign.Center)
                     if (!overlayGranted) {
                         Spacer(Modifier.height(22.dp))
                         BubblePermissionRow(onAllow = onGrantOverlay)
                     }
                 }
             },
-            actions = { Cta("Continue", onClick = onNext) },
+            actions = { Cta(tr("Continue"), onClick = onNext) },
         )
         "skipped" -> StepScaffold(
             content = {
@@ -649,16 +642,16 @@ private fun A11yStep(
                         Icon(Icons.Filled.ContentPaste, null, tint = cs.onSurfaceVariant, modifier = Modifier.size(32.dp))
                     }
                     Spacer(Modifier.height(22.dp))
-                    Text("No problem, clipboard it is", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground, textAlign = TextAlign.Center)
+                    Text(tr("No problem, clipboard it is"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(10.dp))
-                    Text("Without auto-insert, Soksak copies your finished text so you can paste it yourself. You can enable auto-insert anytime in Settings.", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, textAlign = TextAlign.Center)
+                    Text(tr("Without auto-insert, Soksak copies your finished text so you can paste it yourself. You can enable auto-insert anytime in Settings."), style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, textAlign = TextAlign.Center)
                     if (!overlayGranted) {
                         Spacer(Modifier.height(22.dp))
                         BubblePermissionRow(onAllow = onGrantOverlay)
                     }
                 }
             },
-            actions = { Cta("Continue", onClick = onNext) },
+            actions = { Cta(tr("Continue"), onClick = onNext) },
         )
         // Kept deliberately sparse. This is the scariest screen in the flow, and the instinct
         // is to reassure with more words, which backfires: a wall of text about a permission
@@ -669,18 +662,18 @@ private fun A11yStep(
                 Spacer(Modifier.height(16.dp))
                 IconTile(Icons.Filled.TouchApp, size = 56, corner = 16, iconSize = 27)
                 Spacer(Modifier.height(16.dp))
-                Text("Let it type for you", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
+                Text(tr("Let it type for you"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "It only inserts your text. It never reads your screen.",
+                    tr("It only inserts your text. It never reads your screen."),
                     style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant,
                 )
 
                 Spacer(Modifier.height(26.dp))
-                MockSettingsRow(label = stringResource(R.string.app_name), subtitle = "Downloaded app", on = true)
+                MockSettingsRow(label = tr("Soksak"), subtitle = tr("Downloaded app"), on = true)
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    "Find this switch and turn it on.",
+                    tr("Find this switch and turn it on."),
                     style = MaterialTheme.typography.bodyMedium, color = cs.onBackground,
                     textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth(),
                 )
@@ -688,7 +681,7 @@ private fun A11yStep(
                 // The system confirmation is where people bail: it's worded to sound alarming
                 // and gives no hint that every accessibility app triggers the identical dialog.
                 Text(
-                    "Android will ask you to confirm. That's normal.",
+                    tr("Android will ask you to confirm. That's normal."),
                     style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
                     textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth(),
                 )
@@ -699,11 +692,11 @@ private fun A11yStep(
                 }
             },
             actions = {
-                Cta("Open Accessibility settings", onClick = onOpenA11y)
+                Cta(tr("Open Accessibility settings"), onClick = onOpenA11y)
                 // The parent's ON_RESUME observer normally detects the grant on its own, so
                 // this manual fallback only earns its place once they've actually been out.
-                if (canConfirmManually) SubLink("I've already turned it on", onClick = onConfirm)
-                SubLink("Skip, I'll paste manually", onClick = onSkip)
+                if (canConfirmManually) SubLink(tr("I've already turned it on"), onClick = onConfirm)
+                SubLink(tr("Skip, I'll paste manually"), onClick = onSkip)
             },
         )
     }
@@ -759,12 +752,12 @@ private fun BubblePermissionRow(onAllow: () -> Unit) {
             Icon(Icons.Filled.TouchApp, null, tint = cs.primary, modifier = Modifier.size(19.dp))
         }
         Column(Modifier.weight(1f)) {
-            Text("Show the tap-to-talk bubble", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = cs.onBackground)
+            Text(tr("Show the tap-to-talk bubble"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = cs.onBackground)
             // Pre-empts the usual floating-overlay objection: people assume it parks itself
             // on screen forever.
-            Text("Appears when there's a text field to type into, and goes away when you're done.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            Text(tr("Appears when there's a text field to type into, and goes away when you're done."), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
         }
-        Text("Allow", style = MaterialTheme.typography.titleSmall, color = cs.primary, modifier = Modifier.clickable { onAllow() })
+        Text(tr("Allow"), style = MaterialTheme.typography.titleSmall, color = cs.primary, modifier = Modifier.clickable { onAllow() })
     }
 }
 /** Outlined coral call-to-action chip with a chevron — the not-yet-set-up state. */
@@ -797,16 +790,17 @@ private fun TryItStep(
         content = {
             Spacer(Modifier.height(8.dp))
             if (result == null) {
-                Text("Try it once", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                Text(tr("Try it once"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Tap the circle and read this aloud, or say anything you like.",
+                    tr("Tap the circle and read this aloud, or say anything you like."),
                     style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant,
                     textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(20.dp))
+                // Read aloud at the try-it step: one ordinary sentence, with a time and a name in it.
                 Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(cs.primaryContainer).padding(14.dp)) {
-                    Text("“$TRY_IT_SCRIPT”", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant)
+                    Text("“${tr("Let's meet with Sarah at two thirty tomorrow to go over the launch plan.")}”", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant)
                 }
                 Spacer(Modifier.height(28.dp))
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -823,16 +817,16 @@ private fun TryItStep(
                     when {
                         // The wait framed as an arrival with a number on it, never a dead end —
                         // and Continue below stays live throughout.
-                        !modelReady -> Eyebrow("Speech model ${(dlPct * 100).toInt()}% · almost there")
-                        !micGranted -> Eyebrow("Needs the microphone · go back a step")
-                        else -> Eyebrow("Tap to talk")
+                        !modelReady -> Eyebrow(trf("Speech model %s%% · almost there", (dlPct * 100).toInt()))
+                        !micGranted -> Eyebrow(tr("Needs the microphone · go back a step"))
+                        else -> Eyebrow(tr("Tap to talk"))
                     }
                 }
             } else {
-                Text("That was all on your phone.", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                Text(tr("That was all on your phone."), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "No account, no upload, no server. Here's what you just said:",
+                    tr("No account, no upload, no server. Here's what you just said:"),
                     style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant,
                     textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth(),
                 )
@@ -841,17 +835,17 @@ private fun TryItStep(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cs.surface)
                         .border(1.dp, cs.outline, RoundedCornerShape(16.dp)).padding(18.dp),
                 ) {
-                    Eyebrow("Soksak wrote")
+                    Eyebrow(tr("Soksak wrote"))
                     Spacer(Modifier.height(9.dp))
                     Text(result, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = cs.onBackground)
                 }
                 Spacer(Modifier.height(18.dp))
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { SuccessPill("Nice, that worked") }
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { SuccessPill(tr("Nice, that worked")) }
             }
         },
         actions = {
-            if (result == null) Cta("Skip for now", onClick = onNext)
-            else Cta("Continue", onClick = onNext)
+            if (result == null) Cta(tr("Skip for now"), onClick = onNext)
+            else Cta(tr("Continue"), onClick = onNext)
         },
     )
 }
@@ -868,15 +862,15 @@ private fun DoneStep(
             Spacer(Modifier.height(8.dp))
             LogoCircle(100)
             Spacer(Modifier.height(24.dp))
-            Text("You're all set.", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.ExtraBold, color = cs.onBackground, textAlign = TextAlign.Center)
+            Text(tr("You're all set."), style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.ExtraBold, color = cs.onBackground, textAlign = TextAlign.Center)
             Spacer(Modifier.height(12.dp))
             // Teaches both gestures in one line: a long press is not something people find alone.
-            Text("Tap the bubble to talk, and tap again to finish. Hold it for models and settings. Everything stays on your phone.", style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, textAlign = TextAlign.Center)
+            Text(tr("Tap the bubble to talk, and tap again to finish. Hold it for models and settings. Everything stays on your phone."), style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant, textAlign = TextAlign.Center)
             Spacer(Modifier.height(24.dp))
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(cs.surface).border(1.dp, cs.outline, RoundedCornerShape(14.dp))) {
-                RecapRow("Microphone", if (micOn) "On" else "Later", micOn, false)
-                RecapRow("Speech model", if (sttOn) "On" else "Downloading", sttOn, false)
-                RecapRow("Auto-insert", if (a11yOn) "On" else if (a11ySkipped) "Clipboard" else "Later", a11yOn, a11ySkipped)
+                RecapRow(tr("Microphone"), if (micOn) tr("On") else tr("Later"), micOn, false)
+                RecapRow(tr("Speech model"), if (sttOn) tr("On") else tr("Downloading"), sttOn, false)
+                RecapRow(tr("Auto-insert"), if (a11yOn) tr("On") else if (a11ySkipped) tr("Clipboard") else tr("Later"), a11yOn, a11ySkipped)
             }
             Spacer(Modifier.height(12.dp))
             // Personalization used to be a whole step of four rows, each launching its own
@@ -888,22 +882,22 @@ private fun DoneStep(
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp),
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Teach it your words", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
+                    Text(tr("Teach it your words"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
                     Text(
-                        "Names, jargon, contacts. All learned on-device.",
+                        tr("Names, jargon, contacts. All learned on-device."),
                         style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
                     )
                 }
-                ActionPill(if (personalCount > 0) "$personalCount set up" else "Set up")
+                ActionPill(if (personalCount > 0) trf("%s set up", personalCount) else tr("Set up"))
             }
             Spacer(Modifier.height(14.dp))
             Text(
-                "Every permission here can be changed later in Settings.",
+                tr("Every permission here can be changed later in Settings."),
                 style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, textAlign = TextAlign.Center,
             )
         }
-        Cta("Start using Soksak", onClick = onStart)
-        SubLink("Replay onboarding", onClick = onReplay)
+        Cta(tr("Start using Soksak"), onClick = onStart)
+        SubLink(tr("Replay onboarding"), onClick = onReplay)
     }
 }
 

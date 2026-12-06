@@ -3,17 +3,21 @@ package com.voicerewriter
 import com.voicerewriter.patch.CodePatchRuntime
 import com.voicerewriter.patch.PatchClassRouting
 import com.voicerewriter.patch.PatchSignature
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.KeyPairGenerator
 import java.util.Base64
+import java.util.zip.GZIPOutputStream
 
 class CodePatchTest {
 
@@ -128,5 +132,125 @@ class CodePatchTest {
 
         assertEquals("527 KB", AppUpdater.formatSize(540_000))
         assertEquals("51.5 MB", AppUpdater.formatSize((51.5 * 1024 * 1024).toLong()))
+    }
+
+    @Test fun `동적 코드 패치 지원 API는 Android 10 이상으로 제한된다`() {
+        for (api in 24..28) {
+            assertFalse("API $api should not support code patches", CodePatchRuntime.isSupportedApi(api))
+        }
+        assertTrue(CodePatchRuntime.isSupportedApi(29))
+        assertTrue(CodePatchRuntime.isSupportedApi(36))
+    }
+
+    @Test fun `순수 Kotlin Base64는 모든 패딩 길이와 이진 데이터를 정확히 왕복 변환하고 잘못된 입력을 거부한다`() {
+        val samples = listOf(
+            ByteArray(0),
+            byteArrayOf(0x00),
+            byteArrayOf(0x00, 0xff.toByte()),
+            byteArrayOf(0x12, 0x34, 0x56),
+            byteArrayOf(0xde.toByte(), 0xad.toByte(), 0xbe.toByte(), 0xef.toByte()),
+            ByteArray(256) { it.toByte() },
+        )
+        for (sample in samples) {
+            val encoded = PatchSignature.encodeBase64(sample)
+            assertEquals(Base64.getEncoder().encodeToString(sample), encoded)
+            assertArrayEquals(sample, PatchSignature.decodeBase64(encoded))
+            assertArrayEquals(sample, PatchSignature.decodeBase64("  $encoded\n"))
+        }
+
+        // 잘못된 길이·문자·중간 패딩·잔여 비트 입력 거부
+        for (bad in listOf("ABC", "AB=C", "AA==AAAA", "====", "A===", "AB*C", "AB==")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                PatchSignature.decodeBase64(bad)
+            }
+        }
+
+        // 순수 Kotlin Base64로 인코딩한 키·서명으로 전체 서명 검증 라운드트립 확인
+        val kp = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        val dex = "pure-kotlin-base64-dex".toByteArray()
+        val fp = "fp-api24-compat"
+        val sha = PatchSignature.sha256Hex(dex)
+        val pubB64 = PatchSignature.encodeBase64(kp.public.encoded)
+        val sigB64 = PatchSignature.encodeBase64(PatchSignature.sign(dex, fp, 205, kp.private))
+        val decodedPub = PatchSignature.decodePublicKey(pubB64, kp.public.algorithm)
+        assertNotNull(decodedPub)
+        assertTrue(PatchSignature.verify(dex, fp, 205, sha, sigB64, decodedPub!!))
+        assertFalse(PatchSignature.verify(dex, fp, 205, sha, "!!!not-base64!!!", decodedPub))
+        assertNull(PatchSignature.decodePublicKey("!!!not-base64!!!", "RSA"))
+    }
+
+    @Test fun `확정된 패치라도 LinkageError가 발생하면 즉시 패치를 롤백한다`() {
+        assertTrue(CodePatchRuntime.isLinkageCrash(NoSuchMethodError("missing")))
+        assertTrue(CodePatchRuntime.isLinkageCrash(NoClassDefFoundError("missing")))
+        assertTrue(CodePatchRuntime.isLinkageCrash(IncompatibleClassChangeError("changed")))
+        assertTrue(CodePatchRuntime.isLinkageCrash(RuntimeException("wrapped", NoSuchMethodError("inner"))))
+        assertFalse(CodePatchRuntime.isLinkageCrash(NullPointerException("npe")))
+
+        assertTrue(CodePatchRuntime.shouldRollbackOnCrash(bootConfirmed = false, NullPointerException()))
+        assertFalse(CodePatchRuntime.shouldRollbackOnCrash(bootConfirmed = true, NullPointerException()))
+        assertTrue(CodePatchRuntime.shouldRollbackOnCrash(bootConfirmed = true, NoSuchMethodError()))
+        assertTrue(
+            CodePatchRuntime.shouldRollbackOnCrash(
+                bootConfirmed = true,
+                RuntimeException(IncompatibleClassChangeError()),
+            )
+        )
+
+        val kp = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        val fp = "base-fp-linkage"
+        val dex = "dex-content-build-210".toByteArray()
+        val sha = PatchSignature.sha256Hex(dex)
+        val sig = PatchSignature.encodeBase64(PatchSignature.sign(dex, fp, 210, kp.private))
+
+        // 1) bootConfirmed=true 상태에서 일반 예외는 패치를 유지한다
+        val dirNormal = tmp.newFolder("code_patch_normal")
+        File(dirNormal, "patch-210.dex").writeBytes(dex)
+        CodePatchRuntime.writeActive(dirNormal, CodePatchRuntime.ActivePatch(fp, 210, "patch-210.dex", sha, sig))
+        CodePatchRuntime.writeBoot(dirNormal, CodePatchRuntime.BootState(210, failures = 0, confirmed = true))
+        assertFalse(CodePatchRuntime.handleUncaughtCrash(dirNormal, 210, confirmed = true, IllegalStateException("app bug")))
+        assertTrue(CodePatchRuntime.evaluateBootstrap(dirNormal, fp, 200, kp.public) is CodePatchRuntime.BootstrapDecision.Load)
+
+        // 2) bootConfirmed=true 상태에서 LinkageError는 즉시 디스크 패치를 제거한다
+        assertTrue(
+            CodePatchRuntime.handleUncaughtCrash(
+                dirNormal,
+                210,
+                confirmed = true,
+                RuntimeException("wrapped", NoSuchMethodError("patch mismatch")),
+            )
+        )
+        assertNull(CodePatchRuntime.readActive(dirNormal))
+        assertFalse(File(dirNormal, "patch-210.dex").exists())
+        assertTrue(CodePatchRuntime.evaluateBootstrap(dirNormal, fp, 200, kp.public) is CodePatchRuntime.BootstrapDecision.Skip)
+
+        // 3) bootConfirmed=false 상태에서 일반 크래시는 다음 부팅 롤백을 예약한다
+        val dirUnconfirmed = tmp.newFolder("code_patch_unconfirmed")
+        File(dirUnconfirmed, "patch-210.dex").writeBytes(dex)
+        CodePatchRuntime.writeActive(dirUnconfirmed, CodePatchRuntime.ActivePatch(fp, 210, "patch-210.dex", sha, sig))
+        CodePatchRuntime.writeBoot(dirUnconfirmed, CodePatchRuntime.BootState(210, failures = 1, confirmed = false))
+        assertTrue(CodePatchRuntime.handleUncaughtCrash(dirUnconfirmed, 210, confirmed = false, NullPointerException("boot crash")))
+        assertTrue(CodePatchRuntime.evaluateBootstrap(dirUnconfirmed, fp, 200, kp.public) is CodePatchRuntime.BootstrapDecision.Rollback)
+    }
+
+    @Test fun `gzip 해제 시 매니페스트 dexSize와 일치하지 않거나 상한을 넘으면 실패한다`() {
+        val raw = "dex-bytes-for-gzip-verification-1234567890".toByteArray()
+        val gz = ByteArrayOutputStream().apply {
+            GZIPOutputStream(this).use { it.write(raw) }
+        }.toByteArray()
+
+        assertArrayEquals(raw, AppUpdater.decompressAndVerifyDex(gz, raw.size.toLong()))
+
+        assertThrows(IllegalStateException::class.java) {
+            AppUpdater.decompressAndVerifyDex(gz, raw.size.toLong() + 1)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            AppUpdater.decompressAndVerifyDex(gz, raw.size.toLong() - 1)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            AppUpdater.decompressAndVerifyDex(gz, 0L)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            AppUpdater.decompressAndVerifyDex(gz, AppUpdater.MAX_PATCH_DEX_BYTES.toLong() + 1)
+        }
     }
 }

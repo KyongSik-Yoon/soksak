@@ -16,6 +16,7 @@ object VocabCorrector {
 
     private const val FUZZY_THRESHOLD = 0.84
     private const val MIN_FUZZY_LEN = 4
+    private const val MIN_HANGUL_FUZZY_LEN = 3
 
     private data class Target(val replacement: String, val tokens: List<String>, val fuzzy: Boolean)
     private data class Tok(val norm: String, val start: Int, val end: Int)
@@ -28,14 +29,20 @@ object VocabCorrector {
      * 320 chars: a mostly-Latin tech glossary is ~4 chars/token, so this still leaves room
      * for Hangul entries (1-3 tokens a syllable) — 200 cut a typical dev word list in half.
      */
-    fun biasPrompt(vocab: List<VocabEntry>, maxChars: Int = 320): String {
+    fun biasPrompt(vocab: List<VocabEntry>, maxChars: Int = 320, packageName: String? = null): String {
         if (vocab.isEmpty()) return ""
         val sb = StringBuilder("Glossary: ")
-        // Names only. Priority for the capped budget: terms the user actually had to correct
-        // (learnedAliases — proven mishearings) first, then manual, then imported contacts.
-        val ranked = vocab.filter { !it.isSnippet }.sortedWith(
-            compareByDescending<VocabEntry> { it.learnedAliases.isNotEmpty() }.thenBy { it.source != "manual" },
-        )
+        val nonSnippets = vocab.filter { !it.isSnippet }
+        // 패키지 컨텍스트가 주어지면 앱 카테고리(코드/메신저·메일/일반)에 맞춰 앞순위로 정렬한다.
+        val ranked = if (packageName != null) {
+            AppContext.prioritizeForContext(nonSnippets, packageName)
+        } else {
+            // Names only. Priority for the capped budget: terms the user actually had to correct
+            // (learnedAliases — proven mishearings) first, then manual, then imported contacts.
+            nonSnippets.sortedWith(
+                compareByDescending<VocabEntry> { it.learnedAliases.isNotEmpty() }.thenBy { it.source != "manual" },
+            )
+        }
         for (e in ranked) {
             val c = e.canonical.trim()
             if (c.isEmpty()) continue
@@ -93,7 +100,8 @@ object VocabCorrector {
             // Gate→Gita, mishearing→Masi). Contacts still bias Whisper via biasPrompt().
             val fuzzy = !e.isSnippet && e.aliases.isNotEmpty()
             for (phrase in e.matchPhrases()) {
-                val ptoks = phrase.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                // 입력과 동일한 토크나이저로 타깃을 분해해 기호 결합·한영 혼합 별칭을 일관되게 매칭한다.
+                val ptoks = tokenize(phrase).map { it.norm }
                 if (ptoks.isNotEmpty()) targets.add(Target(replacement, ptoks, fuzzy = fuzzy))
             }
         }
@@ -116,7 +124,7 @@ object VocabCorrector {
                 // enough to pass the fuzzy test, which would swallow the particle with it.
                 val particle = particleHit(window, t)
                 if (particle != null) { hits.add(particle); i++; continue }
-                val score = matchScore(window.map { it.norm }, t.tokens)
+                val score = matchScore(window.map { it.norm }, t.tokens, allowFuzzy = t.fuzzy)
                 // Snippets and contacts fire on an exact match only; deliberate names fuzzy.
                 val ok = if (t.fuzzy) score >= FUZZY_THRESHOLD else score >= 0.999
                 if (ok) hits.add(Hit(window.first().start, window.last().end, t.replacement, score, span))
@@ -141,54 +149,124 @@ object VocabCorrector {
     // ---- matching ----
 
     /** 0..1 similarity of an input window to a target phrase (token-wise). */
-    private fun matchScore(window: List<String>, phrase: List<String>): Double {
+    private fun matchScore(window: List<String>, phrase: List<String>, allowFuzzy: Boolean): Double {
         if (window.size != phrase.size) return 0.0
         // A single token that's a common English word is never a vocab match — even
         // exactly — so a contact named "Will"/"Mark" can't corrupt "i will mark it".
         // Multi-word phrases (deliberate snippets/aliases) are exempt.
         if (window.size == 1 && window[0] in COMMON_WORDS) return 0.0
         if (window == phrase) return 1.0 // exact alias/canonical
+        if (!allowFuzzy) return 0.0
         var sum = 0.0
         for (k in window.indices) {
             val a = window[k]; val b = phrase[k]
             if (a == b) { sum += 1.0; continue }
-            // Guard: don't fuzzy-correct common words or short tokens.
-            if (a in COMMON_WORDS || a.length < MIN_FUZZY_LEN || b.length < MIN_FUZZY_LEN) return 0.0
-            val dist = levenshtein(a, b)
-            val editSim = 1.0 - dist.toDouble() / max(a.length, b.length)
-            // Soundex only reads Latin letters; for Hangul both sides code to "0000" and the
-            // bonus would make any two same-length Korean words look alike.
-            val latin = a.any { it in 'a'..'z' } && b.any { it in 'a'..'z' }
-            val s = if (latin && soundex(a) == soundex(b)) 0.7 + 0.3 * editSim else editSim
+            val s = tokenFuzzyScore(a, b)
             if (s < FUZZY_THRESHOLD) return 0.0
             sum += s
         }
         return sum / window.size
     }
 
+    /** 단일 토큰 간 근사 유사도(0..1). 한글은 자모(NFD) 분해 거리, 영문은 편집 거리 + Soundex를 사용한다. */
+    private fun tokenFuzzyScore(a: String, b: String): Double {
+        if (a.all(::isHangul) && b.all(::isHangul)) {
+            // 짧은 1~2음절 한글 오치환 방지 가드 유지
+            if (a.length < MIN_HANGUL_FUZZY_LEN || b.length < MIN_HANGUL_FUZZY_LEN) return 0.0
+            return hangulJamoSimilarity(a, b)
+        }
+        // Guard: don't fuzzy-correct common words or short tokens.
+        if (a in COMMON_WORDS || a.length < MIN_FUZZY_LEN || b.length < MIN_FUZZY_LEN) return 0.0
+        val dist = levenshtein(a, b)
+        val editSim = 1.0 - dist.toDouble() / max(a.length, b.length)
+        // Soundex only reads Latin letters; for Hangul both sides code to "0000" and the
+        // bonus would make any two same-length Korean words look alike.
+        val latin = a.any { it in 'a'..'z' } && b.any { it in 'a'..'z' }
+        return if (latin && soundex(a) == soundex(b)) 0.7 + 0.3 * editSim else editSim
+    }
+
     /**
-     * Words, split where Latin letters meet Hangul: Korean glues a particle straight onto an
-     * English term ("README에", "Gemini에는"), and as one token the fuzzy match took the
-     * particle for a typo and replaced it along with the term ("README에" -> "README").
+     * 입력과 단어장 타깃에 공통으로 사용하는 토크나이저.
+     * - 한글([가-힣])과 비한글(영문·숫자·개발 용어 기호) 경계에서 분리해 "README에", "Next.js를", "클로드Code"를 일관되게 처리한다.
+     * - 내부 기호(. / _ ' ’ -)와 접미 기호(+ #)를 결합해 Next.js, whisper.cpp, C++, CI/CD, gpt-4o, k8s-prod를 단일 토큰으로 유지한다.
+     * - 문장 끝 마침표·쉼표·괄호 등 일반 구두점은 토큰 경계에서 제외한다.
      */
     private fun tokenize(text: String): List<Tok> {
         val out = ArrayList<Tok>()
-        for (m in Regex("[\\p{L}\\p{N}'’]+").findAll(text)) {
-            val w = m.value
-            var from = 0
-            for (k in 1..w.length) {
-                val cut = k == w.length ||
-                    (isLatin(w[k - 1]) && isHangul(w[k])) || (isHangul(w[k - 1]) && isLatin(w[k]))
-                if (!cut) continue
-                out.add(Tok(w.substring(from, k).lowercase().trim('\'', '’'), m.range.first + from, m.range.first + k))
-                from = k
+        val n = text.length
+        var i = 0
+        while (i < n) {
+            val c = text[i]
+            when {
+                isHangul(c) -> {
+                    val start = i
+                    while (i < n && isHangul(text[i])) i++
+                    out.add(Tok(text.substring(start, i), start, i))
+                }
+                isNonHangulWordChar(c) -> {
+                    val start = i
+                    while (i < n) {
+                        val cur = text[i]
+                        if (isNonHangulWordChar(cur)) {
+                            i++
+                        } else if (cur in "./_'’-" && i + 1 < n && isNonHangulWordChar(text[i + 1])) {
+                            i++
+                        } else if (cur in "+#") {
+                            i++
+                        } else {
+                            break
+                        }
+                    }
+                    out.add(Tok(text.substring(start, i).lowercase(), start, i))
+                }
+                else -> i++
             }
         }
         return out
     }
 
     private fun isHangul(c: Char) = c in '가'..'힣'
-    private fun isLatin(c: Char) = c in 'a'..'z' || c in 'A'..'Z'
+    private fun isNonHangulWordChar(c: Char) = c.isLetterOrDigit() && !isHangul(c)
+
+    /**
+     * 한글 음절을 초성·중성·종성(NFD 자모) 시퀀스로 분해한다.
+     * 현대 한국어 발음에서 합류된 모음(ㅔ/ㅐ, ㅖ/ㅒ)을 정규화해 "실내로" vs "실레로" 같은 발음 오인식을 근사 매칭한다.
+     */
+    internal fun decomposeHangulJamo(s: String): String {
+        val sb = StringBuilder(s.length * 3)
+        for (c in s) {
+            if (isHangul(c)) {
+                val code = c.code - 0xAC00
+                val cho = code / 588
+                val jung = (code % 588) / 28
+                val jong = code % 28
+                val normJung = when (jung) {
+                    5 -> 1 // ㅔ -> ㅐ
+                    7 -> 3 // ㅖ -> ㅒ
+                    else -> jung
+                }
+                sb.append((0x1100 + cho).toChar())
+                sb.append((0x1161 + normJung).toChar())
+                if (jong != 0) sb.append((0x11A7 + jong).toChar())
+            } else {
+                sb.append(c)
+            }
+        }
+        return sb.toString()
+    }
+
+    /** 자모 분해 기반 편집 거리. */
+    internal fun jamoEditDistance(a: String, b: String): Int =
+        levenshtein(decomposeHangulJamo(a), decomposeHangulJamo(b))
+
+    /** 자모 분해 기반 유사도(0..1). */
+    internal fun hangulJamoSimilarity(a: String, b: String): Double {
+        val ja = decomposeHangulJamo(a)
+        val jb = decomposeHangulJamo(b)
+        val maxLen = max(ja.length, jb.length)
+        if (maxLen == 0) return 1.0
+        return 1.0 - levenshtein(ja, jb).toDouble() / maxLen
+    }
 
     // ---- phonetics / distance ----
 
@@ -267,13 +345,28 @@ object VocabCorrector {
      */
     private fun particleHit(window: List<Tok>, t: Target): Hit? {
         val lastAlias = t.tokens.last()
-        if (lastAlias.none { it in '\uAC00'..'\uD7A3' }) return null
+        if (lastAlias.none(::isHangul)) return null
         for (k in 0 until window.size - 1) if (window[k].norm != t.tokens[k]) return null
         val last = window.last()
-        if (!last.norm.startsWith(lastAlias) || last.norm.length == lastAlias.length) return null
-        val rest = last.norm.substring(lastAlias.length)
-        if (rest !in KOREAN_PARTICLES && rest.first() !in KOREAN_HADA_STARTS) return null
-        return Hit(window.first().start, last.start + lastAlias.length, t.replacement, 1.0, window.size)
+        if (last.norm.startsWith(lastAlias) && last.norm.length > lastAlias.length) {
+            val rest = last.norm.substring(lastAlias.length)
+            if (rest in KOREAN_PARTICLES || rest.first() in KOREAN_HADA_STARTS) {
+                return Hit(window.first().start, last.start + lastAlias.length, t.replacement, 1.0, window.size)
+            }
+        }
+        // 명시적 별칭이 있는 한글 타깃에 조사가 붙은 발음 오인식("실레로가" -> "Silero가")도 자모 근사로 교정한다.
+        if (!t.fuzzy || !lastAlias.all(::isHangul) || !last.norm.all(::isHangul)) return null
+        if (lastAlias.length < MIN_HANGUL_FUZZY_LEN) return null
+        for (p in KOREAN_PARTICLES_BY_LEN) {
+            if (last.norm.length <= p.length || !last.norm.endsWith(p)) continue
+            val stem = last.norm.substring(0, last.norm.length - p.length)
+            if (stem.length < MIN_HANGUL_FUZZY_LEN) continue
+            val score = hangulJamoSimilarity(stem, lastAlias)
+            if (score >= FUZZY_THRESHOLD) {
+                return Hit(window.first().start, last.start + stem.length, t.replacement, score, window.size)
+            }
+        }
+        return null
     }
 
     private val KOREAN_PARTICLES = setOf(
@@ -283,6 +376,8 @@ object VocabCorrector {
         "에도", "에는", "으로는", "로는", "에서는", "에서도", "으로도", "로도", "들", "들을", "들이", "들은",
         "이랑은", "만은", "이고", "고", "인데", "인", "인지", "이면", "면",
     )
+
+    private val KOREAN_PARTICLES_BY_LEN = KOREAN_PARTICLES.sortedByDescending { it.length }
 
     /** First syllables of 하다 forms glued to a noun: 해/해줘/했다/하고/한/할/합니다/함. */
     private val KOREAN_HADA_STARTS = setOf('하', '해', '했', '한', '할', '합', '함', '됐', '돼', '되', '된', '될')

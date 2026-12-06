@@ -67,9 +67,10 @@ void inputStreamClose(void * ctx) {
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_whispercppdemo_whisper_WhisperLib_00024Companion_initContextFromInputStream(
+Java_com_whispercpp_whisper_WhisperLib_00024Companion_initContextFromInputStream(
         JNIEnv *env, jobject thiz, jobject input_stream) {
     UNUSED(thiz);
+    if (input_stream == NULL) return 0;
 
     struct whisper_context *context = NULL;
     struct whisper_model_loader loader = {};
@@ -81,8 +82,10 @@ Java_com_whispercppdemo_whisper_WhisperLib_00024Companion_initContextFromInputSt
     inp_ctx.input_stream = input_stream;
 
     jclass cls = (*env)->GetObjectClass(env, input_stream);
+    if (cls == NULL) return 0;
     inp_ctx.mid_available = (*env)->GetMethodID(env, cls, "available", "()I");
     inp_ctx.mid_read = (*env)->GetMethodID(env, cls, "read", "([BII)I");
+    if (inp_ctx.mid_available == NULL || inp_ctx.mid_read == NULL) return 0;
 
     loader.context = &inp_ctx;
     loader.read = inputStreamRead;
@@ -161,13 +164,21 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_freeContext(
     whisper_free(context);
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jint JNICALL
 Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
         JNIEnv *env, jobject thiz, jlong context_ptr, jint num_threads, jfloatArray audio_data, jstring prompt,
         jstring language, jint beam_size, jboolean single_segment, jint audio_ctx_floor) {
     UNUSED(thiz);
     struct whisper_context *context = (struct whisper_context *) context_ptr;
+    if (context == NULL || audio_data == NULL) {
+        LOGW("fullTranscribe called with null context or audio_data");
+        return -1;
+    }
     jfloat *audio_data_arr = (*env)->GetFloatArrayElements(env, audio_data, NULL);
+    if (audio_data_arr == NULL) {
+        LOGW("fullTranscribe failed to acquire audio_data elements");
+        return -1;
+    }
     const jsize audio_data_length = (*env)->GetArrayLength(env, audio_data);
 
     // The below adapted from the Objective-C iOS sample
@@ -243,8 +254,9 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
     whisper_reset_timings(context);
 
     LOGI("About to run whisper_full");
-    if (whisper_full(context, params, audio_data_arr, audio_data_length) != 0) {
-        LOGI("Failed to run the model");
+    int rc = whisper_full(context, params, audio_data_arr, audio_data_length);
+    if (rc != 0) {
+        LOGW("Failed to run the model (rc=%d)", rc);
     } else {
         whisper_print_timings(context);
     }
@@ -256,6 +268,7 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
     if (lang_chars != NULL) {
         (*env)->ReleaseStringUTFChars(env, language, lang_chars);
     }
+    return (jint) rc;
 }
 
 JNIEXPORT jint JNICALL
@@ -264,6 +277,7 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_getTextSegmentCount(
     UNUSED(env);
     UNUSED(thiz);
     struct whisper_context *context = (struct whisper_context *) context_ptr;
+    if (context == NULL) return 0;
     return whisper_full_n_segments(context);
 }
 
@@ -272,7 +286,13 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_getTextSegment(
         JNIEnv *env, jobject thiz, jlong context_ptr, jint index) {
     UNUSED(thiz);
     struct whisper_context *context = (struct whisper_context *) context_ptr;
+    if (context == NULL) {
+        return (*env)->NewStringUTF(env, "");
+    }
     const char *text = whisper_full_get_segment_text(context, index);
+    if (text == NULL) {
+        return (*env)->NewStringUTF(env, "");
+    }
     jstring string = (*env)->NewStringUTF(env, text);
     return string;
 }

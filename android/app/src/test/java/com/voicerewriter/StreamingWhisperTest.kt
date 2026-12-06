@@ -165,4 +165,30 @@ class StreamingWhisperTest {
         // 다른 말이 섞인 문장은 건드리지 않음
         assertTrue(!StreamingWhisper.dropsQuietTailHallucination("확인해 주세요. 감사합니다.", (0.3 * sr).toInt(), isQuietTail = true))
     }
+
+    @Test fun `세대 전환 시 구 세대 텍스트와 실패를 즉시 폐기하고 뒤늦은 구 세대 결과를 무시한다`() {
+        val buf = StreamingWhisper.GenerationResults()
+        assertEquals(0, buf.generation)
+        assertTrue(buf.appendText(0, "구세대 조각"))
+        assertTrue(buf.recordFailure(0, IllegalStateException("old failure")))
+        assertNull(buf.snapshotResult())
+
+        // 원음 전환으로 세대 1 진입 -> 구 세대 텍스트/실패 즉시 폐기
+        assertTrue(buf.switchTo(1))
+        assertEquals(1, buf.generation)
+        assertEquals("", buf.snapshotResult())
+        assertTrue(!buf.hasFailure(1))
+
+        // 구 세대(0)에서 실행 중이던 decode 결과나 예외가 뒤늦게 도착해도 무시됨
+        assertTrue(!buf.appendText(0, "뒤늦은 구세대 결과"))
+        assertTrue(!buf.recordFailure(0, RuntimeException("late old error")))
+        assertNull(buf.previousText(0))
+        assertEquals("", buf.snapshotResult())
+
+        // 현 세대(1) 텍스트만 정상 누적됨
+        assertTrue(buf.appendText(1, "원음 첫 조각"))
+        assertEquals("원음 첫 조각", buf.previousText(1))
+        assertTrue(buf.appendText(1, "원음 둘째 조각"))
+        assertEquals("원음 첫 조각 원음 둘째 조각", buf.snapshotResult())
+    }
 }

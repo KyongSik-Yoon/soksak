@@ -3,6 +3,7 @@ package com.voicerewriter
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -16,6 +17,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,6 +28,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.focus.FocusRequester
@@ -35,13 +40,21 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -105,10 +118,15 @@ import java.util.Locale
 private const val UNFINISHED_PREVIEW = 3
 
 class HomeActivity : ComponentActivity() {
+    private var pendingSettingsPage by mutableStateOf<SettingsPage?>(null)
+    private var pairToast by mutableStateOf<String?>(null)
+    private var pairEventSeq by mutableStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge() // draw under the status/nav bars; the mist/night bg fills the whole screen
         super.onCreate(savedInstanceState)
         setContent { SoksakTheme { HomeScreen(); UpdatePrompt() } }
+        handlePairIntent(intent)
         // First launch: route once into onboarding (it returns here when finished).
         lifecycleScope.launch {
             val done = withContext(Dispatchers.IO) {
@@ -129,12 +147,44 @@ class HomeActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePairIntent(intent)
+    }
+
+    /** `soksak://pair?host=...&code=...` 딥링크를 파싱해 PC 연결 정보와 프로필을 즉시 저장한다. */
+    private fun handlePairIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val raw = intent.dataString ?: return
+        if (!raw.trim().lowercase().startsWith("soksak://pair")) return
+        // 화면 회전·재생성 시 동일 딥링크가 반복 적용되지 않도록 소비 처리한다.
+        intent.data = null
+        val info = PcLink.parsePairUri(raw)
+        if (info == null) {
+            pairToast = tr("Invalid pairing link.")
+            pairEventSeq++
+            return
+        }
+        lifecycleScope.launch {
+            val repo = SettingsRepository(applicationContext)
+            val updated = PcLink.applyPairInfo(repo.get(), info)
+            repo.save(updated)
+            BubbleService.instance?.refreshGating()
+            pendingSettingsPage = SettingsPage.PC
+            pairToast = trf("Paired with %s", info.name.ifBlank { info.host })
+            pairEventSeq++
+        }
+    }
+
     private data class HomeData(
         val keepHistory: Boolean,
-        val groups: List<DayGroup>,
+        val entries: List<DictationEntry>,
         val stats: DictationStats,
         /** Recordings whose transcription never landed — offered back to the user to retry. */
         val unfinished: List<PendingRecording>,
+        val settings: Settings,
+        val readyModels: List<WhisperModelManager.WhisperModel>,
     )
 
     private data class DayGroup(val label: String, val items: List<DictationEntry>)
@@ -151,6 +201,10 @@ class HomeActivity : ComponentActivity() {
         var teachOpen by remember { mutableStateOf<String?>(null) }
         var editOpen by remember { mutableStateOf<String?>(null) }
         var toast by remember { mutableStateOf<String?>(null) }
+        var searchQuery by rememberSaveable { mutableStateOf("") }
+        var selectedApp by rememberSaveable { mutableStateOf<String?>(null) }
+        var playingId by remember { mutableStateOf<String?>(null) }
+        var stopPlayback by remember { mutableStateOf<(() -> Unit)?>(null) }
         // Unfinished recordings are capped on first paint: they lead the screen, and an
         // unlucky run of failures used to push Recent and everything below it off the bottom.
         var showAllUnfinished by remember { mutableStateOf(false) }
@@ -159,12 +213,35 @@ class HomeActivity : ComponentActivity() {
         var a11yStuck by remember { mutableStateOf(false) }
         val settingsRepo = remember { SettingsRepository(applicationContext) }
 
+        fun stopAudio() {
+            stopPlayback?.invoke()
+            stopPlayback = null
+            playingId = null
+        }
+
+        fun togglePlay(recId: String) {
+            if (playingId == recId) {
+                stopAudio()
+            } else {
+                stopAudio()
+                playingId = recId
+                stopPlayback = PendingAudio.playWav(ctx, recId) {
+                    scope.launch(Dispatchers.Main) {
+                        if (playingId == recId) {
+                            playingId = null
+                            stopPlayback = null
+                        }
+                    }
+                }
+            }
+        }
+
         fun reload() {
             scope.launch {
                 val (isKo, d) = withContext(Dispatchers.IO) {
-                    val savedLang = settingsRepo.get().uiLanguage
-                    if (I18n.mode != savedLang) I18n.mode = savedLang
-                    I18n.korean to loadHome(ctx)
+                    val savedSettings = settingsRepo.get()
+                    if (I18n.mode != savedSettings.uiLanguage) I18n.mode = savedSettings.uiLanguage
+                    I18n.korean to loadHome(ctx, savedSettings)
                 }
                 korean = isKo
                 data = d
@@ -178,10 +255,15 @@ class HomeActivity : ComponentActivity() {
                     reload(); restoreBubbleIfWanted(ctx); DictateWidget.refreshAll(ctx)
                     // After a moment: a process that has just started is still being bound.
                     scope.launch { kotlinx.coroutines.delay(1500); a11yStuck = SetupUtils.accessibilityStuck(ctx) }
+                } else if (e == Lifecycle.Event.ON_PAUSE) {
+                    stopAudio()
                 }
             }
             lifecycle.addObserver(obs)
-            onDispose { lifecycle.removeObserver(obs) }
+            onDispose {
+                stopAudio()
+                lifecycle.removeObserver(obs)
+            }
         }
 
         LaunchedEffect(toast) {
@@ -189,6 +271,15 @@ class HomeActivity : ComponentActivity() {
         }
 
         fun showToast(m: String) { toast = m }
+
+        LaunchedEffect(pairEventSeq) {
+            if (pairEventSeq == 0) return@LaunchedEffect
+            if (pendingSettingsPage != null) tab = AppTab.SETTINGS
+            pairToast?.let {
+                showToast(it)
+                pairToast = null
+            }
+        }
 
         // A settings change (history on/off) can change what Home shows.
         fun goHome() { tab = AppTab.HOME; reload() }
@@ -216,67 +307,104 @@ class HomeActivity : ComponentActivity() {
                     Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                     if (settingsShown) {
                         Box(Modifier.fillMaxSize().graphicsLayer { translationX = (1 - shift.value) * size.width }) {
-                            SettingsScreen(settingsRepo) { lifecycleScope.launch { it() } }
+                            SettingsScreen(
+                                repo = settingsRepo,
+                                initialPage = pendingSettingsPage,
+                                onInitialPageConsumed = { pendingSettingsPage = null },
+                            ) { lifecycleScope.launch { it() } }
                         }
                     }
-                    // Scroll area
-                    Column(
-                        Modifier.fillMaxSize().graphicsLayer { translationX = -shift.value * size.width }.statusBarsPadding()
-                            .padding(bottom = listImePad) // shrink for the keyboard instead of panning the window
-                            .verticalScroll(rememberScrollState())
-                            .padding(18.dp, 14.dp, 18.dp, 28.dp),
-                    ) {
-                        TopLockup()
-                        UpdateBanner(Modifier.padding(top = 14.dp))
-                        if (a11yStuck) AccessibilityStuckBanner(Modifier.padding(top = 14.dp)) {
-                            runCatching { startActivity(SetupUtils.accessibilitySettingsIntent()) }
+                    // Scroll area (LazyColumn for smooth scrolling up to 500 history entries)
+                    val d = data
+                    val appFilters = remember(d?.entries) {
+                        d?.entries?.map { it.appLabel.trim() }?.filter { it.isNotEmpty() }?.distinct().orEmpty()
+                    }
+                    val activeApp = selectedApp?.takeIf { it in appFilters }
+                    val filteredGroups = remember(d?.entries, searchQuery, activeApp, korean) {
+                        val all = d?.entries.orEmpty()
+                        val q = searchQuery.trim().lowercase()
+                        val filtered = all.filter { entry ->
+                            (activeApp == null || entry.appLabel.trim() == activeApp) &&
+                                (q.isEmpty() ||
+                                    entry.after.lowercase().contains(q) ||
+                                    entry.before.lowercase().contains(q) ||
+                                    entry.appLabel.lowercase().contains(q))
                         }
-                        Spacer(Modifier.height(18.dp))
+                        val map = LinkedHashMap<String, MutableList<DictationEntry>>()
+                        for (e in filtered) {
+                            map.getOrPut(dayLabel(e.timestamp)) { mutableListOf() }.add(e)
+                        }
+                        map.map { DayGroup(it.key, it.value) }
+                    }
+                    val pcConfigured = d?.settings?.let { PcLink.configured(it) } == true
 
-                        val d = data
-                        StatBand(d?.stats)
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize()
+                            .graphicsLayer { translationX = -shift.value * size.width }
+                            .statusBarsPadding()
+                            .padding(bottom = listImePad), // shrink for the keyboard instead of panning the window
+                        contentPadding = PaddingValues(start = 18.dp, top = 14.dp, end = 18.dp, bottom = 28.dp),
+                    ) {
+                        item(key = "header") {
+                            TopLockup()
+                            UpdateBanner(Modifier.padding(top = 14.dp))
+                            if (a11yStuck) AccessibilityStuckBanner(Modifier.padding(top = 14.dp)) {
+                                runCatching { startActivity(SetupUtils.accessibilitySettingsIntent()) }
+                            }
+                            Spacer(Modifier.height(18.dp))
+                            StatBand(d?.stats)
+                        }
 
                         // Unfinished recordings sit above "Recent": they're the only thing on
                         // this screen that still needs the user, so they lead.
                         if (d != null && d.unfinished.isNotEmpty()) {
-                            // The expand control lives in the header, not under the list: once
-                            // expanded there can be a dozen cards, and a "Show fewer" at the
-                            // bottom of them is somewhere you have to go looking for.
-                            Row(
-                                Modifier.fillMaxWidth().padding(top = 26.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    tr("Unfinished"),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = MaterialTheme.colorScheme.onBackground,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (d.unfinished.size > UNFINISHED_PREVIEW) {
-                                    ActionText(
-                                        if (showAllUnfinished) tr("Show fewer") else trf("See all %s", d.unfinished.size),
-                                        onClick = { showAllUnfinished = !showAllUnfinished },
-                                        color = MaterialTheme.colorScheme.primary,
+                            item(key = "unfinished_header") {
+                                // The expand control lives in the header, not under the list: once
+                                // expanded there can be a dozen cards, and a "Show fewer" at the
+                                // bottom of them is somewhere you have to go looking for.
+                                Row(
+                                    Modifier.fillMaxWidth().padding(top = 26.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        tr("Unfinished"),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        modifier = Modifier.weight(1f),
                                     )
+                                    if (d.unfinished.size > UNFINISHED_PREVIEW) {
+                                        ActionText(
+                                            if (showAllUnfinished) tr("Show fewer") else trf("See all %s", d.unfinished.size),
+                                            onClick = { showAllUnfinished = !showAllUnfinished },
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
                                 }
+                                // Said once for the whole section rather than on every card. It is the
+                                // same sentence every time, and repeating it was most of each card's height.
+                                Text(
+                                    if (d.unfinished.size == 1)
+                                        tr("This didn't finish transcribing. The audio is still on this device.")
+                                    else
+                                        tr("These didn't finish transcribing. The audio is still on this device."),
+                                    fontFamily = Mulish, fontSize = 12.5.sp, lineHeight = 18.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(bottom = 10.dp),
+                                )
                             }
-                            // Said once for the whole section rather than on every card. It is the
-                            // same sentence every time, and repeating it was most of each card's height.
-                            Text(
-                                if (d.unfinished.size == 1)
-                                    tr("This didn't finish transcribing. The audio is still on this device.")
-                                else
-                                    tr("These didn't finish transcribing. The audio is still on this device."),
-                                fontFamily = Mulish, fontSize = 12.5.sp, lineHeight = 18.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(bottom = 10.dp),
-                            )
                             val shown = if (showAllUnfinished) d.unfinished else d.unfinished.take(UNFINISHED_PREVIEW)
-                            shown.forEach { rec ->
+                            items(shown, key = { "unfinished:${it.id}" }) { rec ->
                                 UnfinishedCard(
                                     rec = rec,
-                                    onRetry = { startActivity(RewriteActivity.retryIntent(ctx, rec.id)) },
+                                    playing = playingId == rec.id,
+                                    readyModels = d.readyModels,
+                                    onPlayToggle = { togglePlay(rec.id) },
+                                    onRetry = { modelId ->
+                                        stopAudio()
+                                        startActivity(RewriteActivity.retryIntent(ctx, rec.id, modelId = modelId))
+                                    },
                                     onDelete = {
+                                        if (playingId == rec.id) stopAudio()
                                         scope.launch {
                                             withContext(Dispatchers.IO) { PendingAudio.discard(ctx, rec.id) }
                                             reload(); showToast(tr("Recording deleted"))
@@ -285,23 +413,54 @@ class HomeActivity : ComponentActivity() {
                                 )
                                 Spacer(Modifier.height(7.dp))
                             }
-                            Spacer(Modifier.height(2.dp))
+                            item(key = "unfinished_spacer") { Spacer(Modifier.height(2.dp)) }
                         }
 
-                        Text(
-                            tr("Recent"),
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.padding(top = 26.dp, bottom = 12.dp),
-                        )
+                        item(key = "recent_header") {
+                            Text(
+                                tr("Recent"),
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.padding(top = 26.dp, bottom = 12.dp),
+                            )
+                            if (d != null && d.keepHistory && d.entries.isNotEmpty()) {
+                                SearchBar(
+                                    query = searchQuery,
+                                    onQueryChange = { searchQuery = it },
+                                    modifier = Modifier.padding(bottom = 10.dp),
+                                )
+                                if (appFilters.size > 1) {
+                                    LazyRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                                    ) {
+                                        item(key = "filter:all") {
+                                            FilterChipPill(
+                                                label = tr("All"),
+                                                selected = activeApp == null,
+                                                onClick = { selectedApp = null },
+                                            )
+                                        }
+                                        items(appFilters, key = { "filter:$it" }) { app ->
+                                            FilterChipPill(
+                                                label = app,
+                                                selected = activeApp == app,
+                                                onClick = { selectedApp = if (activeApp == app) null else app },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         when {
                             d == null -> Unit
-                            !d.keepHistory -> HistoryOffCard { tab = AppTab.SETTINGS }
-                            d.groups.isEmpty() -> EmptyHistoryCard()
-                            else -> d.groups.forEach { group ->
-                                DayHeader(group.label)
-                                group.items.forEach { e ->
+                            !d.keepHistory -> item(key = "history_off") { HistoryOffCard { tab = AppTab.SETTINGS } }
+                            d.entries.isEmpty() -> item(key = "empty_history") { EmptyHistoryCard() }
+                            filteredGroups.isEmpty() -> item(key = "empty_search") { EmptySearchCard() }
+                            else -> filteredGroups.forEach { group ->
+                                item(key = "day:${group.label}") { DayHeader(group.label) }
+                                items(group.items, key = { "entry:${it.id}" }) { e ->
                                     EntryCard(
                                         entry = e,
                                         showBefore = viewBefore.contains(e.id),
@@ -314,6 +473,22 @@ class HomeActivity : ComponentActivity() {
                                             val txt = if (viewBefore.contains(e.id)) e.before else e.after
                                             copyToClipboard(txt); showToast(tr("Copied to clipboard"))
                                         },
+                                        onSendToPc = if (pcConfigured) {
+                                            {
+                                                val txt = if (viewBefore.contains(e.id)) e.before else e.after
+                                                val s = d.settings
+                                                scope.launch {
+                                                    showToast(tr("Sending to PC…"))
+                                                    val sent = PcLink.send(s.pcHost, s.pcCode, txt, s.pcType, s.pcEnter)
+                                                    val msg = when {
+                                                        sent.error != null -> tr(sent.error)
+                                                        sent.clipboardOnly -> tr("On the PC clipboard")
+                                                        else -> tr("Sent to PC")
+                                                    }
+                                                    showToast(msg)
+                                                }
+                                            }
+                                        } else null,
                                         onEdit = {
                                             editOpen = if (editOpen == e.id) null else e.id
                                             if (editOpen == e.id) teachOpen = null
@@ -322,14 +497,28 @@ class HomeActivity : ComponentActivity() {
                                             val old = e.after
                                             if (newText.isNotBlank() && newText != old) {
                                                 scope.launch {
-                                                    withContext(Dispatchers.IO) {
+                                                    val learned = withContext(Dispatchers.IO) {
                                                         DictationHistory.update(ctx, e.id, newText)
                                                         val repo = VocabRepository(ctx)
-                                                        pairs.forEach { (from, to) -> runCatching { repo.learnAlias(from, to) } }
-                                                        runCatching { repo.learnFromEdit(old, newText) }
+                                                        val manual = pairs.map { it.first.trim() to it.second.trim() }
+                                                            .filter { it.first.isNotEmpty() && it.second.isNotEmpty() && !it.first.equals(it.second, ignoreCase = true) }
+                                                        manual.forEach { (from, to) -> runCatching { repo.learnAlias(from, to) } }
+                                                        val auto = runCatching { repo.learnFromEditDetailed(old, newText) }
+                                                            .getOrDefault(emptyList())
+                                                        val combined = LinkedHashMap<String, Pair<String, String>>()
+                                                        for (p in manual + auto) {
+                                                            combined.putIfAbsent("${p.first.lowercase()}->${p.second.lowercase()}", p)
+                                                        }
+                                                        combined.values.toList()
                                                     }
                                                     editOpen = null
-                                                    reload(); showToast(tr("Saved & learned"))
+                                                    reload()
+                                                    val msg = when {
+                                                        learned.isEmpty() -> tr("Changes saved")
+                                                        learned.size == 1 -> trf("Learned: '%s' → '%s'", learned[0].first, learned[0].second)
+                                                        else -> trf("Learned %s: '%s' → '%s'", learned.size, learned[0].first, learned[0].second)
+                                                    }
+                                                    showToast(msg)
                                                 }
                                             } else {
                                                 editOpen = null
@@ -366,10 +555,10 @@ class HomeActivity : ComponentActivity() {
                                     )
                                     Spacer(Modifier.height(11.dp))
                                 }
-                                Spacer(Modifier.height(13.dp))
+                                item(key = "day_spacer:${group.label}") { Spacer(Modifier.height(13.dp)) }
                             }
                         }
-                        Spacer(Modifier.height(8.dp))
+                        item(key = "bottom_spacer") { Spacer(Modifier.height(8.dp)) }
                     }
                     }
 
@@ -514,6 +703,77 @@ class HomeActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun SearchBar(query: String, onQueryChange: (String) -> Unit, modifier: Modifier = Modifier) {
+        val cs = MaterialTheme.colorScheme
+        Surface(
+            color = cs.surface,
+            shape = RoundedCornerShape(12.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, cs.outline),
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Default.Search, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text(
+                            tr("Search history…"),
+                            fontFamily = Mulish,
+                            fontSize = 14.sp,
+                            color = cs.onSurfaceVariant.copy(alpha = 0.7f),
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = onQueryChange,
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = Mulish,
+                            fontSize = 14.sp,
+                            color = cs.onSurface,
+                        ),
+                        cursorBrush = SolidColor(cs.primary),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = tr("Clear"),
+                        tint = cs.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp).clip(CircleShape).clickable { onQueryChange("") },
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun FilterChipPill(label: String, selected: Boolean, onClick: () -> Unit) {
+        val cs = MaterialTheme.colorScheme
+        Surface(
+            color = if (selected) cs.primary else cs.surface,
+            shape = RoundedCornerShape(20.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, if (selected) cs.primary else cs.outline),
+            modifier = Modifier.clip(RoundedCornerShape(20.dp)).clickable(onClick = onClick),
+        ) {
+            Text(
+                label,
+                fontFamily = Mulish,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                fontSize = 12.sp,
+                color = if (selected) cs.onPrimary else cs.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
+    }
+
+    @Composable
     private fun EntryCard(
         entry: DictationEntry,
         showBefore: Boolean,
@@ -521,6 +781,7 @@ class HomeActivity : ComponentActivity() {
         editOpen: Boolean,
         onToggleBefore: (Boolean) -> Unit,
         onCopy: () -> Unit,
+        onSendToPc: (() -> Unit)?,
         onEdit: () -> Unit,
         onSaveEdit: (String, List<Pair<String, String>>) -> Unit,
         onCloseEdit: () -> Unit,
@@ -597,6 +858,31 @@ class HomeActivity : ComponentActivity() {
                     ) {
                         if (changed) BeforeAfterToggle(showBefore, onToggleBefore) else Spacer(Modifier.width(1.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (onSendToPc != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                                        .clickable(onClick = onSendToPc)
+                                        .padding(8.dp, 6.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Computer,
+                                        contentDescription = tr("Send to PC"),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        tr("PC"),
+                                        fontFamily = Mulish,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 12.5.sp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
                             ActionText(tr("Edit"), onClick = onEdit)
                             ActionText(tr("Copy"), onClick = onCopy)
                             ActionText(tr("Teach"), onClick = onTeach)
@@ -608,47 +894,156 @@ class HomeActivity : ComponentActivity() {
         }
     }
 
+    private fun unfinishedReasonLabel(reason: String): String? = when (reason.trim()) {
+        "" -> null
+        "gate_rejected" -> tr("Not your voice")
+        "empty" -> tr("Nothing recognized")
+        "error" -> tr("Transcription error")
+        else -> tr(reason)
+    }
+
     /**
      * A recording whose transcription never landed. The point of the card is reassurance
-     * first — the audio is still here — and a one-tap way to run it again.
+     * first — the audio is still here — and a one-tap way to play or run it again.
      */
     @Composable
-    private fun UnfinishedCard(rec: PendingRecording, onRetry: () -> Unit, onDelete: () -> Unit) {
+    private fun UnfinishedCard(
+        rec: PendingRecording,
+        playing: Boolean,
+        readyModels: List<WhisperModelManager.WhisperModel>,
+        onPlayToggle: () -> Unit,
+        onRetry: (modelId: String?) -> Unit,
+        onDelete: () -> Unit,
+    ) {
+        var modelMenuOpen by remember { mutableStateOf(false) }
+        val reasonLabel = unfinishedReasonLabel(rec.reason)
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(14.dp),
             border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            // Two lines, not four stacked blocks. An unfinished recording needs to be
-            // recognised and acted on, which takes a name, when, how long — and the two
-            // buttons. Everything else was prose the user reads once, now in the header.
-            Row(
+            Column(
                 Modifier.fillMaxWidth().padding(start = 13.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        rec.appLabel.ifBlank { tr("Dictation") },
-                        fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        "${durationLabel(rec.durationSec)} · ${clockTime(rec.timestamp)} · ${tr("audio saved")}",
-                        fontFamily = PlexMono, fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                ActionText(tr("Delete"), onClick = onDelete, color = MaterialTheme.colorScheme.error)
-                Spacer(Modifier.width(6.dp))
-                Box(
-                    Modifier.clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.primary)
-                        .clickable(onClick = onRetry).padding(16.dp, 8.dp),
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(tr("Retry"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onPrimary)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                rec.appLabel.ifBlank { tr("Dictation") },
+                                fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            if (reasonLabel != null) {
+                                Box(
+                                    Modifier.clip(RoundedCornerShape(6.dp))
+                                        .background(MaterialTheme.colorScheme.errorContainer)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        reasonLabel,
+                                        fontFamily = Mulish,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        val meta = buildList {
+                            add(durationLabel(rec.durationSec))
+                            add(clockTime(rec.timestamp))
+                            if (rec.quietMode) add(tr("Quiet mode"))
+                            if (rec.voiceIsolation) add(tr("Isolate my voice"))
+                            add(tr("audio saved"))
+                        }.joinToString(" · ")
+                        Text(
+                            meta,
+                            fontFamily = PlexMono, fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(onClick = onPlayToggle, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            if (playing) Icons.Default.Stop else Icons.Default.PlayArrow,
+                            contentDescription = if (playing) tr("Stop") else tr("Play"),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    ActionText(tr("Delete"), onClick = onDelete, color = MaterialTheme.colorScheme.error)
+                    Spacer(Modifier.width(6.dp))
+                    Box {
+                        Row(
+                            Modifier.clip(RoundedCornerShape(20.dp))
+                                .background(MaterialTheme.colorScheme.primary),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                tr("Retry"),
+                                fontFamily = Mulish,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.clickable { onRetry(null) }
+                                    .padding(
+                                        start = 14.dp,
+                                        end = if (readyModels.size > 1) 6.dp else 14.dp,
+                                        top = 8.dp,
+                                        bottom = 8.dp,
+                                    ),
+                            )
+                            if (readyModels.size > 1) {
+                                Box(
+                                    Modifier.width(1.dp).height(18.dp)
+                                        .background(MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.35f)),
+                                )
+                                Box(
+                                    Modifier.clickable { modelMenuOpen = true }
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.ArrowDropDown,
+                                        contentDescription = tr("Retry with model"),
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = modelMenuOpen,
+                            onDismissRequest = { modelMenuOpen = false },
+                        ) {
+                            readyModels.forEach { m ->
+                                val tag = if (m.id == rec.sttModel) " (${tr("original")})" else ""
+                                DropdownMenuItem(
+                                    text = { Text("${m.label}$tag") },
+                                    onClick = {
+                                        modelMenuOpen = false
+                                        onRetry(m.id)
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -984,6 +1379,24 @@ class HomeActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun EmptySearchCard() {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.fillMaxWidth().padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(tr("No matching dictations"), fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                    color = MaterialTheme.colorScheme.onSurface)
+                Text(tr("Try a different keyword or app filter."), fontFamily = Mulish, fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+
+    @Composable
     private fun Eyebrow(text: String, size: Float = 11f, tracking: Double = 0.1) {
         Text(
             text.uppercase(),
@@ -1021,23 +1434,17 @@ class HomeActivity : ComponentActivity() {
 
     // ---------------- data + formatting ----------------
 
-    private fun loadHome(ctx: Context): HomeData {
+    private fun loadHome(ctx: Context, settings: Settings): HomeData {
         val keep = DictationHistory.keepHistory(ctx)
         val entries = if (keep) DictationHistory.all(ctx) else emptyList()
-        val groups = LinkedHashMap<String, MutableList<DictationEntry>>()
-        for (e in entries) {
-            groups.getOrPut(dayLabel(e.timestamp)) { mutableListOf() }.add(e)
-        }
         // "Unfinished" is derived, never stored: a saved recording with no result that nothing
         // is currently transcribing. After a crash that set is exactly right with no repair.
         val unfinished = if (keep) PendingAudio.unfinished(ctx) else emptyList()
-        return HomeData(keep, groups.map { DayGroup(it.key, it.value) }, DictationHistory.stats(ctx), unfinished)
+        val readyModels = WhisperModelManager.MODELS.filter { WhisperModelManager.isReady(ctx, it.id) }
+        return HomeData(keep, entries, DictationHistory.stats(ctx), unfinished, settings, readyModels)
     }
 
-    private fun formatSaved(minutes: Double): String {
-        if (minutes < 1) return "0m"
-        return if (minutes >= 60) "%.1fh".format(minutes / 60.0) else "${minutes.toInt()}m"
-    }
+    private fun formatSaved(minutes: Double): String = formatHomeSavedTime(minutes)
 
     private fun rateLabel(pct: Int): String = if (pct < 0) tr("n/a") else "$pct%"
 
@@ -1048,6 +1455,12 @@ class HomeActivity : ComponentActivity() {
     private fun dayLabel(ts: Long): String = formatHomeDayLabel(ts)
 }
 
+internal fun formatHomeSavedTime(minutes: Double): String {
+    if (minutes < 1) return trf("%sm", 0)
+    return if (minutes >= 60) trf("%sh", "%.1f".format(Locale.US, minutes / 60.0))
+    else trf("%sm", minutes.toInt())
+}
+
 internal fun formatHomeClockTime(ts: Long): String =
     if (I18n.korean) SimpleDateFormat("a h:mm", Locale.KOREAN).format(Date(ts))
     else SimpleDateFormat("h:mm a", Locale.US).format(Date(ts))
@@ -1055,15 +1468,21 @@ internal fun formatHomeClockTime(ts: Long): String =
 internal fun formatHomeDayLabel(ts: Long, nowMs: Long = System.currentTimeMillis()): String {
     val now = Calendar.getInstance().apply { timeInMillis = nowMs }
     val then = Calendar.getInstance().apply { timeInMillis = ts }
-    fun ymd(c: Calendar) = c.get(Calendar.YEAR) * 1000 + c.get(Calendar.DAY_OF_YEAR)
-    val diff = ymd(now) - ymd(then)
-    return when {
-        diff == 0 -> tr("Today")
-        diff == 1 -> tr("Yesterday")
-        diff in 2..6 -> SimpleDateFormat("EEEE", if (I18n.korean) Locale.KOREAN else Locale.US).format(Date(ts))
-        else -> if (I18n.korean) SimpleDateFormat("M월 d일 · EEEE", Locale.KOREAN).format(Date(ts))
-                else SimpleDateFormat("EEEE · MMM d", Locale.US).format(Date(ts))
+    fun sameDay(a: Calendar, b: Calendar) =
+        a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
+            a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
+    if (sameDay(now, then)) return tr("Today")
+    // 연도 경계(12/31 → 1/1)와 윤년을 정확히 처리하기 위해 Calendar에서 하루씩 빼며 비교한다.
+    val cursor = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+    if (sameDay(cursor, then)) return tr("Yesterday")
+    for (daysAgo in 2..6) {
+        cursor.add(Calendar.DAY_OF_YEAR, -1)
+        if (sameDay(cursor, then)) {
+            return SimpleDateFormat("EEEE", if (I18n.korean) Locale.KOREAN else Locale.US).format(Date(ts))
+        }
     }
+    return if (I18n.korean) SimpleDateFormat("M월 d일 · EEEE", Locale.KOREAN).format(Date(ts))
+    else SimpleDateFormat("EEEE · MMM d", Locale.US).format(Date(ts))
 }
 
 /** The stat band's word count: exact while it fits the cell, then at most six characters. */

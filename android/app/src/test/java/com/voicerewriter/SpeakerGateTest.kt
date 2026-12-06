@@ -345,4 +345,68 @@ class SpeakerGateTest {
         assertTrue("allowAutoStop=true 전환 후에는 자동 중지가 정상 발동해야 함", feed(6.5, 0.05f, allowAutoStop = true))
         session.discard()
     }
+
+    @Test fun `discard 이후나 동시 종료 중 onVadFrame 호출 시 RejectedExecutionException 없이 안전하고 onClose가 1회 호출된다`() {
+        var closedCount = 0
+        val session = SpeakerGateSession(
+            scorer = { _, _ -> 0.5f },
+            vadAutoStop = true,
+            hangoverSamples = 2 * sr,
+            onClose = { closedCount++ },
+        )
+        var end = 0
+        for (i in 0 until 20) {
+            end += chunk
+            session.onVadFrame(0.9f, end)
+        }
+        session.discard()
+        session.discard()
+        // 종료 후에도 onVadFrame 호출이 크래시 없이 false를 반환해야 함
+        for (i in 0 until 10) {
+            end += chunk
+            assertFalse(session.onVadFrame(0.9f, end))
+        }
+        assertEquals(1, closedCount)
+    }
+
+    @Test fun `다중 세그먼트 녹음에서 커서 진행과 HashSet 조회로 각 창을 중복 채점하지 않고 결과를 유지한다`() {
+        val total = 10 * sr
+        val pcm = makeConstantPcm(total, amp = 2000)
+        // 3개 독립 세그먼트: 0.3..1.5s(본인), 3.0..4.5s(타인), 6.0..7.5s(본인)
+        val probs = probsForIntervals(
+            total,
+            (0.3 * sr).toInt() to (1.5 * sr).toInt(),
+            (3.0 * sr).toInt() to (4.5 * sr).toInt(),
+            (6.0 * sr).toInt() to (7.5 * sr).toInt(),
+        )
+        val counts = java.util.concurrent.ConcurrentHashMap<Long, Int>()
+        val session = SpeakerGateSession(
+            scorer = { start, len ->
+                val key = (start.toLong() shl 32) or ((start + len).toLong() and 0xFFFF_FFFFL)
+                counts.merge(key, 1, Int::plus)
+                if (start in (2.5 * sr).toInt()..(5.0 * sr).toInt()) 0.09f else 0.72f
+            },
+            vadAutoStop = false,
+            hangoverSamples = 2 * sr,
+        )
+        for (i in probs.indices) {
+            session.onVadFrame(probs[i], (i + 1) * chunk)
+            if (i % 16 == 0) Thread.sleep(2)
+        }
+        Thread.sleep(150)
+
+        // maskStreamingChunk에 rawSlice보다 큰 to가 들어와도 경계 초과 예외 없이 동작해야 함
+        val sliceFrom = (3.0 * sr).toInt()
+        val shortSlice = ShortArray(sr / 2) { 2000 }
+        val masked = session.maskStreamingChunk(sliceFrom, sliceFrom + 2 * sr, shortSlice)
+        assertEquals(shortSlice.size, masked.size)
+        assertTrue(masked.all { it == 0.toShort() })
+
+        val res = session.finishAndApply(pcm)
+        assertEquals(2, res.keepRanges.size)
+        assertEquals(2000.toShort(), res.maskedFull[(0.9 * sr).toInt()])
+        assertEquals(0.toShort(), res.maskedFull[(3.7 * sr).toInt()])
+        assertEquals(2000.toShort(), res.maskedFull[(6.7 * sr).toInt()])
+        assertTrue("동일 창은 1회만 채점되어야 함: $counts", counts.values.all { it == 1 })
+    }
 }

@@ -3,13 +3,51 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
-## 2026-12-03 — 내 목소리만: 원음 CAM++ 저점수 시 조기 종료·9초 꼬리 삭제 차단
+## 2026-12-06 — 6개 Phase 대정비: 안정성·PC 데몬 하드닝·오디오/단어장/UX 고도화·전체 다국어·CI 마감
+- **Phase 1 (핵심 안정성·데이터 무결성)**:
+  - `AudioRecorder.stop()`/`cancel()` 종료 순서 수정(`r.stop()` 선행·워커 백그라운드 정리·`VoxLockEngine` 동기화), `LocalWhisperStt`/`jni.c` 전사 레이스·Executor 누수·에러 전파 정리, `SpeakerGateSession` O(N²) 최적화 및 `RejectedExecutionException` 방지, `StreamingWhisper` 원음 전환 원자성·`WavIo` 스트리밍 쓰기 보강.
+  - 상주 모델 메모리 관리(`OnDeviceStt.trimMemory`·`BubbleService.onTrimMemory`·엔진 전환 시 비활성 엔진 해제·10분 유휴 언로드) 및 `voxlock_qnn_jni.c` 버퍼·`rpcmem` 누수 방지.
+  - `DictationHistory`/`PendingAudio`/`VocabRepository` 원자적 쓰기(`tmp -> renameTo`)·손상 줄 복구·고아 WAV 정리, `OpenWisprAccessibilityService` 노드 `recycle()` 누수 정리, 동적 코드 패치 API 29+ 가드·`LinkageError` 롤백·gzip 크기 검증·`BubbleControlReceiver` 화이트리스트 적용.
+- **Phase 2 (PC 데몬 & `PcLink` 하드닝·신규 기능)**:
+  - `daemon/` 동시 연결 상한(16)·오입력 지수 백오프·고정시간 코드 비교·명령 직렬화·자식 5초 타임아웃·로컬 명령 경로 비노출·`0700`/`0600` 권한·systemd 하드닝, `PcLink` 타임아웃 소켓 닫기 및 기상 1회 재시도.
+  - `soksak-paste` 일반 Hyprland 터미널 클래스 판별, PC Auto Enter(`allow_enter = false` opt-in·`enter_cmd`·`enter_allow_classes`), 순수 Rust QR 페어링(`soksak-daemon pair --qr` + `soksak://pair`), 멀티 PC 프로필(`Settings.pcProfiles`), `soksak-daemon doctor`, `send --type/--enter/--code`, `code`/`config` mtime 자동 리로드 추가.
+- **Phase 3 (오디오 플랫폼·인식·단어장·Voice Lock)**:
+  - API 29+ `isClientSilenced` 감지("Mic busy"), 녹음 중 오디오 포커스(덕킹/일시정지)·블루투스/외부 마이크 우선 라우팅.
+  - `VocabCorrector` 특수문자(`Next.js`/`C++`/`CI/CD`)·한글 자모(NFD) 근사 매칭, `VocabRepository.learnFromEdit` Myers/LCS 단어 diff·한국어 조사 분리·`AppContext` 기반 320자 프롬프트 우선순위·버블 "방금 말 고치기", `HallucinationFilter` 문장 에코·`RepetitionLoop` 다단어 절단 루프 보강.
+  - NPU 오류/`NpuLoadGuard` 시 설치된 CPU 모델 자동 1회 폴백, Voice Lock 실시간 CAM++ 유사도 테스트 미터 및 현재 환경 3초 샘플 보강.
+- **Phase 4 (일상 UX 신규 기능)**:
+  - 상단 퀵 설정 타일(`BubbleTileService`), 앱별 Auto Enter 제외 목록(`autoEnterExcludePackages`), 녹음·변환 취소 제스처(아래 스와이프/X 드래그) 및 직전 입력 되돌리기(Undo, `LastDictation`), 히스토리 `LazyColumn` 500건·검색·앱 필터·원탭 PC 재전송.
+  - `PendingAudio` 내장 WAV 재생·실패 사유/녹음 모드 메타데이터·모델 지정 재시도, `CompareActivity` 원래 모드 재현, `VocabActivity` 인라인 수정·검색, 버블 메뉴 "모델…" 딥링크, `Backup` 누락 필드 보강, `RewriteActivity` `StreamingWhisper`·`TranscribeProgress` 통합.
+- **Phase 5 (다국어 완결 & 테스트 계약)**:
+  - `SoksakApplication` 기동 시 `I18n.mode` 자동 동기화, 미번역 7개 화면·버블 알약·알림·라벨 전체 한국어/영어 지원, `I18nTest` 전수 `tr()`/`trf()` 키 누락 검사 및 히스토리/단어장/설정/백업/코드패치/NPU 폴백 단위 테스트 확충.
+- **Phase 6 (CI·빌드·하네스·문서 정합성)**:
+  - `ci.yml` `concurrency` 직렬화·`check-harness-refs.sh` 자동 실행, `daemon.yml` `cargo fmt --check`·`shellcheck`·`linux-x86_64` 릴리스 아티팩트 빌드, `generatePatchBase` 해시 보강·미사용 `flatDir` 제거, `daemon/README.md`·`CLAUDE.md`·`README.md`·`README.ko.md`·`docs/index.html` 현행화.
+
+## 2026-12-03 — 홈 화면·하단바·업데이트 팝업 다국어 적용 및 기동 시 언어 동기화 (`a5b0102`)
+- 홈 화면(통계·미완료·최근 기록·교정 팝업), 하단 탭 바, 업데이트 팝업에 `I18n.tr()`/`trf()`를 적용하고 앱 기동 시 저장된 `Settings.uiLanguage`로 `I18n.mode`를 동기화했다.
+
+## 2026-12-03 — 내 목소리만: 원음 CAM++ 저점수 시 조기 종료·9초 꼬리 삭제 차단 (`d6d67fe`)
 - 사용자 폰 로그(SM-S948N, 15:35:16, 11.1초, `내 목소리만` ON + `turbo-acft-npu`): VoxLock은 `mic/isolated` `-18/-17`, `-11/-11dB`(`isolated speech 8.5s`, `speech 78%`)로 10.3초 전체를 정상 통과시켰지만, 큰 근접 발화(`mic rms=-14dB peak=0dB`)에서 원음 `mic-gate`가 40개 창 중 1개(`4.9-5.9s`, `0.40`)만 통과(`-0.01..0.40`)시켜 ① 0.7초 쉼에 조기 자동 종료하고 ② 규칙 B가 단일 통과 구간 바깥 9.3초를 0으로 마스킹해 5글자만 인식됐다.
 - 고침:
   - VoxLock 정상 통과 경로의 2차 `mic-gate`는 타인 독립 세그먼트 차단·전체 거부만 유지하고 확인된 본인 세그먼트의 앞뒤 꼬리는 자르지 않는다(`trimTails = false`).
   - `keepMic`의 `micGate` 자동 중지는 `silenceProgress()`와 동일하게 분리 출력이 무음(`unheard` 또는 `speechSamples < MIN_SPEECH_SAMPLES`)일 때만 허용해(`onVadFrame(..., allowAutoStop)`), VoxLock 정상 통과 중 조기 끊김을 막는다.
   - 일반 모드·원음 폴백의 규칙 B(`trimTails = true`)는 확정 세그먼트의 경계에 `fallbackSim(0.25)` 히스테리시스를 적용해 경계 아래 저점수 본인 앞뒤를 보존하고, 스트리밍 조기 마스킹도 `0.25` 미만 확실한 타인 세그먼트만 지운다.
 - 폰 확인 전(로컬 릴리스 빌드·단위 테스트 통과).
+
+## 2026-12-03 — 영문 기본 README·한글 분리·데모 GIF·소셜 프리뷰 (`4d990d9`)
+- 루트 `README.md`를 영문 기본으로 재구성하고 한글 판을 `README.ko.md`로 분리했으며, 데모 GIF(`docs/assets/demo.gif`)와 소셜 프리뷰 이미지를 추가했다.
+
+## 2026-12-03 — 코드 패치 자동 재시작 프로세스 도입 (`30ec47d`)
+- 동적 코드 패치 적용 또는 복구 후 앱이 스스로 다시 열리도록 별도 `:restart` 프로세스(`PatchRestartActivity`)를 도입했다.
+
+## 2026-12-03 — 스트리밍 빈 결과 자동 재시도·버블 실패 알림·필터 로그 보강 (`964ef31`)
+- `StreamingWhisper`가 빈 결과를 냈을 때 전체 오디오 재시도 경로를 보강하고, 실패 시 버블 알림과 환각/에코 필터 진단 로그를 추가했다.
+
+## 2026-12-03 — 동적 Kotlin 코드 패치 도입 & Shizuku 제거 (`9f46448`, `239d64f`)
+- 권한 과다였던 Shizuku 무확인 업데이트를 제거(`239d64f`)하고, 순수 Kotlin 로직만 바뀐 빌드는 전체 APK 설치(Play 프로텍트·지문 확인) 없이 서명된 DEX 패치(`soksak-patch-<run>.json`/`.dex.gz`)만 내려받아 재시작으로 즉시 반영하는 동적 코드 패치 런타임(`PatchAppComponentFactory`, `CodePatchRuntime`, `PatchSignature`, `PatchClassLoader`)을 도입했다(`9f46448`).
+
+## 2026-12-01 — 숨은 탭·잠금화면 핸들 재료 통일 (`9778704`, `54f1219`)
+- 숨은 탭과 잠금화면 핸들의 테두리를 버블과 같은 1dp로 줄이고(`54f1219`), 그림자·옅은 테두리·같은 불투명도로 버블과 동일한 재료감으로 통일했다(`9778704`).
 
 ## 2026-12-01 — 숨은 탭·잠금화면 핸들을 버블처럼 흐리게, 좌우 번인 방지 (`3868fb5`, build-192)
 - 보라로 꽉 찬 탭이 버블보다 튀었다(사용자) → 버블처럼 바탕색 채움 + 보라 테두리·손잡이 선, 전체 불투명도 75%→59%. 앱 위 숨은 탭과 잠금화면 핸들 공통.

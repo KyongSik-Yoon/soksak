@@ -17,6 +17,16 @@ object VoiceEnrollment {
         "GitLab에 MR 올리고, worktree 정리한 다음 Claude Code로 테스트 돌려줘. API 응답이 느려서 Redis 캐시도 같이 붙여야 해.",
     )
 
+    val EN_PHRASES = listOf(
+        "Run the build again.",
+        "Find the error in the log and fix it.",
+        "Open a merge request on GitLab, clean up the worktree, and run the tests with Claude Code. The API is slow, so let's add a Redis cache too.",
+    )
+
+    /** 현재 UI 언어에 맞는 목소리 등록 문구 목록을 반환한다. */
+    fun activePhrases(korean: Boolean = I18n.isKorean()): List<String> =
+        if (korean) PHRASES else EN_PHRASES
+
     /** 녹음 하나에서 잡혀야 하는 말소리 길이(초). 짧은 문구도 이 정도는 나온다. */
     const val MIN_CLIP_VOICED_S = 0.8f
 
@@ -56,6 +66,25 @@ object VoiceEnrollment {
         for (v in sum) norm += v * v
         norm = sqrt(norm)
         return FloatArray(dim) { if (norm > 0.0) (sum[it] / norm).toFloat() else 0f }
+    }
+
+    /**
+     * 기존 프로필 임베딩([existing])에 새 환경 발화 샘플 임베딩([extra])을 가중치([weight])로 섞어
+     * L2 정규화된 보강 임베딩을 반환한다.
+     */
+    fun blendEmbeddings(existing: FloatArray, extra: FloatArray, weight: Float = 0.25f): FloatArray {
+        require(existing.size == extra.size) { "embedding sizes differ: ${existing.size} vs ${extra.size}" }
+        require(existing.isNotEmpty()) { "no embeddings" }
+        val w = weight.coerceIn(0f, 1f).toDouble()
+        val base = mean(listOf(existing))
+        val add = mean(listOf(extra))
+        val out = DoubleArray(existing.size) { i ->
+            (1.0 - w) * base[i].toDouble() + w * add[i].toDouble()
+        }
+        var norm = 0.0
+        for (v in out) norm += v * v
+        norm = sqrt(norm)
+        return FloatArray(existing.size) { if (norm > 0.0) (out[it] / norm).toFloat() else 0f }
     }
 
     data class Consistency(val index: Int, val similarity: Float)

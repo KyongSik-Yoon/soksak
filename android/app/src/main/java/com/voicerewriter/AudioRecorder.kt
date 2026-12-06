@@ -2,8 +2,13 @@ package com.voicerewriter
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.media.MicrophoneDirection
 import android.os.Build
@@ -27,6 +32,8 @@ class AudioRecorder(private val context: Context) {
 
     companion object {
         const val SAMPLE_RATE = 16_000 // Whisper is trained at 16 kHz
+        /** OOM 방지를 위한 단일 녹음 최대 길이(15분 = 14,400,000 샘플). */
+        const val MAX_RECORD_SAMPLES = 15 * 60 * SAMPLE_RATE
 
         /**
          * Peak sample value treated as "full" by the level meters.
@@ -80,6 +87,8 @@ class AudioRecorder(private val context: Context) {
             }
     }
 
+    private val lifecycleLock = Any()
+    private val platformLock = Any()
     private var record: AudioRecord? = null
     private var worker: Thread? = null
     @Volatile private var recording = false
@@ -87,10 +96,26 @@ class AudioRecorder(private val context: Context) {
     /** 원시 마이크에서 0이 아닌 샘플을 한 번이라도 받았는지 여부 (배경 무음 차단 감지용). */
     @Volatile var micDeliveredNonZero = false
         private set
-    private val chunks = ArrayList<ShortArray>()
+    /** API 29+ 시스템/타 앱 마이크 점유로 캡처가 무음화되었는지 여부. */
+    @Volatile var isClientSilenced = false
+        private set
+    /** 녹음 시작 시 OS가 실제로 라우팅한 입력 장치 요약(진단 로그용). */
+    @Volatile var lastRoutedDevice: String = ""
+        private set
+    /** 녹음 중 클리핑(|sample| >= 32700) 비율(0..1, 진단 로그용). */
+    @Volatile var lastClippedRatio: Float = 0f
+        private set
 
-    // The raw take as one growing array, for [StreamingWhisper] to read pieces of while the
-    // recording is still going. Kept after stop() until the next start().
+    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
+    private var audioFocusRequest: Any? = null // API 26+ AudioFocusRequest (minSdk 24 호환 위해 Any 보관)
+    private var legacyAudioFocusHeld = false
+    private val legacyFocusListener = AudioManager.OnAudioFocusChangeListener { }
+    private var communicationDeviceSet = false
+    @Volatile private var activeSessionId = 0
+    @Volatile private var silencedCallbackFired = false
+
+    // The raw take as one growing array, for [StreamingWhisper] and [stop] alike (single buffer,
+    // no duplicate chunks copy). Kept after stop() until the next start()/cancel().
     private val pcmLock = Any()
     private var pcm = ShortArray(SAMPLE_RATE * 30)
     @Volatile private var pcmLen = 0
@@ -118,6 +143,7 @@ class AudioRecorder(private val context: Context) {
     private var micSq = 0.0
     private var micPeak = 0
     private var micN = 0L
+    private var micClipped = 0L
     private var isoSq = 0.0
     private var isoPeak = 0
     private var isoN = 0L
@@ -217,39 +243,70 @@ class AudioRecorder(private val context: Context) {
         pcm.copyOfRange(a, b)
     }
 
-    /** A copy of the microphone's samples [from, to) of a voice-isolated take. */
-    private fun micCopy(from: Int, to: Int): ShortArray = synchronized(pcmLock) {
-        val a = from.coerceIn(0, micPcmLen)
-        val b = to.coerceIn(a, micPcmLen)
-        micPcm.copyOfRange(a, b)
+    /** A copy of the microphone's samples [from, to) of a voice-isolated take, atomically following [switchedToMic]. */
+    private fun micOrRawCopy(from: Int, to: Int): ShortArray = synchronized(pcmLock) {
+        if (switchedToMic) {
+            val a = from.coerceIn(0, pcmLen)
+            val b = to.coerceIn(a, pcmLen)
+            pcm.copyOfRange(a, b)
+        } else {
+            val a = from.coerceIn(0, micPcmLen)
+            val b = to.coerceIn(a, micPcmLen)
+            micPcm.copyOfRange(a, b)
+        }
+    }
+
+    /** [pcmLock] 보호 하에 [pcm] 단일 버퍼에 최대 [MAX_RECORD_SAMPLES]까지 추가한다. */
+    private fun appendPcmLocked(buf: ShortArray, n: Int): Int {
+        val room = MAX_RECORD_SAMPLES - pcmLen
+        if (room <= 0) return 0
+        val take = min(n, room)
+        if (pcmLen + take > pcm.size) {
+            var newSize = max(pcm.size, SAMPLE_RATE * 30)
+            while (pcmLen + take > newSize) newSize = min(MAX_RECORD_SAMPLES, newSize * 2)
+            pcm = pcm.copyOf(newSize)
+        }
+        buf.copyInto(pcm, pcmLen, 0, take)
+        pcmLen += take
+        return take
     }
 
     /** The speaker gate over [audio], or null without an enrolled voice. */
     private fun openGate(vadAutoStop: Boolean, label: String, audio: (Int, Int) -> ShortArray): SpeakerGateSession? {
-        val embedder = VoiceLockManager.acquireEmbedder(context) ?: return null
         val enrolled = VoiceLockManager.getEnrolledEmbedding(context) ?: return null
+        val embedder = VoiceLockManager.retainEmbedder(context) ?: return null
         return SpeakerGateSession(
             scorer = { start, len -> embedder.scoreSimilarity(enrolled, WavIo.toFloats(audio(start, start + len))) },
             vadAutoStop = vadAutoStop,
             hangoverSamples = hangoverSamples,
             label = label,
+            onClose = { VoiceLockManager.releaseEmbedder() },
         )
     }
 
     /** Recorder thread, voice isolation: keep the microphone's audio, run Silero on it, feed its speaker gate. */
     private fun keepMic(buf: ShortArray, n: Int, vadAutoStop: Boolean, onAutoStop: (() -> Unit)?) {
-        synchronized(pcmLock) {
-            var newSize = max(micPcm.size, SAMPLE_RATE * 30)
-            while (micPcmLen + n > newSize) newSize *= 2
-            if (newSize != micPcm.size) micPcm = micPcm.copyOf(newSize)
-            buf.copyInto(micPcm, micPcmLen, 0, n)
-            micPcmLen += n
+        val appended = synchronized(pcmLock) {
+            val room = MAX_RECORD_SAMPLES - micPcmLen
+            if (room <= 0) 0
+            else {
+                val take = min(n, room)
+                if (micPcmLen + take > micPcm.size) {
+                    var newSize = max(micPcm.size, SAMPLE_RATE * 30)
+                    while (micPcmLen + take > newSize) newSize = min(MAX_RECORD_SAMPLES, newSize * 2)
+                    micPcm = micPcm.copyOf(newSize)
+                }
+                buf.copyInto(micPcm, micPcmLen, 0, take)
+                micPcmLen += take
+                take
+            }
         }
+        if (appended <= 0) return
         val v = micVad ?: return
         val gate = micGate
         var off = 0
-        while (off < n) {
-            val take = min(SileroVad.CHUNK - micVadTailLen, n - off)
+        while (off < appended) {
+            val take = min(SileroVad.CHUNK - micVadTailLen, appended - off)
             for (i in 0 until take) micVadTail[micVadTailLen + i] = buf[off + i] / 32768f
             micVadTailLen += take
             off += take
@@ -265,7 +322,7 @@ class AudioRecorder(private val context: Context) {
                 // 원음 micGate는 분리 출력이 무음(unheard 또는 시작 직후 미감지)일 때만 자동 중지를 대신한다
                 // (2026-12-03 로그: 원음 CAM++가 1/40만 통과해 0.7초 쉼에 문장 중간이 끊김).
                 val allowMicAutoStop = vadAutoStop && (isolationWatch?.unheard == true || speechSamples < MIN_SPEECH_SAMPLES)
-                if (gate != null && gate.onVadFrame(prob, micPcmLen - (n - off), allowAutoStop = allowMicAutoStop) && !autoStopFired && allowMicAutoStop) {
+                if (gate != null && gate.onVadFrame(prob, micPcmLen - (appended - off), allowAutoStop = allowMicAutoStop) && !autoStopFired && allowMicAutoStop) {
                     autoStopFired = true
                     onAutoStop?.let { cb -> mainHandler.post { cb() } }
                 }
@@ -273,12 +330,33 @@ class AudioRecorder(private val context: Context) {
         }
     }
 
-    /** [StreamingWhisper]용: 화자 게이트가 켜져 있으면 확정된 비타겟 세그먼트를 0으로 마스킹해 반환한다. */
-    fun gatedCopy(from: Int, to: Int): ShortArray {
-        val raw = rawCopy(from, to)
-        val gate = speakerGateSession ?: micGate
-        return gate?.maskStreamingChunk(from, to, raw) ?: raw
+    internal data class GatedSlice(val samples: ShortArray, val generation: Int)
+
+    /**
+     * [StreamingWhisper]용: [pcmLock] 아래서 현재 세대·PCM 조각·활성 게이트를 원자적으로 스냅샷한 뒤
+     * 확정된 비타겟 세그먼트를 0으로 마스킹해 반환한다.
+     * VoxLock 출력은 초기 PAD 반사 패딩이 제거되어 원음 인덱스 0에 정렬되므로, 실제 복사된
+     * `[actualFrom, actualTo)` 범위를 그대로 전달해 버퍼 지연·클램핑에 따른 인덱스 어긋남을 막는다.
+     */
+    internal fun gatedCopySnapshot(from: Int, to: Int): GatedSlice {
+        val raw: ShortArray
+        val gate: SpeakerGateSession?
+        val actualFrom: Int
+        val actualTo: Int
+        val gen: Int
+        synchronized(pcmLock) {
+            gen = streamGeneration
+            actualFrom = from.coerceIn(0, pcmLen)
+            actualTo = to.coerceIn(actualFrom, pcmLen)
+            raw = pcm.copyOfRange(actualFrom, actualTo)
+            gate = speakerGateSession ?: micGate
+        }
+        val masked = gate?.maskStreamingChunk(actualFrom, actualTo, raw) ?: raw
+        return GatedSlice(masked, gen)
     }
+
+    /** [StreamingWhisper]용: 화자 게이트가 켜져 있으면 확정된 비타겟 세그먼트를 0으로 마스킹해 반환한다. */
+    fun gatedCopy(from: Int, to: Int): ShortArray = gatedCopySnapshot(from, to).samples
 
     /**
      * Silero's verdict on each 512-sample chunk of a spoken take, in order from sample 0 (of the
@@ -325,30 +403,42 @@ class AudioRecorder(private val context: Context) {
         voiceIsolation: Boolean = false,
         rawCaptureOnly: Boolean = false,
         onAutoStop: (() -> Unit)? = null,
+        audioFocusMode: String = AUDIO_FOCUS_OFF,
+        preferExternalMic: Boolean = false,
+        onSilenced: (() -> Unit)? = null,
     ) {
         if (recording) return
         hangoverSamples = (hangoverSeconds.coerceIn(0.5, 10.0) * SAMPLE_RATE).toInt()
-        chunks.clear()
-        synchronized(pcmLock) { pcmLen = 0; speechFlagLen = 0 }
+        synchronized(pcmLock) {
+            pcmLen = 0
+            speechFlagLen = 0
+            micPcm = ShortArray(0)
+            micPcmLen = 0
+            micSpeechFlagLen = 0
+            switchedToMic = false
+            streamGeneration = 0
+        }
         keepSpeechFlags = false
         lastPeak = 0
         micDeliveredNonZero = false
+        isClientSilenced = false
+        silencedCallbackFired = false
+        activeSessionId = 0
+        lastRoutedDevice = ""
+        lastClippedRatio = 0f
         startedAtMs = 0L
         totalSamples = 0
         speechStarted = false
         firstSpeechSample = 0
         lastSpeechSample = 0
         autoStopFired = false
-        micSq = 0.0; micPeak = 0; micN = 0; isoSq = 0.0; isoPeak = 0; isoN = 0
+        micSq = 0.0; micPeak = 0; micN = 0; micClipped = 0; isoSq = 0.0; isoPeak = 0; isoN = 0
         voxMaxMs = 0
         speechSamples = 0
         vadTailLen = 0
         rawCaptureOnlyMode = rawCaptureOnly
         gateRejection = null
         isolationFellBack = false
-        switchedToMic = false
-        streamGeneration = 0
-        synchronized(pcmLock) { micPcm = ShortArray(0); micPcmLen = 0; micSpeechFlagLen = 0 }
         micVadTailLen = 0
         micSpeech = false
 
@@ -383,7 +473,7 @@ class AudioRecorder(private val context: Context) {
         micVad = if (watching) secondVad(context)?.also { it.reset() } else null
         micGate = if (speakerGate && micVad != null) {
             openGate(vadAutoStop = vadAutoStop, label = "mic-gate") { start, end ->
-                if (switchedToMic) rawCopy(start, end) else micCopy(start, end)
+                micOrRawCopy(start, end)
             }
         } else null
 
@@ -395,17 +485,20 @@ class AudioRecorder(private val context: Context) {
             AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT),
             max(frame * 8, SAMPLE_RATE * 2 * 2),
         )
-        val rec = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf,
-        )
+        val rec = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf,
+            )
+        } catch (t: Throwable) {
+            cleanupStartFailure()
+            throw t
+        }
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec.release()
-            voxLockStream?.close()
-            voxLockStream = null
+            cleanupStartFailure(rec)
             throw IllegalStateException("Couldn't initialize the microphone.")
         }
 
@@ -419,114 +512,186 @@ class AudioRecorder(private val context: Context) {
             }
         }
 
-        record = rec
-        recording = true
-        rec.startRecording()
-        startedAtMs = android.os.SystemClock.elapsedRealtime()
-        worker = Thread {
-            val buf = ShortArray(frame)
-            var vadInst = vad
-            val quietInst = quietDetector
-            var vox = voxLockStream
-            var gate = speakerGateSession
-            while (recording) {
-                val n = rec.read(buf, 0, frame)
-                if (n <= 0) continue
+        val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val sessionId = rec.audioSessionId
+        activeSessionId = sessionId
 
-                if (!micDeliveredNonZero) {
-                    for (i in 0 until n) {
-                        if (buf[i].toInt() != 0) {
-                            micDeliveredNonZero = true
-                            break
-                        }
-                    }
-                }
+        try {
+            requestAudioFocus(audioManager, audioFocusMode)
+            if (preferExternalMic) {
+                applyExternalMicPreference(audioManager, rec)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                registerSilenceCallback(audioManager, sessionId, onSilenced)
+            }
 
-                for (i in 0 until n) {
-                    val v = buf[i].toInt()
-                    micSq += v.toDouble() * v
-                    if (abs(v) > micPeak) micPeak = abs(v)
-                }
-                micN += n
+            rec.startRecording()
+            synchronized(lifecycleLock) {
+                record = rec
+                recording = true
+            }
+            startedAtMs = android.os.SystemClock.elapsedRealtime()
 
-                if (vox != null) {
-                    val watch = isolationWatch
-                    if (watch != null) keepMic(buf, n, vadAutoStop, onAutoStop)
-                    micSound?.let { d ->
-                        d.feedPcm(buf, n, micN.toInt())
-                        // Loudness over the room, or Silero on the microphone: in road noise the
-                        // voice may not clear the room's floor by the detector's margin.
-                        watch?.mic(d.lastFrameSpeech || micSpeech, n)
-                    }
-                    // VoxLock이 내 목소리를 지워 unheard가 누적됐거나, 말하는 도중 분리 출력만 2초 이상
-                    // 무음이 됐는데 원음 CAM++는 내 목소리가 계속 이어지고 있음을 확인한 경우
-                    // (2026-11-28 15:58 로그: -26/-41dB로 급감하며 2.2s 자동 중지가 먼저 끊어 끝 2.3s 유실),
-                    // 종료를 기다리지 않고 즉시 원음 + 화자 게이트 스트리밍으로 전환한다.
-                    val mGate = micGate
-                    val isoDroppedMidSpeech = speechStarted &&
-                        totalSamples - lastSpeechSample >= 2 * SAMPLE_RATE &&
-                        mGate?.isTargetActiveNow(micPcmLen) == true
-                    if (watch != null && mGate != null &&
-                        (isoDroppedMidSpeech || (watch.unheardSeconds >= IsolationWatch.LOST_UNHEARD_S && mGate.hasTargetVoice()))
-                    ) {
-                        vox.close()
-                        voxLockStream = null
-                        vox = null
-                        switchedToMic = true
-                        synchronized(pcmLock) {
-                            pcm = micPcm.copyOf(max(micPcmLen, SAMPLE_RATE * 30))
-                            pcmLen = micPcmLen
-                            speechFlagBuf = micSpeechFlagBuf.copyOf(max(micSpeechFlagLen, 2048))
-                            speechFlagLen = micSpeechFlagLen
-                        }
-                        synchronized(chunks) {
-                            chunks.clear()
-                            if (micPcmLen > 0) chunks.add(micPcm.copyOf(micPcmLen))
-                        }
-                        totalSamples = micPcmLen
-                        vadInst = micVad
-                        vad = micVad
-                        micVad = null
-                        micVadTail.copyInto(vadTail)
-                        vadTailLen = micVadTailLen
-                        gate = mGate
-                        speakerGateSession = mGate
-                        micGate = null
-                        streamGeneration++
-                        var peak = 0
-                        for (i in 0 until n) { val a = abs(buf[i].toInt()); if (a > peak) peak = a }
-                        lastPeak = peak
-                        Log.i("AudioRecorder", "isolation switched to microphone + speaker gate at %.1fs (%s)".format(
-                            micPcmLen / SAMPLE_RATE.toDouble(), watch.summary()))
-                        continue
-                    }
-                    for (i in 0 until n) { val v = buf[i].toDouble(); stepMicSq += v * v }
-                    stepMicN += n
-                    val floats = FloatArray(n) { buf[it] / 32768f }
-                    val t0 = android.os.SystemClock.elapsedRealtime()
-                    val isolated = vox.push(floats)
-                    voxMaxMs = max(voxMaxMs, android.os.SystemClock.elapsedRealtime() - t0)
-                    if (isolated.isNotEmpty()) {
-                        val isoPcm = floatsToPcm16(isolated)
-                        for (v in isoPcm) {
-                            isoSq += v.toDouble() * v
-                            if (abs(v.toInt()) > isoPeak) isoPeak = abs(v.toInt())
-                        }
-                        isoN += isoPcm.size
-                        for (v in isoPcm) stepIsoSq += v.toDouble() * v
-                        stepIsoN += isoPcm.size
-                        if (stepMicN >= 5 * SAMPLE_RATE && levelSteps.size < 60) {
-                            fun db(sq: Double, n: Int) = if (n == 0) -99 else (10 * kotlin.math.log10(maxOf(sq / n, 1e-3) / (32768.0 * 32768.0))).toInt()
-                            levelSteps.add("${db(stepMicSq, stepMicN)}/${db(stepIsoSq, stepIsoN)}")
-                            stepMicSq = 0.0; stepMicN = 0; stepIsoSq = 0.0; stepIsoN = 0
-                        }
-                        emitProcessedChunk(isoPcm, isoPcm.size, vadInst, quietInst = null, gate = null, vadAutoStop = vadAutoStop, onAutoStop = onAutoStop)
-                    }
-                } else {
-                    emitProcessedChunk(buf, n, vadInst, quietInst, gate, vadAutoStop, onAutoStop)
+            // 시작 직후 이미 타 앱에 의해 무음화되어 있는 상태인지 1회 확인한다.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && audioManager != null) {
+                val activeConfigs = runCatching { audioManager.activeRecordingConfigurations }.getOrNull()
+                if (activeConfigs != null) {
+                    checkSilencedConfigs(activeConfigs, sessionId, onSilenced)
                 }
             }
-        }.also { it.start() }
+            val initialRouted = runCatching { rec.routedDevice }.getOrNull()
+            if (initialRouted != null) {
+                lastRoutedDevice = formatDevice(initialRouted)
+                Log.i("AudioRecorder", "routedDevice=$lastRoutedDevice preferExternal=$preferExternalMic focus=$audioFocusMode")
+            }
+
+            worker = Thread {
+                val buf = ShortArray(frame)
+                var vadInst = vad
+                val quietInst = quietDetector
+                var vox = voxLockStream
+                var gate = speakerGateSession
+                while (recording) {
+                    val n = rec.read(buf, 0, frame)
+                    if (n <= 0) continue
+
+                    if (lastRoutedDevice.isEmpty()) {
+                        lastRoutedDevice = formatDevice(runCatching { rec.routedDevice }.getOrNull())
+                        Log.i("AudioRecorder", "routedDevice=$lastRoutedDevice preferExternal=$preferExternalMic focus=$audioFocusMode")
+                    }
+
+                    if (!micDeliveredNonZero) {
+                        for (i in 0 until n) {
+                            if (buf[i].toInt() != 0) {
+                                micDeliveredNonZero = true
+                                break
+                            }
+                        }
+                    }
+
+                    for (i in 0 until n) {
+                        val v = buf[i].toInt()
+                        val av = abs(v)
+                        micSq += v.toDouble() * v
+                        if (av > micPeak) micPeak = av
+                        if (av >= 32700) micClipped++
+                    }
+                    micN += n
+                    lastClippedRatio = if (micN > 0) (micClipped.toDouble() / micN).toFloat() else 0f
+
+                    if (vox != null) {
+                        val watch = isolationWatch
+                        if (watch != null) keepMic(buf, n, vadAutoStop, onAutoStop)
+                        micSound?.let { d ->
+                            d.feedPcm(buf, n, micN.toInt())
+                            // Loudness over the room, or Silero on the microphone: in road noise the
+                            // voice may not clear the room's floor by the detector's margin.
+                            watch?.mic(d.lastFrameSpeech || micSpeech, n)
+                        }
+                        // VoxLock이 내 목소리를 지워 unheard가 누적됐거나, 말하는 도중 분리 출력만 2초 이상
+                        // 무음이 됐는데 원음 CAM++는 내 목소리가 계속 이어지고 있음을 확인한 경우
+                        // (2026-11-28 15:58 로그: -26/-41dB로 급감하며 2.2s 자동 중지가 먼저 끊어 끝 2.3s 유실),
+                        // 종료를 기다리지 않고 즉시 원음 + 화자 게이트 스트리밍으로 전환한다.
+                        val mGate = micGate
+                        val isoDroppedMidSpeech = speechStarted &&
+                            totalSamples - lastSpeechSample >= 2 * SAMPLE_RATE &&
+                            mGate?.isTargetActiveNow(micPcmLen) == true
+                        if (watch != null && mGate != null &&
+                            (isoDroppedMidSpeech || (watch.unheardSeconds >= IsolationWatch.LOST_UNHEARD_S && mGate.hasTargetVoice()))
+                        ) {
+                            vox.close()
+                            voxLockStream = null
+                            vox = null
+                            val switchedLen: Int
+                            synchronized(pcmLock) {
+                                pcm = micPcm.copyOf(max(micPcmLen, SAMPLE_RATE * 30))
+                                pcmLen = micPcmLen
+                                speechFlagBuf = micSpeechFlagBuf.copyOf(max(micSpeechFlagLen, 2048))
+                                speechFlagLen = micSpeechFlagLen
+                                speakerGateSession = mGate
+                                micGate = null
+                                switchedToMic = true
+                                streamGeneration++
+                                switchedLen = micPcmLen
+                            }
+                            totalSamples = switchedLen
+                            vadInst = micVad
+                            vad = micVad
+                            micVad = null
+                            micVadTail.copyInto(vadTail)
+                            vadTailLen = micVadTailLen
+                            gate = mGate
+                            var peak = 0
+                            for (i in 0 until n) { val a = abs(buf[i].toInt()); if (a > peak) peak = a }
+                            lastPeak = peak
+                            Log.i("AudioRecorder", "isolation switched to microphone + speaker gate at %.1fs (%s)".format(
+                                switchedLen / SAMPLE_RATE.toDouble(), watch.summary()))
+                            continue
+                        }
+                        for (i in 0 until n) { val v = buf[i].toDouble(); stepMicSq += v * v }
+                        stepMicN += n
+                        val floats = FloatArray(n) { buf[it] / 32768f }
+                        val t0 = android.os.SystemClock.elapsedRealtime()
+                        val isolated = vox.push(floats)
+                        voxMaxMs = max(voxMaxMs, android.os.SystemClock.elapsedRealtime() - t0)
+                        if (isolated.isNotEmpty()) {
+                            val isoPcm = floatsToPcm16(isolated)
+                            for (v in isoPcm) {
+                                isoSq += v.toDouble() * v
+                                if (abs(v.toInt()) > isoPeak) isoPeak = abs(v.toInt())
+                            }
+                            isoN += isoPcm.size
+                            for (v in isoPcm) stepIsoSq += v.toDouble() * v
+                            stepIsoN += isoPcm.size
+                            if (stepMicN >= 5 * SAMPLE_RATE && levelSteps.size < 60) {
+                                fun db(sq: Double, n: Int) = if (n == 0) -99 else (10 * kotlin.math.log10(maxOf(sq / n, 1e-3) / (32768.0 * 32768.0))).toInt()
+                                levelSteps.add("${db(stepMicSq, stepMicN)}/${db(stepIsoSq, stepIsoN)}")
+                                stepMicSq = 0.0; stepMicN = 0; stepIsoSq = 0.0; stepIsoN = 0
+                            }
+                            emitProcessedChunk(isoPcm, isoPcm.size, vadInst, quietInst = null, gate = null, vadAutoStop = vadAutoStop, onAutoStop = onAutoStop)
+                        }
+                    } else {
+                        emitProcessedChunk(buf, n, vadInst, quietInst, gate, vadAutoStop, onAutoStop)
+                    }
+                }
+            }.also { it.start() }
+        } catch (t: Throwable) {
+            runCatching { rec.stop() }
+            cleanupStartFailure(rec)
+            throw t
+        }
+    }
+
+    private fun cleanupStartFailure(rec: AudioRecord? = null) {
+        synchronized(lifecycleLock) {
+            recording = false
+            record = null
+            worker = null
+        }
+        vadActive = false
+        if (rec != null) runCatching { rec.release() }
+        cleanupAudioPlatform()
+        voxLockStream?.let { runCatching { it.close() } }
+        voxLockStream = null
+        val sGate: SpeakerGateSession?
+        val mGate: SpeakerGateSession?
+        synchronized(pcmLock) {
+            sGate = speakerGateSession
+            speakerGateSession = null
+            mGate = micGate
+            micGate = null
+            pcmLen = 0
+            micPcmLen = 0
+            speechFlagLen = 0
+            micSpeechFlagLen = 0
+        }
+        sGate?.discard()
+        mGate?.discard()
+        micVad = null
+        vad = null
+        quietDetector = null
+        isolationWatch = null
+        micSound = null
     }
 
     private fun emitProcessedChunk(
@@ -544,31 +709,40 @@ class AudioRecorder(private val context: Context) {
             if (a > peak) peak = a
         }
         lastPeak = peak
-        synchronized(chunks) { chunks.add(buf.copyOf(n)) }
-        synchronized(pcmLock) {
-            var newSize = pcm.size
-            while (pcmLen + n > newSize) newSize *= 2
-            if (newSize != pcm.size) pcm = pcm.copyOf(newSize)
-            buf.copyInto(pcm, pcmLen, 0, n)
-            pcmLen += n
+        var capped = false
+        val appended = synchronized(pcmLock) {
+            val added = appendPcmLocked(buf, n)
+            if (pcmLen >= MAX_RECORD_SAMPLES) capped = true
+            added
         }
-        totalSamples += n
+        if (appended > 0) {
+            totalSamples += appended
+        }
+        if (capped) {
+            if (!autoStopFired) {
+                autoStopFired = true
+                Log.w("AudioRecorder", "reached max recording length (${MAX_RECORD_SAMPLES / SAMPLE_RATE}s); stopping")
+                onAutoStop?.let { cb -> mainHandler.post { cb() } }
+            }
+            recording = false
+            if (appended <= 0) return
+        }
 
         if (quietInst != null && !autoStopFired) {
-            if (quietInst.feedPcm(buf, n, totalSamples)) {
+            if (quietInst.feedPcm(buf, appended, totalSamples)) {
                 autoStopFired = true
                 onAutoStop?.let { cb -> mainHandler.post { cb() } }
             }
         }
         if (vadInst != null) {
             var off = 0
-            if (vadTailLen == 0 && n == SileroVad.CHUNK) {
+            if (vadTailLen == 0 && appended == SileroVad.CHUNK) {
                 val f = FloatArray(SileroVad.CHUNK) { buf[it] / 32768f }
                 val prob = try { vadInst.process(f) } catch (_: Exception) { 0f }
                 handleVadProb(prob, totalSamples, gate, vadAutoStop, onAutoStop)
             } else {
-                while (off < n) {
-                    val take = min(SileroVad.CHUNK - vadTailLen, n - off)
+                while (off < appended) {
+                    val take = min(SileroVad.CHUNK - vadTailLen, appended - off)
                     for (i in 0 until take) {
                         vadTail[vadTailLen + i] = buf[off + i] / 32768f
                     }
@@ -576,7 +750,7 @@ class AudioRecorder(private val context: Context) {
                     off += take
                     if (vadTailLen == SileroVad.CHUNK) {
                         vadTailLen = 0
-                        val chunkEnd = totalSamples - (n - off)
+                        val chunkEnd = totalSamples - (appended - off)
                         val prob = try { vadInst.process(vadTail) } catch (_: Exception) { 0f }
                         handleVadProb(prob, chunkEnd, gate, vadAutoStop, onAutoStop)
                     }
@@ -630,15 +804,27 @@ class AudioRecorder(private val context: Context) {
 
     /** Stop and return all captured samples (null if nothing usable was recorded). */
     fun stop(): ShortArray? {
-        if (!recording && record == null) return null
-        recording = false
-        try { worker?.join(500) } catch (_: InterruptedException) {}
-        worker = null
-        record?.let { r ->
-            try { r.stop() } catch (_: Exception) {}
-            r.release()
+        val r: AudioRecord?
+        val w: Thread?
+        synchronized(lifecycleLock) {
+            if (!recording && record == null && worker == null) return null
+            recording = false
+            r = record
+            record = null
+            w = worker
+            worker = null
         }
-        record = null
+        // 블로킹 rec.read()를 먼저 깨운 뒤 워커가 완전히 빠져나갈 때까지 기다려야 release()/vox.flush()와 경합하지 않는다.
+        if (r != null) {
+            try { r.stop() } catch (_: Exception) {}
+        }
+        if (w != null && w !== Thread.currentThread()) {
+            try { w.join(2000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        }
+        if (r != null) {
+            try { r.release() } catch (_: Exception) {}
+        }
+        cleanupAudioPlatform()
         // Why a whispered take did or did not end by itself, readable from a copied debug log.
         quietDetector?.let {
             Log.i("AudioRecorder", "quiet take: %.1fs ended=%s wait=%.1fs %s".format(
@@ -660,6 +846,7 @@ class AudioRecorder(private val context: Context) {
         // Was the microphone itself quiet, or did voice isolation take the voice out? Speaking
         // with a flat waveform and nothing recognized looks the same from outside (2026-11-23).
         if (micN > 0) {
+            lastClippedRatio = (micClipped.toDouble() / micN).toFloat()
             fun db(sq: Double, n: Long) = if (n == 0L) -99 else (10 * kotlin.math.log10(maxOf(sq / n, 1e-3) / (32768.0 * 32768.0))).toInt()
             fun peakDb(p: Int) = (20 * kotlin.math.log10(maxOf(p, 1) / 32768.0)).toInt()
             val isoNote = when {
@@ -667,7 +854,15 @@ class AudioRecorder(private val context: Context) {
                 switchedToMic -> " switched-to-mic (before switch: isolated rms=${db(isoSq, isoN)}dB peak=${peakDb(isoPeak)}dB, slowest ${voxMaxMs}ms), clock %.1fs".format((android.os.SystemClock.elapsedRealtime() - startedAtMs) / 1000.0)
                 else -> ""
             }
-            Log.i("AudioRecorder", "take level: %.1fs mic rms=%ddB peak=%ddB".format(micN / SAMPLE_RATE.toDouble(), db(micSq, micN), peakDb(micPeak)) + isoNote)
+            Log.i(
+                "AudioRecorder",
+                "take level: %.1fs mic rms=%ddB peak=%ddB clipped=%.1f%%".format(
+                    micN / SAMPLE_RATE.toDouble(),
+                    db(micSq, micN),
+                    peakDb(micPeak),
+                    lastClippedRatio * 100f,
+                ) + isoNote,
+            )
         }
 
         isolationWatch?.let {
@@ -679,20 +874,13 @@ class AudioRecorder(private val context: Context) {
             val flushed = runCatching { vox.flush() }.getOrDefault(FloatArray(0))
             if (flushed.isNotEmpty()) {
                 val tailPcm = floatsToPcm16(flushed)
-                synchronized(chunks) { chunks.add(tailPcm) }
-                synchronized(pcmLock) {
-                    var newSize = pcm.size
-                    while (pcmLen + tailPcm.size > newSize) newSize *= 2
-                    if (newSize != pcm.size) pcm = pcm.copyOf(newSize)
-                    tailPcm.copyInto(pcm, pcmLen)
-                    pcmLen += tailPcm.size
-                }
-                totalSamples += tailPcm.size
+                val appended = synchronized(pcmLock) { appendPcmLocked(tailPcm, tailPcm.size) }
+                totalSamples += appended
                 // 남은 tail에 대해서도 VAD 끝점 보정
                 vad?.let { vadInst ->
                     var off = 0
-                    while (off < tailPcm.size) {
-                        val take = min(SileroVad.CHUNK - vadTailLen, tailPcm.size - off)
+                    while (off < appended) {
+                        val take = min(SileroVad.CHUNK - vadTailLen, appended - off)
                         for (i in 0 until take) vadTail[vadTailLen + i] = tailPcm[off + i] / 32768f
                         vadTailLen += take
                         off += take
@@ -700,7 +888,7 @@ class AudioRecorder(private val context: Context) {
                             vadTailLen = 0
                             val prob = try { vadInst.process(vadTail) } catch (_: Exception) { 0f }
                             noteSpeechFlag(prob)
-                            val chunkEnd = totalSamples - (tailPcm.size - off)
+                            val chunkEnd = totalSamples - (appended - off)
                             speakerGateSession?.onVadFrame(prob, chunkEnd)
                             // Only a take that trims by auto-stop: with it off, speech first
                             // seen here would trim the take down to this tail.
@@ -720,13 +908,17 @@ class AudioRecorder(private val context: Context) {
             }
         }
 
-        val all = synchronized(chunks) { chunks.toList() }
-        chunks.clear()
-        val total = all.sumOf { it.size }
-        val gate = speakerGateSession
-        speakerGateSession = null
-        val mGate = micGate
-        micGate = null
+        val full: ShortArray
+        val gate: SpeakerGateSession?
+        val mGate: SpeakerGateSession?
+        synchronized(pcmLock) {
+            full = pcm.copyOf(pcmLen)
+            gate = speakerGateSession
+            speakerGateSession = null
+            mGate = micGate
+            micGate = null
+        }
+        val total = full.size
 
         // 녹음 중 원음 전환이 안 일어났더라도 종료 시점에 목소리를 잃은 것으로 판정되면 원음+게이트로 폴백한다.
         if (!switchedToMic && isolationWatch?.lostVoice() == true) {
@@ -746,9 +938,6 @@ class AudioRecorder(private val context: Context) {
             mGate?.discard()
             return null // < ~0.25s: nothing meaningful
         }
-        val full = ShortArray(total)
-        var off = 0
-        for (c in all) { c.copyInto(full, off); off += c.size }
 
         if (rawCaptureOnlyMode) {
             gate?.discard()
@@ -760,6 +949,7 @@ class AudioRecorder(private val context: Context) {
         // 내 목소리만 정상 통과 시: VoxLock이 이미 1차 분리했으므로 원음 mGate로는 타인 독립 세그먼트만
         // 2차 차단하고(trimTails=false), 확인된 본인 세그먼트 앞뒤를 원음 CAM++로 자르지 않는다.
         val activeGate = gate ?: mGate
+        if (gate != null) mGate?.discard()
         if (activeGate != null) return gated(activeGate, full, updateStreamingPcm = true, trimTails = gate != null)
 
         // VAD trim: keep just the speech region (with a little padding) — avoids
@@ -803,24 +993,218 @@ class AudioRecorder(private val context: Context) {
     }
 
     fun cancel() {
-        recording = false
-        try { worker?.join(500) } catch (_: InterruptedException) {}
-        worker = null
-        record?.let { r ->
-            try { r.stop() } catch (_: Exception) {}
-            r.release()
+        val r: AudioRecord?
+        val w: Thread?
+        synchronized(lifecycleLock) {
+            recording = false
+            r = record
+            record = null
+            w = worker
+            worker = null
         }
-        record = null
-        voxLockStream?.close()
+        if (r != null) {
+            try { r.stop() } catch (_: Exception) {}
+        }
+        if (w != null && w !== Thread.currentThread()) {
+            try { w.join(2000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        }
+        if (r != null) {
+            try { r.release() } catch (_: Exception) {}
+        }
+        cleanupAudioPlatform()
+        voxLockStream?.let { runCatching { it.close() } }
         voxLockStream = null
-        speakerGateSession?.discard()
-        speakerGateSession = null
-        micGate?.discard()
-        micGate = null
-        synchronized(chunks) { chunks.clear() }
+        val gate: SpeakerGateSession?
+        val mGate: SpeakerGateSession?
+        synchronized(pcmLock) {
+            gate = speakerGateSession
+            speakerGateSession = null
+            mGate = micGate
+            micGate = null
+            pcmLen = 0
+            micPcmLen = 0
+            speechFlagLen = 0
+            micSpeechFlagLen = 0
+        }
+        gate?.discard()
+        mGate?.discard()
     }
 
     private fun floatsToPcm16(floats: FloatArray): ShortArray = ShortArray(floats.size) { i ->
         (floats[i].coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
+    }
+
+    /** API 29+ AudioRecordingCallback을 등록해 현재 세션의 무음화(타 앱 마이크 점유)를 실시간 감시한다. */
+    private fun registerSilenceCallback(
+        am: AudioManager?,
+        sessionId: Int,
+        onSilenced: (() -> Unit)?,
+    ) {
+        if (am == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val cb = object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+                if (configs == null) return
+                checkSilencedConfigs(configs, sessionId, onSilenced)
+            }
+        }
+        synchronized(platformLock) {
+            recordingCallback = cb
+        }
+        runCatching { am.registerAudioRecordingCallback(cb, mainHandler) }.onFailure {
+            synchronized(platformLock) { if (recordingCallback === cb) recordingCallback = null }
+            Log.d("AudioRecorder", "registerAudioRecordingCallback failed: ${it.message}")
+        }
+    }
+
+    private fun checkSilencedConfigs(
+        configs: List<AudioRecordingConfiguration>,
+        sessionId: Int,
+        onSilenced: (() -> Unit)?,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (activeSessionId != sessionId) return
+        val silenced = configs.any { it.clientAudioSessionId == sessionId && it.isClientSilenced }
+        if (!silenced) return
+        isClientSilenced = true
+        if (!silencedCallbackFired) {
+            silencedCallbackFired = true
+            Log.w("AudioRecorder", "audio capture silenced by another app (session=$sessionId)")
+            onSilenced?.let { cb ->
+                mainHandler.post {
+                    if (activeSessionId == sessionId) cb()
+                }
+            }
+        }
+    }
+
+    /** 설정된 [audioFocusMode]에 따라 녹음 중 타 앱 미디어 덕킹/일시정지용 오디오 포커스를 요청한다. */
+    private fun requestAudioFocus(am: AudioManager?, audioFocusMode: String) {
+        if (am == null) return
+        val gain = when (audioFocusMode) {
+            AUDIO_FOCUS_PAUSE -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+            AUDIO_FOCUS_DUCK -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            else -> return
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(gain)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener(legacyFocusListener, mainHandler)
+                    .build()
+                val res = am.requestAudioFocus(req)
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED || res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+                    synchronized(platformLock) { audioFocusRequest = req }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val res = am.requestAudioFocus(legacyFocusListener, AudioManager.STREAM_MUSIC, gain)
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    synchronized(platformLock) { legacyAudioFocusHeld = true }
+                }
+            }
+        }.onFailure {
+            Log.d("AudioRecorder", "requestAudioFocus($audioFocusMode) failed: ${it.message}")
+        }
+    }
+
+    /** 블루투스(BLE/SCO)·USB·유선 헤드셋 입력 장치가 있으면 우선 라우팅한다. */
+    private fun applyExternalMicPreference(am: AudioManager?, rec: AudioRecord) {
+        if (am == null) return
+        val ext = findPreferredExternalInput(am) ?: return
+        val isBluetooth = ext.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ext.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        if (isBluetooth && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                val commTarget = am.availableCommunicationDevices.firstOrNull {
+                    it.type == ext.type && (ext.address.isEmpty() || it.address == ext.address)
+                } ?: am.availableCommunicationDevices.firstOrNull { it.type == ext.type }
+                if (commTarget != null && am.setCommunicationDevice(commTarget)) {
+                    synchronized(platformLock) { communicationDeviceSet = true }
+                }
+            }.onFailure {
+                Log.d("AudioRecorder", "setCommunicationDevice failed: ${it.message}")
+            }
+        }
+        runCatching { rec.setPreferredDevice(ext) }.onFailure {
+            Log.d("AudioRecorder", "setPreferredDevice failed: ${it.message}")
+        }
+    }
+
+    private fun findPreferredExternalInput(am: AudioManager): AudioDeviceInfo? {
+        val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull() ?: return null
+        val priority = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+            add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                add(AudioDeviceInfo.TYPE_USB_HEADSET)
+            }
+            add(AudioDeviceInfo.TYPE_USB_DEVICE)
+            add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
+        }
+        for (type in priority) {
+            val match = inputs.firstOrNull { it.type == type }
+            if (match != null) return match
+        }
+        return null
+    }
+
+    private fun formatDevice(dev: AudioDeviceInfo?): String {
+        if (dev == null) return "unknown"
+        val typeName = when (dev.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin_mic"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired_headset"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bt_sco"
+            AudioDeviceInfo.TYPE_USB_DEVICE -> "usb_device"
+            AudioDeviceInfo.TYPE_USB_HEADSET -> "usb_headset"
+            AudioDeviceInfo.TYPE_TELEPHONY -> "telephony"
+            AudioDeviceInfo.TYPE_LINE_ANALOG -> "line_analog"
+            AudioDeviceInfo.TYPE_LINE_DIGITAL -> "line_digital"
+            else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                "ble_headset"
+            } else {
+                "type_${dev.type}"
+            }
+        }
+        val name = dev.productName?.toString()?.trim().orEmpty()
+        return if (name.isNotEmpty()) "$typeName($name)" else typeName
+    }
+
+    /** 녹음 종료·취소·실패 시 무음화 콜백, 오디오 포커스, 블루투스 통신 장치를 일괄 정리한다. */
+    private fun cleanupAudioPlatform() {
+        val cb: AudioManager.AudioRecordingCallback?
+        val focusReq: Any?
+        val hadLegacyFocus: Boolean
+        val hadCommDevice: Boolean
+        synchronized(platformLock) {
+            activeSessionId = 0
+            cb = recordingCallback
+            recordingCallback = null
+            focusReq = audioFocusRequest
+            audioFocusRequest = null
+            hadLegacyFocus = legacyAudioFocusHeld
+            legacyAudioFocusHeld = false
+            hadCommDevice = communicationDeviceSet
+            communicationDeviceSet = false
+        }
+        val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (cb != null) {
+            runCatching { am.unregisterAudioRecordingCallback(cb) }
+        }
+        if (focusReq != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { am.abandonAudioFocusRequest(focusReq as AudioFocusRequest) }
+        }
+        if (hadLegacyFocus) {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(legacyFocusListener) }
+        }
+        if (hadCommDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { am.clearCommunicationDevice() }
+        }
     }
 }

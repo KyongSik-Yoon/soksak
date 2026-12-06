@@ -18,13 +18,19 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Divider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -70,13 +76,47 @@ class CompareActivity : ComponentActivity() {
     private fun Screen() {
         val scope = rememberCoroutineScope()
         var recordings by remember { mutableStateOf<List<PendingRecording>>(emptyList()) }
+        var npuDiagnostics by remember { mutableStateOf(false) }
         var selected by remember { mutableStateOf<PendingRecording?>(null) }
         val rows = remember { mutableStateListOf<ModelRun>() }
         var running by remember { mutableStateOf<String?>(null) }
         var job by remember { mutableStateOf<Job?>(null) }
+        var playingId by remember { mutableStateOf<String?>(null) }
+        var stopPlayback by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+        fun stopAudio() {
+            stopPlayback?.invoke()
+            stopPlayback = null
+            playingId = null
+        }
+
+        fun togglePlay(recId: String) {
+            if (playingId == recId) {
+                stopAudio()
+            } else {
+                stopAudio()
+                playingId = recId
+                stopPlayback = PendingAudio.playWav(applicationContext, recId) {
+                    scope.launch(Dispatchers.Main) {
+                        if (playingId == recId) {
+                            playingId = null
+                            stopPlayback = null
+                        }
+                    }
+                }
+            }
+        }
+
+        DisposableEffect(Unit) {
+            onDispose { stopAudio() }
+        }
 
         LaunchedEffect(Unit) {
-            recordings = withContext(Dispatchers.IO) { PendingAudio.all(applicationContext).take(20) }
+            val (recs, diag) = withContext(Dispatchers.IO) {
+                PendingAudio.all(applicationContext).take(20) to SettingsRepository(applicationContext).get().npuDiagnostics
+            }
+            recordings = recs
+            npuDiagnostics = diag
         }
 
         fun compare(rec: PendingRecording) {
@@ -87,15 +127,16 @@ class CompareActivity : ComponentActivity() {
                 val ctx = applicationContext
                 val samples = withContext(Dispatchers.IO) { PendingAudio.samples(ctx, rec.id) }
                 if (samples == null) {
-                    rows.add(ModelRun("", "Recording", null, null, "This recording is no longer on the device."))
+                    rows.add(ModelRun("", tr("Recording"), null, null, tr("This recording is no longer on the device.")))
                     return@launch
                 }
-                val base = SettingsRepository(ctx).get()
+                // 저장된 quietMode 메타데이터를 우선 반영해 원래 녹음 조건 그대로 모델별 비교를 수행한다.
+                val base = SettingsRepository(ctx).get().copy(quietMode = rec.quietMode)
                 val vocab = VocabRepository(ctx).get()
-                val bias = if (vocab.isEmpty()) null else VocabCorrector.biasPrompt(vocab)
+                val bias = if (vocab.isEmpty()) null else VocabCorrector.biasPrompt(vocab, packageName = rec.appPackage.ifBlank { null })
                 val floats = WavIo.toFloats(samples)
                 val models = WhisperModelManager.MODELS.filter { WhisperModelManager.isReady(ctx, it.id) }
-                if (models.isEmpty()) rows.add(ModelRun("", "Models", null, null, "No on-device model is downloaded."))
+                if (models.isEmpty()) rows.add(ModelRun("", tr("Models"), null, null, tr("No on-device model is downloaded.")))
                 for (m in models) {
                     running = m.label
                     val t0 = System.nanoTime()
@@ -121,7 +162,6 @@ class CompareActivity : ComponentActivity() {
                 val ctx = applicationContext
                 val base = SettingsRepository(ctx).get()
                 val vocab = VocabRepository(ctx).get()
-                val bias = if (vocab.isEmpty()) null else VocabCorrector.biasPrompt(vocab)
                 val recs = recordings.sortedBy { it.timestamp }
                 val models = WhisperModelManager.MODELS.filter { WhisperModelManager.isReady(ctx, it.id) }
                 android.util.Log.i(BENCH_TAG, "start recordings=${recs.size} models=${models.joinToString(",") { it.id }} quiet=${base.quietMode}")
@@ -169,20 +209,26 @@ class CompareActivity : ComponentActivity() {
                         "fire=${if (fireAt < 0) "never" else "%.1f".format(fireAt / sr.toDouble())} max/floor/speech per 0.5s:$series")
                 }
                 for (m in models) {
-                    running = "${m.label} (load)"
+                    running = trf("%s (loading)", m.label)
                     runCatching { OnDeviceStt.warm(ctx, m.id) }
                     recs.forEachIndexed { i, rec ->
                         running = "${m.label} ${i + 1}/${recs.size}"
                         val samples = withContext(Dispatchers.IO) { PendingAudio.samples(ctx, rec.id) } ?: return@forEachIndexed
+                        val bias = if (vocab.isEmpty()) null else VocabCorrector.biasPrompt(vocab, packageName = rec.appPackage.ifBlank { null })
                         val t0 = System.nanoTime()
                         val line = try {
-                            val raw = OnDeviceStt.transcribe(ctx, base.copy(sttModel = m.id), WavIo.toFloats(samples), bias)
+                            val raw = OnDeviceStt.transcribe(
+                                ctx,
+                                base.copy(sttModel = m.id, quietMode = rec.quietMode),
+                                WavIo.toFloats(samples),
+                                bias,
+                            )
                             val text = if (vocab.isEmpty()) raw else VocabCorrector.correct(raw, vocab)
                             "ms=${(System.nanoTime() - t0) / 1_000_000} text=${text.replace('\n', ' ')}"
                         } catch (e: Exception) {
                             "error=${e.message ?: e}"
                         }
-                        android.util.Log.i(BENCH_TAG, "model=${m.id} n=${i + 1} rec=${rec.id} sec=${samples.size / 16000.0} $line")
+                        android.util.Log.i(BENCH_TAG, "model=${m.id} n=${i + 1} rec=${rec.id} quiet=${rec.quietMode} sec=${samples.size / 16000.0} $line")
                     }
                 }
                 android.util.Log.i(BENCH_TAG, "done")
@@ -194,42 +240,59 @@ class CompareActivity : ComponentActivity() {
             Modifier.fillMaxSize().systemBarsPadding().padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Compare models", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text(tr("Compare models"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             val sel = selected
             if (sel == null) {
                 Text(
-                    "Pick a recent dictation. It is re-run on every downloaded model with your current " +
-                        "language, dictionary and style example.",
+                    tr("Pick a recent dictation. It is re-run on every downloaded model with your current language, dictionary and style example."),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (recordings.isNotEmpty()) {
+                if (npuDiagnostics && recordings.isNotEmpty()) {
                     val r = running
                     if (r == null) {
-                        TextButton(onClick = { runAll() }) { Text("Run all on every model (to log)") }
+                        TextButton(onClick = { runAll() }) { Text(tr("Run all on every model (to log)")) }
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Text("Running $r…", style = MaterialTheme.typography.bodyMedium)
+                            Text(trf("Running %s…", r), style = MaterialTheme.typography.bodyMedium)
                         }
                     }
                 }
                 if (recordings.isEmpty()) {
-                    Text("No saved recordings yet. Dictate something first (with history on).",
-                        style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        tr("No saved recordings yet. Dictate something first (with history on)."),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(recordings, key = { it.id }) { r -> RecordingItem(r) { compare(r) } }
+                    items(recordings, key = { it.id }) { r ->
+                        RecordingItem(
+                            r = r,
+                            playing = playingId == r.id,
+                            onPlayToggle = { togglePlay(r.id) },
+                            onClick = { compare(r) },
+                        )
+                    }
                 }
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "${fmt(sel.timestamp)} · ${sel.durationSec}s · ${sel.appLabel}",
+                        recordingMeta(sel),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = { job?.cancel(); running = null; selected = null; rows.clear() }) { Text("Back") }
+                    IconButton(onClick = { togglePlay(sel.id) }) {
+                        Icon(
+                            if (playingId == sel.id) Icons.Default.Stop else Icons.Default.PlayArrow,
+                            contentDescription = if (playingId == sel.id) tr("Stop") else tr("Play"),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    TextButton(onClick = { stopAudio(); job?.cancel(); running = null; selected = null; rows.clear() }) {
+                        Text(tr("Back"))
+                    }
                 }
                 Divider()
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -238,7 +301,7 @@ class CompareActivity : ComponentActivity() {
                         item {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                                Text("Running $label…", style = MaterialTheme.typography.bodyMedium)
+                                Text(trf("Running %s…", label), style = MaterialTheme.typography.bodyMedium)
                             }
                         }
                     }
@@ -247,17 +310,48 @@ class CompareActivity : ComponentActivity() {
         }
     }
 
+    private fun recordingMeta(r: PendingRecording): String = buildList {
+        add(fmt(r.timestamp))
+        add(trf("%ss", r.durationSec))
+        add(r.appLabel.ifBlank { tr("Dictation") })
+        if (r.quietMode) add(tr("Quiet mode"))
+        if (r.voiceIsolation) add(tr("Isolate my voice"))
+    }.joinToString(" · ")
+
     @Composable
-    private fun RecordingItem(r: PendingRecording, onClick: () -> Unit) {
-        Column(
+    private fun RecordingItem(
+        r: PendingRecording,
+        playing: Boolean,
+        onPlayToggle: () -> Unit,
+        onClick: () -> Unit,
+    ) {
+        Row(
             Modifier.fillMaxWidth()
                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
                 .clickable(onClick = onClick)
-                .padding(12.dp),
+                .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("${fmt(r.timestamp)} · ${r.durationSec}s · ${r.appLabel}",
-                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(r.result?.ifBlank { null } ?: "(not transcribed)", style = MaterialTheme.typography.bodyMedium, maxLines = 2)
+            Column(Modifier.weight(1f)) {
+                Text(
+                    recordingMeta(r),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    r.result?.ifBlank { null } ?: tr("(not transcribed)"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2,
+                )
+            }
+            IconButton(onClick = onPlayToggle) {
+                Icon(
+                    if (playing) Icons.Default.Stop else Icons.Default.PlayArrow,
+                    contentDescription = if (playing) tr("Stop") else tr("Play"),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
         }
     }
 
@@ -270,13 +364,13 @@ class CompareActivity : ComponentActivity() {
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                r.label + (r.ms?.let { " · ${"%.1f".format(it / 1000.0)}s" } ?: ""),
+                r.label + (r.ms?.let { " · ${trf("%ss", "%.1f".format(it / 1000.0))}" } ?: ""),
                 style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
             )
             if (r.error != null) {
                 Text(r.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             } else {
-                SelectionContainer { Text(r.text.orEmpty().ifBlank { "(empty)" }, style = MaterialTheme.typography.bodyLarge) }
+                SelectionContainer { Text(r.text.orEmpty().ifBlank { tr("(empty)") }, style = MaterialTheme.typography.bodyLarge) }
             }
         }
     }

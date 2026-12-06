@@ -41,13 +41,13 @@
 ## 빌드·배포 흐름 (폰에 올리는 빌드는 CI가 만든다)
 로컬 확인: SDK는 `~/Android/Sdk`(`android/local.properties`, gitignore), JDK 25(CI와 동일, 컴파일 대상은 Java 17) → `cd android && ./gradlew :app:assembleRelease :app:testReleaseUnitTest`.
 로컬 APK에는 sherpa JNI가 없어(CI `sherpa-qnn` 잡 산출물) NPU 모델은 동작하지 않는다.
-1. `main`에 push(`*.md`, `.claude/**`, `scripts/**`, `docs/**`, `daemon/**`만 바뀐 경우 제외) → `.github/workflows/ci.yml`의 "Android build & unit tests"가 `:app:assembleRelease :app:testReleaseUnitTest` 실행 (~4.5분).
-2. 성공하면 Release `build-<run_number>`에 `soksak-dev-<run>.apk`를 올리고 최근 5개만 남긴다.
+1. `main`에 push(`*.md`, `.claude/**`, `scripts/**`, `docs/**`, `daemon/**`, 벤치·모델 워크플로만 바뀐 경우 제외) → `.github/workflows/ci.yml`(`concurrency` 그룹 `android-ci-<ref>`로 릴리스 순서 직렬화)의 "Android build & unit tests"가 `scripts/check-harness-refs.sh` 검증 후 `:app:assembleRelease :app:packageCodePatch :app:testReleaseUnitTest` 실행 (~4.5분).
+2. 성공하면 Release `build-<run_number>`에 `soksak-dev-<run>.apk`, `soksak-patch-<run>.json`, `soksak-patch-<run>.dex.gz`를 올리고 최근 5개만 남긴다.
    versionCode = `1000 + run`, versionName = `1.6.0-dev.<run>` (`android/app/build.gradle.kts`).
   설정 화면에는 `1.6.0 · build N`으로 보인다. `1.6.0`은 원본 기반 버전 그대로 두기로 결정(2026-11-08) — 바꾸지 않는다.
 3. 폰의 앱이 Home에 돌아올 때 새 빌드를 감지해 업데이트 창과 배너를 띄운다 (`UpdatePrompt.kt`, `AppUpdater.kt`).
-- 의존성: `settings.gradle.kts`가 Google의 Maven Central 미러를 Central보다 먼저 쓴다. Central은 Kotlin 컴파일러 jar를 GitHub
-  릴리스 다운로드로 넘기는데, 그게 504를 내던 2026-11-08 저녁 내내 CI가 실패했다. sherpa AAR도 `gh release download`(토큰)로 받는다.
+- 의존성: `settings.gradle.kts`가 Google의 Maven Central 미러를 Central보다 먼저 쓰고, 미사용 `flatDir`은 제거했다. Central은 Kotlin 컴파일러 jar를 GitHub
+  릴리스 다운로드로 넘기는데, 그게 504를 내던 2026-11-08 저녁 내내 CI가 실패했다. sherpa는 AAR을 쓰지 않고 CI `sherpa-qnn` 잡이 컴파일용 QNN 헤더(`qnn-include`)만 `gh release download`(토큰)로 받아 JNI를 빌드한다.
 - 상태 확인: `scripts/ci-wait.sh` (커밋 SHA의 CI를 기다려 결과·APK 링크·실패 로그 출력).
 - 서명: 저장소 밖의 고정 키(사용자 PC `~/.config/soksak-signing/`, alias `soksak`, 비밀번호 파일 포함 — 잃으면 다시 재설치)로 서명 → 덮어 설치 가능.
   CI는 Secret `SOKSAK_KEYSTORE_BASE64`·`SOKSAK_KEYSTORE_PASSWORD`를 풀어 `SOKSAK_KEYSTORE_FILE`/`_PASSWORD`로 넘기고, main push에 Secret이 없으면 실패한다.
@@ -65,7 +65,8 @@
   SenseVoice fp32 7.3%/0.17(→ 제거), Moonshine tiny 7.7%/0.13. 낭독체라 개발 용어 섞인 발화는 반영 못 함. 속도 비율만 폰에 옮겨진다. `engine` 필드(`SpeechEngine`)로 런타임을 나눈다(`OnDeviceStt`가 분기).
 - sherpa 모델(`LocalSherpaStt.kt`): NPU용 tar.bz2 번들을 이 저장소 Release에서 받아 `models/<bundle>/`에 필요한 파일만 풀고
   압축본은 지운다(commons-compress). sherpa는 AAR을 쓰지 않는다(2026-11-09): Kotlin API를 `android/app/src/main/java/com/k2fsa/sherpa/onnx`에 vendoring(sherpa@347ec76),
-  JNI .so는 CI `sherpa-qnn` 잡이 같은 커밋으로 빌드해 `app/src/main/jniLibs/arm64-v8a`(gitignore)에 넣는다. 둘의 커밋이 다르면 JNI가 필드를 못 찾는다.- ACFT 모델(`acft = true`)은 audio_ctx 하한 128로 클립 길이에 맞춰 돌린다 (일반 모델은 768). `jni.c`의 `audio_ctx_floor`.
+  JNI .so는 CI `sherpa-qnn` 잡이 같은 커밋으로 빌드해 `app/src/main/jniLibs/arm64-v8a`(gitignore)에 넣는다. 둘의 커밋이 다르면 JNI가 필드를 못 찾는다.
+- ACFT 모델(`acft = true`)은 audio_ctx 하한 128로 클립 길이에 맞춰 돌린다 (일반 모델은 768). `jni.c`의 `audio_ctx_floor`.
   일반 Whisper를 짧은 audio_ctx로 돌리면 반복·붕괴한다 — 하한을 낮추지 말 것.
 - Turbo는 공개 ggml이 없어 `.github/workflows/convert-model.yml`(workflow_dispatch)로 HF safetensors → ggml → 양자화 후
   이 저장소 Release(`model-*`, pre-release)에 올린다. 앱이 받는다(`releaseTag` 필드, 공개라 토큰 불필요).
@@ -80,6 +81,8 @@
   `OfflineRecognizer.prependAdspLibraryPath(nativeLibraryDir)`가 없으면 HTP 오류 1008. 매니페스트 `<uses-native-library libcdsprpc.so>`가
   없으면 deviceCreate 14001 → sherpa QNN 코드가 **프로세스를 exit**한다(build-66에서 버블 warm 때문에 실행할 때마다 꺼짐).
   `NpuLoadGuard`: 모델 폴더의 `.npu-loading` 표식이 다음 로드 때 남아 있으면 그 빌드에서는 NPU 모델 로드를 거부(재다운로드나 새 빌드로 해제).
+  NPU 전사 중 런타임 예외나 `NpuLoadGuard` 차단이 발생하면 설치된 CPU 모델로 자동 1회 폴백(`OnDeviceStt.transcribeWithNpuFallback`, 취소·OOM 제외)하며, `LocalSherpaStt.echoRetry`도 가용 CPU 모델에 `biasPrompt`를 전달해 재시도한다.
+- 상주 모델 메모리 관리(`OnDeviceStt.trimMemory`, `BubbleService.onTrimMemory`, `VoiceLockManager.trimMemory`): 엔진 전환(CPU↔NPU) 시 비활성 엔진 메모리를 먼저 반납하고, 10분 유휴 시 자동 언로드(`IDLE_UNLOAD_MS`)하며 시스템 메모리 압박(`onTrimMemory`) 시 유휴 모델을 해제한다.
 - Small ACFT (NPU)(`small-acft-npu`)는 2026-11-11 제거했다: 실제 속삭임에서 CPU판·Medium NPU보다 낮고(38.9% vs 35.1/35.5%), 단어장 프롬프트를 못 받고, 남는 장점인 속도(문장당 0.7초)는 "말하는 동안 변환" 때문에 체감이 작다. NPU는 Medium, 작은 모델은 CPU판으로 정리. `RETIRED_DIRS`가 폰의 번들을 지운다.
   그 변환 경로는 남겨 일반화했다: `scripts/npu_acft_export.py <sherpa export_onnx.py> <HF 저장소> <OpenAI 크기>`가 `whisper.load_model`을 파인튜닝 가중치로 바꿔 sherpa 방식 ONNX를 내고(HF 출력과 logit 일치 확인), `scripts/npu_compile.sh`가 QAIRT 이미지에서 `$SOC`(기본 SM8850) 칩용으로 컴파일한다. 파인튜닝한 가중치를 NPU에 올릴 때 이 경로를 쓴다.
 - **Large v3 Turbo (NPU)**(`turbo-acft-npu`, 배지 TN, 2026-11-11): CPU판과 같은 Turbo ACFT 가중치를 `.github/workflows/npu-turbo.yml`이 위 경로로 SM8850 바이너리(인코더 1.35GB + 디코더 0.45GB, 받는 파일 1.59GB)로 만든다. Release `model-qnn-whisper-turbo-acft-sm8850`. sherpa는 Medium 위로 QNN 빌드를 내지 않아 두 가지를 직접 맞췄다: ① float32 인코더는 모델 라이브러리가 2GB를 넘어 x86-64 링크가 깨짐(relocation truncated) → 변환기에 `--float_bitwidth 16`(`CONVERT_ARGS`). ② large-v3 계열은 언어가 하나 늘어 transcribe·notimestamps 토큰이 한 칸 뒤(50360/50364)인데 sherpa QNN 런타임은 v2 번호 고정이고 `turbo` 접두어를 모르면 프로세스를 exit → 패치의 `HasV3Vocabulary`. 멜 128채널. 문장부호 힌트는 Medium과 같은 글에 시작 토큰만 50362(`TURBO_KO_HINT`, 2026-11-11 — 힌트 없이는 긴 문장에 부호가 거의 없었다. 같은 녹음 17개 재측정(build-125): 부호 14→26개, 빠진 문장·반복 없음, 시간 +13%; 1.2초짜리 소음 같은 녹음 하나는 "고고고"→빈 결과). NPU라 audio context 30초 고정이므로 ACFT 이점은 없다. 사용자 폰 확인(build-122, 2026-11-11): 한 번에 동작, Medium (NPU)보다 빠르고 인식률도 좋다는 체감. Run all(build-124, 최근 녹음 20개·102초, 로드 제외, 정답 전사 없음): 문장당 Turbo NPU 0.95초 / Small ACFT CPU 1.39초 / Medium NPU 2.18초. 눈으로 본 차이: Turbo NPU는 긴 문장에 문장부호가 거의 없고(힌트 없음) 용어 표기는 가장 낫다(인식률, Small NPU, ACFT); 언어가 한국어로 고정돼 있어도 실제 영어 발화("Hi, nice to meet you.")를 영어 그대로 냈다(Small ACFT·Medium은 한국어로 옮겨 씀); 18초 녹음의 끝 문장은 NPU 둘 다 틀리고 CPU만 맞음. `MODELS`의 맨 끝(폴백 `OnDeviceStt.pick`이 고르는 가장 강한 모델).
@@ -93,20 +96,20 @@
 - 결론: 이 앱의 Whisper는 GPU를 쓰지 않는다. 속도는 모델 선택과 NPU로 해결한다.
 
 ## 인식 품질 관련 장치
-- 비영어 디코딩: beam 5 + 자연 분할 (`LocalWhisperStt.kt`).
-- 프롬프트 = 단어장(한국어면 `용어:` 접두) + 사용자 "Style example" 문장 (`buildPrompt`, `localizeGlossary`). 단어장 상한 320자.
-- 단어장 별칭: 한글 별칭에 조사/하다 어미가 붙어도 교체하고 어미는 보존 (`textproc/VocabCorrector.kt`의 `particleHit`).
-  한글에는 Soundex 가산점을 주지 않는다.
+- 비영어 디코딩: beam 5 + 자연 분할 (`LocalWhisperStt.kt`, `previousText` 전달로 조각 연속성 보강).
+- 프롬프트 = 단어장(한국어면 `용어:` 접두, `textproc/AppContext.kt`로 현재 앱 맥락에 맞게 320자 우선순위 정렬) + 사용자 "Style example" 문장 (`buildPrompt`, `localizeGlossary`).
+- 단어장 별칭·자동 학습: `textproc/VocabCorrector.kt`가 특수문자·기호(`Next.js`, `C++`, `CI/CD`, `whisper.cpp`)와 한영 혼합, 한글 자모 분해(NFD) 근사 매칭, 조사/하다 어미 보존(`particleHit`)을 처리한다(한글에는 Soundex 가산점 없음). `VocabRepository.learnFromEdit`은 Myers/LCS 단어 diff와 한국어 조사 접미사 분리로 수정 내용을 자동 학습하고, 버블 메뉴 "방금 말 고치기"(`FixDictationActivity.kt`) 및 홈 인라인 편집에서도 바로 학습 피드백을 준다.
 - 환각 거르기(`textproc/HallucinationFilter.kt`, 모든 Whisper 결과): 거의 빈 클립에서 Whisper가 프롬프트(Style example·단어장)
-  끝을 그대로 내거나 "이 시각 세계였습니다" 같은 방송 상투구를 낸다 → 프롬프트 조각(6자 이상)이면 버리고 상투구 문장은 지운다.
-- 반복 붕괴(`textproc/RepetitionLoop.kt`, NPU만, 2026-11-22): sherpa QNN 디코더는 탐욕 디코드라 한 번 반복에 빠지면 토큰 한도까지 같은 말을 쓰고 뒤 문장을 잃는다(Turbo NPU "이제, 이제, …"). 창의 글이 반복으로 **끝나면**(단어·구 5번 이상 — 문장 중간의 반복은 실제 말일 수 있어 안 건드림) 그 창을 둘로 나눠 다시 디코드하고(`LocalSherpaStt.transcribe`), 남은 반복은 한 번만 남기고 자른다. CPU(whisper.cpp)는 자체 폴백이 있어 적용 안 함.
-- 모델 비교: 설정 목록의 Compare models (`CompareActivity.kt`), 저장된 녹음(`PendingAudio`)을 모든 모델로 재실행.
+  끝을 그대로 내거나 "이 시각 세계였습니다" 같은 방송 상투구를 낸다 → 문장 단위 에코 검사 포함해 프롬프트 조각(6자 이상)이면 버리고 상투구 문장은 지운다.
+- 반복 붕괴(`textproc/RepetitionLoop.kt`, NPU만, 2026-11-22): sherpa QNN 디코더는 탐욕 디코드라 한 번 반복에 빠지면 토큰 한도까지 같은 말을 쓰고 뒤 문장을 잃는다(Turbo NPU "이제, 이제, …"). 창의 글이 반복으로 **끝나면**(단어·구 5번 이상 및 다단어 절단 루프 탐지 — 문장 중간의 반복은 실제 말일 수 있어 안 건드림) 그 창을 둘로 나눠 다시 디코드하고(`LocalSherpaStt.transcribe`), 남은 반복은 한 번만 남기고 자른다. CPU(whisper.cpp)는 자체 폴백이 있어 적용 안 함.
+- 모델 비교·히스토리·미완료 녹음: `DictationHistory.kt`는 최대 500건 보관(`LazyColumn` 목록 + 검색·앱 필터·원탭 PC 재전송), `PendingAudio.kt`는 실패 사유·녹음 모드(`quietMode`/`voiceIsolation`) 메타데이터 기록 및 내장 WAV 재생·모델 지정 재시도를 지원하며, `CompareActivity.kt`는 원래 녹음 모드를 재현해 모든 모델로 재실행한다. JSONL/단어장은 원자적 쓰기(`tmp -> renameTo`)·손상 줄 복구·고아 WAV 정리로 보호한다.
 
 ## 녹음·입력 구조
 - 플로팅 버튼 서비스(`BubbleService.kt`)가 앱 UI가 보일 때 **microphone 타입 FGS**로 승격(`enterForeground`, `micReady`).
   이후 `HeadlessDictation.kt`가 액티비티 없이 녹음→변환→삽입 → 대상 앱이 포커스/키보드를 잃지 않는다.
+  상단 퀵 설정 타일(`BubbleTileService.kt`)로 버블을 원탭 켜고 끌 수 있고, 녹음·변환 중 아래 스와이프/X 드래그로 취소하거나 버블 메뉴에서 직전 입력을 되돌릴 수 있다(`LastDictation.kt` 기반 Undo).
   자동 중지 대기: 설정 "Auto-stop wait"(탭할 때마다 1.6/2.2/3/5초, `AUTO_STOP_CHOICES`, `AudioRecorder.start(hangoverSeconds)`).
-  재부팅 직후 등 `micReady=false`면 `RewriteActivity`(투명 시트)로 폴백. 0.7초간 마이크가 디지털 0이면 막힌 것으로 보고 폴백.
+  재부팅 직후 등 `micReady=false`면 `RewriteActivity`(투명 시트, `StreamingWhisper`·`TranscribeProgress` 통합)로 폴백. API 29+에서는 `AudioRecordingCallback.isClientSilenced`로 타 앱 마이크 점유("Mic busy")와 FGS 차단을 구분하며, 녹음 중 오디오 포커스(덕킹/일시정지)와 블루투스·외부 마이크 우선 라우팅 옵션도 지원한다. 0.7초간 마이크가 디지털 0이면 막힌 것으로 보고 폴백.
 - 받아쓰기 위젯(`DictateWidget.kt`, 1×1, `home_screen|keyguard`): 탭하면 `BubbleService`에 `ACTION_DICTATE`를 보내 버블 탭(`onTap`)과 같게 시작/중지.
   용도는 폰을 잠근 채 PC로 말 보내기라, 위젯으로 시작한 받아쓰기는 PC 전송 설정과 상관없이 `pc`(실패하면 폰 입력)로 보내고, 조용히 말하기 방식으로 녹음하되 모델은 버블이 지금 쓰는 모델(조용히 말하기가 꺼져 있으면 sttModel, 켜져 있으면 quietModel — 이미 로드된 모델이라 시작이 안 늦는다. 2026-11-11: 그전엔 항상 quietModel이라 다르면 로드를 기다렸고, 위젯 전용 모델 설정은 한 빌드 만에 뺐다)을 쓰고, 무음 2.2초면 끝낸다(`WIDGET_AUTO_STOP_S`; 전체 화면이 남은 대기를 원 둘레로 보여 줌 — `AudioRecorder.silenceProgress`)(`Settings.forWidgetTake`, 설정은 안 바꿈). 시트 폴백 경로에는 적용 안 됨.
   위젯 받아쓰기는 `LockDictationActivity`(잠금화면 위 전체 화면, showWhenLocked + 화면 켜 둠)가 상태를 보여 준다: 듣는 중/변환/결과(`DictationStatus` — `BubbleService`의 show*가 유일한 작성자),
@@ -128,8 +131,8 @@
 - 버블 축소: 8초 무활동이면 작아지고(`scheduleShrink`, `IDLE_SHRINK_MS`; 2026-11-13 3.5초에서 늘림 — 말할 내용을 생각하는 동안 작아졌다), 다른 앱에서 타이핑(text changed/selection/focus 접근성 이벤트,
   `noteTyping`)하거나 입력창에 다시 들어오면 커진다. WINDOW_CONTENT_CHANGED는 활동으로 치지 않는다(스트리밍 응답이 계속 발생시킴).
   버블이 항상 보이는 상태(`gateActive()` false — "Only on text fields" 끔, PC only, 접근성 꺼짐)에서는 작아지는 대신 같은 8초 뒤 가장자리로 미끄러져 들어가 탭(`BubbleView.State.TUCKED`; 보이는 탭 14×64dp `TUCKED_TAB_DP`, 터치 창 24dp `TUCKED_W_DP` — 12dp 창은 엄지로 자주 빗나갔다, 2026-11-18; 버블과 같은 재료 — 바탕색 채움·부드러운 그림자·옅은 실선 테두리·같은 불투명도(어두운 테마 80%/밝은 테마 72%), 손잡이 선만 모드와 상관없이 속삭 보라(2026-12-01 사용자: 보라로 꽉 채운 탭은 버블보다 튀었고, 보라 외곽선만 두른 판은 버블보다 싸 보였다); 번인 방지로 안쪽 경계·손잡이가 1분마다 0~2dp 좌우로 움직임(`BubbleView.tabGrowDp`, 그리기 폭만 바뀌고 창은 그대로 — 앱 위 탭·잠금화면 핸들 공통) — 처음엔 모델 배지 색이라 조용히 말하기 때 장밋빛이 다른 브랜드 색처럼 보였다(2026-11-19))만 남긴다(`tuck`/`untuck`, 2026-11-18 사용자 요청: 큰 버블이 앱 오른쪽 끝의 버튼을 가렸다). 축소는 2026-11-17에 뺐었다 — 키보드가 없으니 다시 커질 계기가 없고 작고 흐려서 찾기·누르기 어려웠다. 터치 창은 앱의 가장자리 여백(16dp)을 조금 넘는다. 숨은 탭을 가장자리를 따라 위아래로 끌면 꺼내지 않고 높이만 옮긴다(세로 우세 움직임만 — 안쪽으로 미는 건 One Hand Operation+ 몫, 2026-11-18 사용자 요청). 끌지 않고 떼면(탭·길게 모두) 버블이 미끄러져 나오기만 하고, 받아쓰기·메뉴·이동은 나온 버블에서 한다(숨은 상태에서 받아쓰기는 두 번 누름). 탭이 삼성 One Hand Operation+ 가장자리 영역 안이라 끌기는 그쪽이 가져가고 길게 누르기도 어려웠다 — 그 영역은 아무리 줄여도 탭보다 넓다(2026-11-18, 사용자; build-148은 탭=바로 받아쓰기·길게=메뉴, build-149는 길게=꺼내기만이었다). 시스템이 제스처를 가져가면(ACTION_CANCEL) 탭·위로 밀기·버리기로 치지 않는다. 키보드가 올라오면 숨은 탭이 저절로 버블로 나온다(`KeyboardEdge`, 2026-11-23 사용자 요청; 올라오는 순간 한 번만 — 키보드가 떠 있어도 8초 뒤 다시 숨고, 타이핑으로는 안 나온다: 계속 나와 있으면 오른쪽 끝 보내기 버튼을 가린다. 로그 `keyboard opened: tucked bubble out`, 태그 `BubbleService`). 받아쓰기가 시작되면 상태가 바뀌어 저절로 나오고, 받아쓰기 종료의 `showIdle`은 숨은 탭을 꺼내지 않는다. 메뉴가 열려 있으면 숨지 않는다.
-- **자동 엔터**(설정 "Auto Enter", 버블 메뉴 행, `autoEnterSeconds` 끔/1/2/3/5초, 기본 끔, 2026-11-16 사용자 아이디어): 폰 입력창에 넣은 뒤 버블이 초록 원 + ⏎ + 줄어드는 링(`BubbleView.State.ENTER_PENDING`)으로 세고, 끝나면 `OpenWisprAccessibilityService.pressEnter`가 같은 앱의 포커스된 입력창에 Enter를 누른다(`AutoEnter.kt`).
-  순서: `ACTION_IME_ENTER`(API 30+) → 0.45초 뒤 입력창을 다시 읽어 글이 남아 있으면 창 안에서 가장 가까운 보내기 버튼(라벨·리소스 ID, 음성·첨부 제외) 클릭(IME 동작이 줄바꿈을 넣었으면 되돌린 뒤) → 없으면 접근성 입력 연결(API 33+)로 editor action 또는 Enter 키(터미널). 못 보냈으면(줄바꿈만 들어가고 보내기 버튼을 못 찾은 경우 포함 — 줄바꿈은 그대로 둠) 버블 알약 "Not sent"(2026-11-24, 그전엔 조용히 idle로 돌아가 보낸 것과 구분이 안 됐다). 취소: 카운트다운 중 버블 터치(그 제스처는 삼킴), 그 앱에서 타이핑(삽입 직후 0.7초는 우리 이벤트라 무시), 다른 앱으로 전환, 새 받아쓰기. 위젯 받아쓰기·"PC only"의 폰 폴백에는 걸지 않는다(`Settings.autoEnterMs`). 보내기 버튼은 입력창 조상부터 가까운 순으로 찾고, 이름(설명·버튼 텍스트·hint·tooltip)에 send/전송이 있는 게 없으면 입력창 줄 끝의 **이름 없는** 버튼을 누른다(`AutoEnter.trailingButton`) — Chrome은 토글 버튼(`aria-pressed`)의 aria-label을 노출하지 않아 Collie(PWA)의 "전송"이 이름 없이 왔다(2026-11-17, 사용자 debug log). 못 찾으면 주변 노드 전체를 로그에 남긴다(`buttonsNear`, 설정 → Troubleshooting → Copy debug log). 웹 페이지(조상에 `android.webkit.WebView`) 안의 보내기 버튼은 접근성 클릭 대신 버튼 가운데에 실제 탭(`dispatchGesture`, 서비스 설정 `canPerformGestures`)을 보낸다 — Collie에서 접근성 클릭은 clicked=true인데 전송이 안 되고 키보드만 닫혔다(손가락 탭은 전송됨). 버블 창이 그 점을 덮으면 클릭으로(키보드 창이 덮어도 클릭 — 탭이 글자를 친다). 보이는 보내기 버튼이 없으면 입력창 조상 3단계 안에서 화면 밖(`isVisibleToUser` false) 보내기 버튼을 찾아 `ACTION_SHOW_ON_SCREEN`으로 스크롤하고 0.4초 뒤 누른다(`hiddenSendButton`, 2026-11-20 — agent world에서 이미지를 첨부한 채 긴 글을 넣으면 커진 입력창이 키보드 윗선까지 닿아 아래 줄의 "보내기"가 키보드 뒤로 갔다, 로그 `send button … is off screen`). 보내기 버튼이 없고 입력창 옆에 취소(취소/Cancel/닫기/Close)가 하나 있으면 그 줄의 유일한 다른 버튼을 누른다(`AutoEnter.confirmButton`, 2026-11-25 — agent world 새 세션 대화상자의 "취소 | 짓기", 로그 `taking "짓기" beside Cancel`; 삭제·나가기·결제 같은 이름은 안 누름). 이름 없는 끝 버튼 추측은 그 뒤. 웹 페이지에서 줄바꿈을 되돌렸으면 0.25초 뒤 버튼 자리를 다시 읽고 탭한다(입력창이 줄면 아래 버튼이 움직인다). 사용자 확인(build-144): Collie에서 전송됨. PC 쪽 자동 엔터는 아직 없다 — 넣는다면 데몬 설정에서만 켜지게(위 `allow_type`과 같은 이유). 사용자 폰 확인(build-136, 2026-11-16): "잘 된다". 앱별 결과는 로그 `auto Enter`로 본다.
+- **자동 엔터**(설정 "Auto Enter", 버블 메뉴 행, `autoEnterSeconds` 끔/1/2/3/5초, 기본 끔, 2026-11-16 사용자 아이디어): 폰 입력창에 넣은 뒤 버블이 초록 원 + ⏎ + 줄어드는 링(`BubbleView.State.ENTER_PENDING`)으로 세고, 끝나면 `OpenWisprAccessibilityService.pressEnter`가 같은 앱의 포커스된 입력창에 Enter를 누른다(`AutoEnter.kt`). 앱별 제외 목록(`Settings.autoEnterExcludePackages`)에 등록된 패키지는 자동 엔터를 건너뛴다.
+  순서: `ACTION_IME_ENTER`(API 30+) → 0.45초 뒤 입력창을 다시 읽어 글이 남아 있으면 창 안에서 가장 가까운 보내기 버튼(라벨·리소스 ID, 음성·첨부 제외) 클릭(IME 동작이 줄바꿈을 넣었으면 되돌린 뒤) → 없으면 접근성 입력 연결(API 33+)로 editor action 또는 Enter 키(터미널). 못 보냈으면(줄바꿈만 들어가고 보내기 버튼을 못 찾은 경우 포함 — 줄바꿈은 그대로 둠) 버블 알약 "Not sent"(2026-11-24, 그전엔 조용히 idle로 돌아가 보낸 것과 구분이 안 됐다). 취소: 카운트다운 중 버블 터치(그 제스처는 삼킴), 그 앱에서 타이핑(삽입 직후 0.7초는 우리 이벤트라 무시), 다른 앱으로 전환, 새 받아쓰기. 위젯 받아쓰기·"PC only"의 폰 폴백에는 걸지 않는다(`Settings.autoEnterMs`). 보내기 버튼은 입력창 조상부터 가까운 순으로 찾고, 이름(설명·버튼 텍스트·hint·tooltip)에 send/전송이 있는 게 없으면 입력창 줄 끝의 **이름 없는** 버튼을 누른다(`AutoEnter.trailingButton`) — Chrome은 토글 버튼(`aria-pressed`)의 aria-label을 노출하지 않아 Collie(PWA)의 "전송"이 이름 없이 왔다(2026-11-17, 사용자 debug log). 못 찾으면 주변 노드 전체를 로그에 남긴다(`buttonsNear`, 설정 → Troubleshooting → Copy debug log). 웹 페이지(조상에 `android.webkit.WebView`) 안의 보내기 버튼은 접근성 클릭 대신 버튼 가운데에 실제 탭(`dispatchGesture`, 서비스 설정 `canPerformGestures`)을 보낸다 — Collie에서 접근성 클릭은 clicked=true인데 전송이 안 되고 키보드만 닫혔다(손가락 탭은 전송됨). 버블 창이 그 점을 덮으면 클릭으로(키보드 창이 덮어도 클릭 — 탭이 글자를 친다). 보이는 보내기 버튼이 없으면 입력창 조상 3단계 안에서 화면 밖(`isVisibleToUser` false) 보내기 버튼을 찾아 `ACTION_SHOW_ON_SCREEN`으로 스크롤하고 0.4초 뒤 누른다(`hiddenSendButton`, 2026-11-20 — agent world에서 이미지를 첨부한 채 긴 글을 넣으면 커진 입력창이 키보드 윗선까지 닿아 아래 줄의 "보내기"가 키보드 뒤로 갔다, 로그 `send button … is off screen`). 보내기 버튼이 없고 입력창 옆에 취소(취소/Cancel/닫기/Close)가 하나 있으면 그 줄의 유일한 다른 버튼을 누른다(`AutoEnter.confirmButton`, 2026-11-25 — agent world 새 세션 대화상자의 "취소 | 짓기", 로그 `taking "짓기" beside Cancel`; 삭제·나가기·결제 같은 이름은 안 누름). 이름 없는 끝 버튼 추측은 그 뒤. 웹 페이지에서 줄바꿈을 되돌렸으면 0.25초 뒤 버튼 자리를 다시 읽고 탭한다(입력창이 줄면 아래 버튼이 움직인다). 사용자 확인(build-144): Collie에서 전송됨. PC 쪽 자동 엔터는 아래 PC로 보내기 절 참고(데몬 `allow_enter = false` opt-in). 사용자 폰 확인(build-136, 2026-11-16): "잘 된다". 앱별 결과는 로그 `auto Enter`로 본다.
 - **키보드 없이 화면 입력창에 넣기**(2026-11-17, 사용자 아이디어): 새 설정 없이 "Only on text fields"(`bubbleOnlyOnFields`)를 끄면(버블 항상 표시) 켜진다 — `Settings.fieldOnScreen()`, PC only(`pcSend` 값 자체, 위젯 받아쓰기 포함)에서는 끔.
   포커스 입력창·입력 연결·`lastEditable`이 모두 없을 때 마지막 단계로 앞 창(`isHostPackage`만, 잠금 중·비밀번호 칸 제외)의 보이는 editable을 훑어(`fieldOnScreen`) 고른다(`AutoEnter.pickField`): 하나면 거기에 넣고 자동 엔터도 건다. 여럿이면 옆에 보내기 버튼이 있는 유일한 칸에 **넣기만**(엔터 안 함 — 고르지 않은 칸에 보내는 건 못 되돌림), 그래도 모호하면 클립보드.
   키보드가 안 뜨게 FOCUS·CLICK 없이 SET_TEXT(끝에 붙임, 붙여넣기 안 씀). 이 모드에서는 기억한 입력창(`lastEditable`)도 다시 포커스·클릭하지 않고 같은 방식으로 넣는다(엔터 허용). 자동 엔터는 `EnterTarget.field`(그 노드)에서 기존 순서(IME 동작 → 보내기 버튼)로 하고 — 그사이 다른 칸이 포커스를 가져도 넣은 칸에서 누른다(2026-11-19: 포커스된 칸을 먼저 보던 때 agent world(Chrome PWA)에서 다른 EditText가 포커스를 쥐고 있어 "not in the focused field"로 건너뛰었다) —, 못 보내면 그 칸에 FOCUS+CLICK으로 키보드를 올린다. 로그 `fields on screen`, `inserted into the field on screen`. 사용자 폰 확인(2026-11-17): 키보드 없이 입력·자동 전송 모두 됨.
@@ -141,7 +144,7 @@
   설정(`SettingsActivity.kt`)에서 기기에 맞는 모델 3종(`campplus.onnx`, `voxlock_enroll.onnx`, 그리고 Snapdragon QNN 지원 기기는 `voxlock_chunk_qnn_<soc>.bin` / 미지원 기기는 `voxlock_chunk_int8.onnx`)을 받고 내 목소리를 등록하면 `speaker_emb.bin`과 `voxlock_voice.bin`이 저장된다.
   등록은 짧은·중간·긴 문구 3개를 하나씩 읽는다(`VoiceEnrollment.PHRASES`, 2026-11-19 — 예전엔 긴 문장 하나를 6.5초에 강제로 끊어 다 읽을 수 없었고, 등록이 괜찮은지 알 방법이 없었다). 녹음마다 무음 1.5초면 저절로 끝(상한 20초), 말소리 0.8초 미만이면 그 문구만 다시. CAM++ 임베딩은 문구별 임베딩의 평균이고, 한 녹음이 나머지 평균과 0.35(게이트 기준) 미만으로 닮으면 그 문구만 다시 받는다(`VoiceEnrollment.leastConsistent`, 로그 `enrollment consistency`). 게이트는 아무 말이나 판정하므로 호출어처럼 같은 문구를 반복하지 않는다. VoxLock 등록 텐서는 입력이 3초 고정이라 평균을 내지 않고, 평균 임베딩에 가장 가까운 3초 말소리 구간으로 만든다. 다시 등록하는 동안에는 기존 프로필이 그대로 쓰인다.
   1) **상시 초경량 화자 게이팅**(`speakerGate`, 기본 켬): 3D-Speaker CAM++(192차원, `KaldiFbank`)로 `0.8s`/`0.25s` 홉 채점해 TV·타인 발화가 Auto-stop을 초기화하지 못하게 막고, 독립 타인 세그먼트와 혼합 세그먼트의 앞뒤 비타겟 꼬리만 `0` 마스킹한다(진행 중 세그먼트 내부는 동시 발화 `overlap0` 보호를 위해 마스킹하지 않음).
-     게이트의 Auto-stop은 내 목소리 창이 대기 시간만큼 없고 **말소리도 0.7초 쉬었을 때만** 끝낸다(`STOP_PAUSE_SAMPLES`, 2026-11-25): 본인 목소리가 기준 아래로 채점되는 일이 흔해(build-178 폰 로그: 창 26개 중 4개, 29개 중 5개만 통과, 최고 0.38~0.53) 숨 한 번에 문장 중간에서 끊겼다. 원인은 등록 프로필이었던 것으로 보인다: 다시 등록하자 33개 중 32개 통과(0.34~0.71, 받아쓰기 1회). 인식 안 된 구간은 인식 안 된 구간은 여전히 0으로 지워진다(로그 `kept …s of …s of speech`).
+     게이트의 Auto-stop은 내 목소리 창이 대기 시간만큼 없고 **말소리도 0.7초 쉬었을 때만** 끝낸다(`STOP_PAUSE_SAMPLES`, 2026-11-25): 본인 목소리가 기준 아래로 채점되는 일이 흔해(build-178 폰 로그: 창 26개 중 4개, 29개 중 5개만 통과, 최고 0.38~0.53) 숨 한 번에 문장 중간에서 끊겼다. 원인은 등록 프로필이었던 것으로 보인다: 다시 등록하자 33개 중 32개 통과(0.34~0.71, 받아쓰기 1회). 인식 안 된 구간은 여전히 0으로 지워진다(로그 `kept …s of …s of speech`). 설정 화면의 실시간 목소리 테스트 미터(CAM++ 유사도 0.00~1.00·클리핑 표시)와 현재 환경 3초 샘플 보강으로 프로필을 점검·적응할 수 있다.
      녹음 전체에서 등록 목소리 창이 하나도 없으면(유사도 0.35 미만, 단독 0.25 미만) 전사하지 않는다 — 대신 버블 "Not you"(`showNotYourVoice`, 시트는 Retry 오류), 말소리 구간을 Unfinished에 저장(게이트 없이 재시도), 로그 `SpeakerGate`에 최고 유사도(`AudioRecorder.gateRejection`). 예전엔 처리 표시 없이 조용히 버려져 "가끔 인식 실패"로 보였다(2026-11-17, 사용자 보고). 원본으로 그냥 전사하는 안은 TV 소리를 막는 게이트 목적과 어긋나 사용자가 고르지 않았다.
   2) **수동 음성 분리(VoxLock v2)**(`voiceIsolation`, 기본 끔): 시끄러운 환경에서 버블 메뉴(`ModelPicker.kt`, `BubbleView.kt` 세이지 그린 배지)나 설정에서 켜면 `AudioRecorder.kt` 녹음 청크가 실시간 `VoxLockEngine.Stream`을 거쳐 타겟 음성만 분리한다. SM8850/SM8750 기기에서는 QAIRT 2.40 HTP 네이티브 백엔드(`VoxLockQnn.kt`, `libvoxlock_qnn`, `K=25` 고정 청크 FP16 컨텍스트 바이너리, `NpuLoadGuard` 보호)를 우선 사용하고, 미지원·실패 시 INT8 ONNX CPU 모델로 폴백한다.
      화자 게이트(`speakerGate`)가 켜져 있으면 분리 출력 자체가 아니라 **원음 기준 단일 CAM++ 화자 게이트(`gate(mic-gate)`)**를 함께 돌려, 분리 출력의 음색 변형으로 본인 점수가 떨어지는 부작용(2026-11-28 차 안 로그: 원음 `0.54` → 분리 `0.15`로 조기 종료) 없이 ① VoxLock을 통과해 새어 나온 타인 단독 구간만 2차 마스킹하고(`trimTails = false` — 확인된 본인 세그먼트의 앞뒤는 VoxLock 분리 결과를 유지해 원음 CAM++ 저점수로 90%가 잘리던 2026-12-03 사고 방지; `AudioRecorder.gated`가 `maskedFull`을 `pcm`에 반영해 `StreamingWhisper.finish`의 남은 조각도 마스킹된 오디오를 읽음) ② 분리 출력이 무음(`unheard` 또는 시작 직후 미감지)일 때만 자동 중지를 대체한다(`onVadFrame(..., allowAutoStop)`). 또한 녹음 중 `unheard >= 0.5초`이면서 원음 `micGate`가 내 목소리를 확인(`hasTargetVoice`)하면 종료까지 기다리지 않고 **즉시 원음+화자 게이트 스트리밍으로 전환**(`streamGeneration` 증가 → `StreamingWhisper` 원음 0번 샘플부터 재스캔)해 5초+ 사후 재변환 대기를 없앤다. 화자 게이트가 켜져 있어 자동 전환이 가능한 동안에는 불안한 "No voice" 경고를 띄우지 않는다(게이트 꺼짐 시에만 표시). 로그 `isolation switched to microphone + speaker gate`, `gate(mic-gate)`, `SpeakerGate` 세그먼트별 유사도.
@@ -162,18 +165,18 @@
 - 접근성 "켜짐인데 연결 안 됨"(`SetupUtils.accessibilityStuck`, 2026-11-23): 프로세스가 새로 뜬 뒤 시스템이 서비스를 다시 묶지 않으면 설정은 켜짐인데 `instance`가 없어, 링 없이 시트 경로로 돌고 글은 클립보드로만 간다(사용자 폰, 껐다 켜서 복구; 프로세스가 죽은 이유는 로그에 없음). 묶는 건 시스템 몫이라 알리기만 한다: 홈 맨 위 배너(`AccessibilityStuckBanner`, 누르면 접근성 설정; 홈에 돌아오고 1.5초 뒤 판정 — 막 뜬 프로세스는 아직 묶이는 중)와, 그 상태에서 클립보드로 빠졌을 때 버블 알약 "No access"(`showAccessibilityStuck`). 접근성을 아예 안 켠 사용자의 클립보드 폴백에는 여전히 아무것도 안 띄운다.
 
 ## PC로 보내기 (2026-11-11)
-- 받아쓴 글을 사용자 PC의 클립보드로 보낸다. 폰 쪽 `PcLink.kt`, PC 쪽 `daemon/`(Rust, 의존 크레이트 없음, `daemon/README.md`).
-  설정 `pcSend`(`off`/`both`/`pc`)·`pcHost`·`pcCode`, 기본 꺼짐. 주소와 코드가 모두 있어야 동작한다. 버블 메뉴에도 행이 있다(설정된 경우만).
-- 프로토콜: TCP 한 번에 `SOKSAK/1 <코드> <바이트 수>[ type]\n<글>` → `OK`/`OK clipboard`/`ERR <이유>`. 길이 0은 연결 시험. 양쪽 테스트(`PcLinkTest`, `daemon/tests`)가 같은 형식을 검사한다 — 한쪽을 바꾸면 다른 쪽도.
-- 클립보드냐 바로 입력이냐는 앱이 고른다(`pcType`, 설정·버블 메뉴 "PC에서"). 단 실제로 타이핑(`wtype`)할지는 PC가 정한다: 데몬 설정 `allow_type`(기본 false).
-  허용 안 하면 클립보드에만 넣고 `OK clipboard`로 답해 버블에 "PC clip"이 뜬다. 허용을 폰 요청만으로 켤 수 있게 바꾸지 않는다 — 터미널에 타이핑되면 말한 글이 명령으로 실행된다(2026-11-11 결정).
-  타이핑 명령은 `type_cmd`. 사용자 PC(Hyprland + kime)에서는 `wtype`이 입력기 때문에 `1234567890-=qwer…`로 깨져(가상 키맵 무시), `daemon/soksak-paste`(클립보드 + Hyprland `send_key_state`로 Ctrl(+Shift)+V)를 쓴다. 코드 기본값은 범용인 `wtype -` 유지.
-- 암호화는 Tailscale에 맡긴다: 데몬은 Tailscale 대역(100.64.0.0/10)과 로컬만 받는다(`allow_lan`으로 해제). OkHttp가 아니라 raw 소켓인 이유는 Android가 100.x로 가는 평문 HTTP를 막기 때문.
-- 전송 지점은 `PcLink.deliver` 하나(`HeadlessDictation`, `RewriteActivity.acceptVoice`가 호출). 단어장 교정이 끝난 최종 글을 보낸다. `both`는 폰 입력과 동시에, `pc`는 PC 실패 시에만 폰에 입력(글을 잃지 않게). `pc`에서는 버블의 "입력창에서만 보이기"를 무시한다(`gateFor`).
+- 받아쓴 글을 사용자 PC의 클립보드로 보낸다. 폰 쪽 `PcLink.kt`, PC 쪽 `daemon/`(Rust, 의존 크레이트 없음, `daemon/src/qr.rs` 순수 Rust UTF-8 QR 포함, `daemon/README.md`).
+  설정 `pcSend`(`off`/`both`/`pc`)·`pcHost`·`pcCode`·`pcType`·`pcEnter`·멀티 PC 프로필(`Settings.pcProfiles`, 버블 메뉴에서 원탭 전환), 기본 꺼짐. 주소와 코드가 모두 있어야 동작하며 `soksak-daemon pair --qr`과 `soksak://pair` 딥링크로 간편 연동할 수 있다. 버블 메뉴에도 행이 있다(설정된 경우만).
+- 프로토콜: TCP 한 번에 `SOKSAK/1 <코드> <바이트 수>[ type][ enter]\n<글>` → `OK`/`OK clipboard`/`OK typed`/`ERR <이유>`. 길이 0은 연결 시험. 양쪽 테스트(`PcLinkTest`, `daemon/tests/roundtrip.rs`)가 같은 형식을 검사한다 — 한쪽을 바꾸면 다른 쪽도.
+- 클립보드·바로 입력·PC 자동 엔터 여부는 앱이 요청하지만(`pcType`/`pcEnter`), 실제로 타이핑·엔터를 실행할지는 PC가 정한다: 데몬 설정 `allow_type`(기본 false), `allow_enter`(기본 false, opt-in), `enter_cmd`, `enter_allow_classes`(활성 창 클래스 화이트리스트).
+  허용 안 하면 클립보드에만 넣고 `OK clipboard`(버블 "PC clip"), 타이핑만 허용 시 `OK typed`로 답한다. 허용을 폰 요청만으로 켤 수 있게 바꾸지 않는다 — 터미널에 타이핑되면 말한 글이 명령으로 실행된다(2026-11-11 결정).
+  타이핑 명령은 `type_cmd`. 사용자 PC(Hyprland + kime)에서는 `wtype`이 입력기 때문에 `1234567890-=qwer…`로 깨져(가상 키맵 무시), `daemon/soksak-paste`(클립보드 + Hyprland `send_key_state`로 Ctrl(+Shift)+V, Omarchy `terminal` 태그 및 일반 터미널 클래스 자동 판별; systemd `PATH` 호환을 위해 `$HOME/.local/bin/soksak-paste` 절대 경로 사용)를 쓴다. 코드 기본값은 범용인 `wtype -` 유지.
+- 보안·운영 하드닝: 암호화는 Tailscale에 맡긴다(Tailscale 대역 `100.64.0.0/10`·`fd7a:115c:a1e0::/48`과 로컬만 허용, `allow_lan`으로 해제). 데몬은 동시 연결 상한(16)·오입력 백오프·고정시간 코드 비교(`black_box`)·`copy_cmd`/`type_cmd` 직렬화·자식 프로세스 5초 타임아웃·로컬 경로 비노출 오류(`copy`/`type`/`enter`)·`0700`/`0600` 권한·`code`/`config` mtime 자동 리로드·`soksak-daemon doctor` 진단·`send --type/--enter/--code` 옵션을 지원한다. OkHttp가 아니라 raw 소켓인 이유는 Android가 100.x로 가는 평문 HTTP를 막기 때문이며, 앱 쪽은 타임아웃 시 `Socket.close()`로 중복 입력을 막고 기상 직후 1회 재시도한다.
+- 전송 지점은 `PcLink.deliver` 하나(`HeadlessDictation`, `RewriteActivity.acceptVoice`가 호출; 홈 히스토리 원탭 재전송은 `PcLink.send`). 단어장 교정이 끝난 최종 글을 보낸다. `both`는 폰 입력과 동시에, `pc`는 PC 실패 시에만 폰에 입력(글을 잃지 않게). `pc`에서는 버블의 "입력창에서만 보이기"를 무시한다(`gateFor`).
   결과는 버블 알약(`showPcResult`: "To PC"/"PC clip"/"No PC")으로 알린다 — 백그라운드 토스트는 안 뜬다.
-- 연동 코드는 비밀정보: 백업 파일에 넣지 않고, 사용자가 폰에 직접 입력한다. 데몬 로그에는 글 내용을 남기지 않는다.
-  Android 자동 백업(Google Drive)·기기 간 이전도 끈다(`allowBackup="false"` + `res/xml/data_extraction_rules.xml`이 모든 도메인 제외, 2026-11-13) — 원작부터 켜져 있어 연동 코드·받아쓴 글·녹음 WAV가 대상이었다. targetSdk 31+에서는 allowBackup만으로 기기 이전이 안 막힌다. 폰 이전은 설정 → General 수동 백업으로.
-- 사용자 PC에는 `~/.local/bin/soksak-daemon` + systemd 사용자 서비스 `soksak-daemon`으로 설치돼 있다. `daemon/**`만 바뀐 커밋은 앱 CI를 돌리지 않고 `.github/workflows/daemon.yml`(cargo test·clippy)만 돈다. cargo는 `~/.cargo/bin`(PATH에 없음).
+- 연동 코드는 비밀정보: 백업 파일에 넣지 않고, 사용자가 폰에 직접 입력하거나 QR로 연동한다. 데몬 로그에는 글 내용을 남기지 않는다.
+  Android 자동 백업(Google Drive)·기기 간 이전도 끈다(`allowBackup="false"` + `res/xml/data_extraction_rules.xml`이 모든 도메인 제외, 2026-11-13) — 원작부터 켜져 있어 연동 코드·받아쓴 글·녹음 WAV가 대상이었다. targetSdk 31+에서는 allowBackup만으로 기기 이전이 안 막힌다. 폰 이전은 설정 → 일반(General) 수동 백업으로.
+- 사용자 PC에는 `~/.local/bin/soksak-daemon` + 하드닝된 systemd 사용자 서비스(`daemon/soksak-daemon.service`)로 설치돼 있다. `daemon/**`만 바뀐 커밋은 앱 CI를 돌리지 않고 `.github/workflows/daemon.yml`(`cargo fmt --check`, `shellcheck`, `cargo test`, `cargo clippy`, `linux-x86_64` 릴리스 바이너리 아티팩트)만 돈다. cargo는 `~/.cargo/bin`(PATH에 없음).
 
 ## 앱 내 업데이트
 - `AppUpdater.kt`: Releases API를 익명으로 호출(시간당 60회/IP). 저장소가 공개라 GitHub 토큰 설정은 2026-11-11 지웠다(저장된 값은 다음 저장 때 폰에서 삭제). 모델 다운로드도 같은 경로 → APK를 캐시에 받고
@@ -186,12 +189,12 @@
 - Play 프로텍트 "검사 없이 설치?"와 지문 확인은 시스템 설치 관리자 경로의 OS 보안 단계라 그 경로로는 못 없앤다.
   `setRequestUpdateOwnership`/USER_ACTION_NOT_REQUIRED 세션은 위의 self update 차단 때문에 이 폰에서 해법이 아니다.
 - Shizuku 무확인 업데이트는 권한 과다로 2026-12-03 제거했다.
-- **동적 코드 패치**(`PatchAppComponentFactory.kt`, `CodePatchRuntime.kt`, `PatchSignature.kt`, `PatchClassLoader.kt`, 2026-12-03):
-  APK 고정 영역(매니페스트·리소스·에셋·네이티브·의존성·JNI·`com.voicerewriter.patch.*`)의 SHA-256 지문(`PatchBase.FINGERPRINT`)과
+- **동적 코드 패치**(`PatchAppComponentFactory.kt`, `CodePatchRuntime.kt`, `PatchSignature.kt`, `PatchClassLoader.kt`, `PatchRestartActivity.kt`, 2026-12-03):
+  APK 고정 영역(매니페스트·리소스·에셋·네이티브·의존성·JNI·`com.voicerewriter.patch.*`·루트 `build.gradle.kts`/`gradle.properties`)의 SHA-256 지문(`PatchBase.FINGERPRINT`)과
   APK 서명 인증서 공개키를 Gradle `generatePatchBase`로 컴파일 타임에 박고, `packageCodePatch`가 `com.voicerewriter.*` 앱 Kotlin DEX만 묶은
   `soksak-patch-<run>.dex.gz`와 `SOKSAK_KEYSTORE`로 서명한 `soksak-patch-<run>.json`을 Release에 함께 올린다.
-  순수 Kotlin 로직만 바뀐 빌드는 지문이 일치해 앱이 패치만 받아 서명 검증 후 재시작으로 즉시 반영(설치 확인·Play 프로텍트·지문 없음),
-  지문이 다르면 자동으로 전체 APK 설치 경로로 분기. 시작 4초 내 미처리 크래시 또는 부트 2회 실패 시 자동 롤백해 원본 APK로 복구, 설정 → Updates에서 수동 복구도 가능.
+  Android 10(API 29)+(`InMemoryDexClassLoader` 지원)에서 순수 Kotlin 로직만 바뀐 빌드는 지문이 일치해 앱이 패치만 받아 서명·gzip 해제 크기 검증 후 `:restart` 프로세스(`PatchRestartActivity.kt`) 재시작으로 즉시 반영(설치 확인·Play 프로텍트·지문 없음),
+  API 28 이하이거나 지문이 다르면 자동으로 전체 APK 설치 경로로 분기한다. 시작 4초 내 미처리 크래시, 치명적 `LinkageError`, 또는 부트 2회 실패 시 자동 롤백해 원본 APK로 복구하며, 설정 → 업데이트에서 수동 복구도 가능.
 
 ## 설정 화면 구조 (2026-11-22)
 - 설정 탭은 목록(`page == null`)으로 열리고, 행을 누르면 그 섹션만 있는 페이지(`SettingsPage`)로 간다 — 한 화면에 열 섹션이 이어져 찾기 어려웠다(사용자 요청).
@@ -201,10 +204,10 @@
 - 목록↔페이지는 `AnimatedContent`로 250ms 좌우 슬라이드. 전환 중에는 두 화면이 동시에 composition에 있으므로 본문에서는 `page`가 아니라 그 화면의 `shown`으로 가린다.
 
 ## 언어
-- 설정 화면은 한국어 지원(`I18n.kt`): 호출부는 영어 그대로 두고 `tr("English")`/`trf("…%s…", x)`로 감싼다. 한국어는
+- 전체 화면·버블 알약·포그라운드 알림·업데이트 팝업까지 한국어/영어 지원(`I18n.kt`): 호출부는 영어 그대로 두고 `tr("English")`/`trf("…%s…", x)`로 감싼다. 한국어는
   `I18n.KO` 맵에서 영어 문장을 키로 찾고, 없으면 영어. 템플릿은 `%s`만(위치 인자 `%1$s`는 Kotlin 템플릿과 충돌).
-  언어: 휴대폰 따름/한국어/English(설정 → General → Language, `Settings.uiLanguage`). 다른 화면(홈, 온보딩 등)은 아직 영어.
-  설정 문자열을 추가하면 `I18n.KO`에도 넣는다(`I18nTest`가 자리표시자 수를 검사).
+  언어: 휴대폰 따름/한국어/English(설정 → 일반 → 언어, `Settings.uiLanguage`). `SoksakApplication` 기동 시(백그라운드·부팅·위젯·잠금화면 진입 포함) `I18n.mode`를 자동 동기화한다.
+  UI 문자열을 추가하면 `I18n.KO`에도 넣는다(`I18nTest`가 자리표시자 수와 소스 전체 `tr()`/`trf()` 키 누락을 전수 검사).
 
 ## 작업 규칙
 - 커밋 작성자: `KyongSik-Yoon <sam1287@gmail.com>` — 저장소 로컬 git config에 설정돼 있어 그냥 `git commit`하면 된다(2026-11-10부터, 공개 저장소라 회사 메일을 쓰지 않는다). 세션이 요구하는 attribution 줄을 메시지 끝에 붙인다.

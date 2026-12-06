@@ -30,11 +30,11 @@ class CampPlusEmbedder private constructor(
             if (!modelFile.isFile || modelFile.length() == 0L) return null
             return try {
                 val env = OrtEnvironment.getEnvironment()
-                val opts = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(INTRA_THREADS)
-                    addConfigEntry("session.intra_op.allow_spinning", "0")
+                val session = OrtSession.SessionOptions().use { opts ->
+                    opts.setIntraOpNumThreads(INTRA_THREADS)
+                    opts.addConfigEntry("session.intra_op.allow_spinning", "0")
+                    env.createSession(modelFile.absolutePath, opts)
                 }
-                val session = env.createSession(modelFile.absolutePath, opts)
                 Log.i(TAG, "loaded CAM++; inputs=${session.inputNames} outputs=${session.outputNames}")
                 CampPlusEmbedder(env, session)
             } catch (e: Exception) {
@@ -63,6 +63,7 @@ class CampPlusEmbedder private constructor(
     }
 
     private val inferLock = Any()
+    @Volatile private var closed = false
 
     /**
      * 정규화 16kHz PCM `[offset, offset + length)`에서 192차원 L2 정규화 임베딩을 추출한다.
@@ -86,6 +87,7 @@ class CampPlusEmbedder private constructor(
         if (frames <= 0) return null
 
         return synchronized(inferLock) {
+            if (closed) return@synchronized null
             val tensor = OnnxTensor.createTensor(
                 env,
                 FloatBuffer.wrap(fbank),
@@ -122,6 +124,8 @@ class CampPlusEmbedder private constructor(
 
     fun close() {
         synchronized(inferLock) {
+            if (closed) return
+            closed = true
             runCatching { session.close() }
         }
     }

@@ -53,4 +53,74 @@ class KoreanVocabTest {
         val v = listOf(VocabEntry("Jennifer", aliases = listOf("제니퍼스")))
         assertEquals("제니퍼다", VocabCorrector.correct("제니퍼다", v))
     }
+
+    @Test
+    fun specialCharDevTermsAndPunctuationBoundariesMatch() {
+        val v = listOf(
+            VocabEntry("Next.js"),
+            VocabEntry("whisper.cpp"),
+            VocabEntry("C++"),
+            VocabEntry("CI/CD"),
+            VocabEntry("gpt-4o"),
+            VocabEntry("k8s-prod"),
+        )
+        assertEquals("Next.js로 만들고 whisper.cpp에서 돌려.", VocabCorrector.correct("next.js로 만들고 WHISPER.CPP에서 돌려.", v))
+        assertEquals("C++과 CI/CD, (gpt-4o), k8s-prod를 확인해.", VocabCorrector.correct("c++과 ci/cd, (GPT-4O), K8S-PROD를 확인해.", v))
+    }
+
+    @Test
+    fun mixedKoreanEnglishAliasMatches() {
+        val v = listOf(VocabEntry("Claude Code", aliases = listOf("클로드Code")))
+        assertEquals("Claude Code로 테스트 돌려줘", VocabCorrector.correct("클로드Code로 테스트 돌려줘", v))
+        assertEquals("Claude Code 확인", VocabCorrector.correct("클로드 Code 확인", v))
+    }
+
+    @Test
+    fun hangulJamoFuzzyMatchesClosePronunciation() {
+        val v = listOf(VocabEntry("Silero", aliases = listOf("실내로")))
+        assertEquals(1, VocabCorrector.jamoEditDistance("실내로", "실레로"))
+        assertEquals("Silero 설정 바꿔줘", VocabCorrector.correct("실레로 설정 바꿔줘", v))
+        assertEquals("Silero가 너무 민감해", VocabCorrector.correct("실레로가 너무 민감해", v))
+    }
+
+    @Test
+    fun shortOneOrTwoSyllableHangulIsNotFuzzyMatched() {
+        val v = listOf(
+            VocabEntry("Nail", aliases = listOf("네일")),
+            VocabEntry("Commit", aliases = listOf("커밋")),
+            VocabEntry("Ga", aliases = listOf("가")),
+        )
+        assertEquals("내일 커민 나", VocabCorrector.correct("내일 커민 나", v))
+    }
+
+    @Test
+    fun bareContactWithoutAliasIsNeverFuzzyMatchedOnVowelMerge() {
+        val v = listOf(VocabEntry("실내로", source = "contact"))
+        assertEquals("실네로", VocabCorrector.correct("실네로", v))
+    }
+
+    @Test
+    fun appContextPrioritizesVocabWithinPromptBudget() {
+        val entries = listOf(
+            VocabEntry("김철수", source = "contact"),
+            VocabEntry("이영희", source = "contact"),
+            VocabEntry("whisper.cpp", source = "manual"),
+            VocabEntry("k8s-prod", source = "manual"),
+            VocabEntry("Next.js", source = "manual"),
+        )
+        val codeOrder = AppContext.prioritizeForContext(entries, "com.termux").map { it.canonical }
+        assertEquals(listOf("whisper.cpp", "k8s-prod", "Next.js"), codeOrder.take(3))
+
+        val chatOrder = AppContext.prioritizeForContext(entries, "com.kakao.talk").map { it.canonical }
+        assertEquals(listOf("김철수", "이영희"), chatOrder.take(2))
+
+        val mailOrder = AppContext.prioritizeForContext(entries, "com.google.android.gm").map { it.canonical }
+        assertEquals(listOf("김철수", "이영희"), mailOrder.take(2))
+
+        val codePrompt = VocabCorrector.biasPrompt(entries, maxChars = 42, packageName = "com.microsoft.vscode")
+        assertEquals("Glossary: whisper.cpp, k8s-prod, Next.js.", codePrompt)
+
+        val chatPrompt = VocabCorrector.biasPrompt(entries, maxChars = 25, packageName = "com.kakao.talk")
+        assertEquals("Glossary: 김철수, 이영희.", chatPrompt)
+    }
 }

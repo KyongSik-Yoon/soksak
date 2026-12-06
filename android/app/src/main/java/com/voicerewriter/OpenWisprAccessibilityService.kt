@@ -54,7 +54,12 @@ class OpenWisprAccessibilityService : AccessibilityService() {
             context.getSharedPreferences(DIAG_PREFS, Context.MODE_PRIVATE).getString(KEY_LAST_FALLBACK, null)
 
         @Volatile
-        private var instance: OpenWisprAccessibilityService? = null
+        var instance: OpenWisprAccessibilityService? = null
+            private set
+
+        /** 자동 엔터를 건너뛸 패키지 집합(소문자 정규화). 설정 변경 시 [BubbleService]가 갱신한다. */
+        @Volatile
+        var autoEnterExcludedPackages: Set<String> = emptySet()
 
         /**
          * Package of the last non-self app to take window focus. The dictation
@@ -115,7 +120,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         fun cancelEnter() {
             val svc = instance ?: return
             if (svc.enterTarget != null) Log.i(TAG, "auto Enter cancelled: bubble touched, a new take, or nowhere to show the countdown")
-            svc.enterTarget = null
+            svc.setEnterTarget(null)
             svc.enterCancelled = true
         }
 
@@ -161,6 +166,29 @@ class OpenWisprAccessibilityService : AccessibilityService() {
     /** The bubble's tab on the lock screen; owned here because only this service may draw there. */
     private var lockHandle: LockHandle? = null
 
+    /** API 33 미만에서 AccessibilityNodeInfo 누수를 막기 위한 안전 recycle 헬퍼. */
+    @Suppress("DEPRECATION")
+    private fun recycleSafely(node: AccessibilityNodeInfo?) {
+        if (node == null) return
+        try {
+            node.recycle()
+        } catch (_: Exception) {}
+    }
+
+    private fun setLastEditable(next: AccessibilityNodeInfo?) {
+        val prev = lastEditable
+        if (prev === next) return
+        lastEditable = next
+        recycleSafely(prev)
+    }
+
+    private fun setEnterTarget(next: EnterTarget?) {
+        val prev = enterTarget
+        if (prev === next) return
+        enterTarget = next
+        if (prev?.field !== next?.field) recycleSafely(prev?.field)
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -169,6 +197,13 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         // Now that focus detection is available, let the bubble switch to its
         // "only show on text fields" behavior (it starts always-visible without us).
         BubbleService.instance?.refreshGating()
+        Thread {
+            runCatching {
+                autoEnterExcludedPackages = kotlinx.coroutines.runBlocking {
+                    SettingsRepository(applicationContext).get().excludedPackageSet()
+                }
+            }
+        }.start()
         main.post { evaluateFieldFocus() }
     }
 
@@ -198,7 +233,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
             if (root.packageName == packageName) return
             val f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             val editable = f != null && f.isEditable
-            @Suppress("DEPRECATION") f?.recycle()
+            recycleSafely(f)
             Log.d(TAG, "fieldFocus(fallback) editable=$editable")
             BubbleService.instance?.setFieldFocused(editable)
             return
@@ -220,12 +255,12 @@ class OpenWisprAccessibilityService : AccessibilityService() {
             if (f != null) {
                 if (f.isEditable) {
                     editable = true
-                    lastEditable = f // kept, not recycled: see [lastEditable]
+                    setLastEditable(f) // 교체·초기화 시 이전 노드 recycle; see [lastEditable]
                 } else {
                     // The user moved focus somewhere non-editable in a host app: whatever
                     // field we remembered is no longer the target.
-                    lastEditable = null
-                    @Suppress("DEPRECATION") f.recycle()
+                    setLastEditable(null)
+                    recycleSafely(f)
                 }
             }
             if (editable) break
@@ -290,6 +325,11 @@ class OpenWisprAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         main.removeCallbacks(fieldCheck)
+        main.removeCallbacksAndMessages(null)
+        clipHandler.removeCallbacksAndMessages(null)
+        enterHandler.removeCallbacksAndMessages(null)
+        setLastEditable(null)
+        setEnterTarget(null)
         lockHandle?.stop()
         lockHandle = null
         if (instance === this) instance = null
@@ -309,7 +349,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         pendingOnScreen = onScreen
         lastScanAt = 0L
         if (enterTarget != null) {
-            enterTarget = null
+            setEnterTarget(null)
             BubbleService.instance?.cancelEnter()
         }
         lastAttempt = null
@@ -402,9 +442,12 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             Log.e(TAG, "insert action failed", e); false
         } finally {
-            @Suppress("DEPRECATION") node.recycle()
+            recycleSafely(node)
         }
-        if (!ok) lastAttempt = "field $where refused set-text, paste and append"
+        if (!ok) {
+            recycleSafely(screenField)
+            lastAttempt = "field $where refused set-text, paste and append"
+        }
         if (ok) {
             // Worth distinguishing: the paste path leaves the dictation on the clipboard,
             // overwriting whatever the user had copied, and on Android 13+ the system shows
@@ -533,11 +576,15 @@ class OpenWisprAccessibilityService : AccessibilityService() {
     /** After a paste into a field we could not splice into: what the field reports now. Lengths and offsets only. */
     private fun logPasted(node: AccessibilityNodeInfo, text: String) {
         enterHandler.postDelayed({
-            runCatching {
-                if (!node.refresh()) return@runCatching
-                val now = currentText(node)
-                Log.i(TAG, "after paste: field reports ${now.length} chars, selection ${node.textSelectionStart}..${node.textSelectionEnd}, " +
-                    "pasted text at ${now.indexOf(text.trim())}")
+            try {
+                runCatching {
+                    if (!node.refresh()) return@runCatching
+                    val now = currentText(node)
+                    Log.i(TAG, "after paste: field reports ${now.length} chars, selection ${node.textSelectionStart}..${node.textSelectionEnd}, " +
+                        "pasted text at ${now.indexOf(text.trim())}")
+                }
+            } finally {
+                recycleSafely(node)
             }
         }, 300)
     }
@@ -570,13 +617,94 @@ class OpenWisprAccessibilityService : AccessibilityService() {
     private fun inserted(pkg: String?, text: String, field: AccessibilityNodeInfo? = null) {
         val ms = pendingEnterMs
         pendingEnterMs = 0L
+        LastDictation.recordInserted(applicationContext, text, pkg)
         val bubble = BubbleService.instance
-        if (ms > 0 && pkg != null && bubble != null) {
-            enterTarget = EnterTarget(pkg, text, SystemClock.uptimeMillis(), field)
-            Log.i(TAG, "auto Enter armed: ${ms}ms in $pkg")
+        val targetPkg = pkg?.takeIf { it.isNotBlank() }
+        val excluded = autoEnterExcludedPackages
+        if (ms > 0 && targetPkg != null && !AutoEnter.shouldArm(ms, targetPkg, excluded)) {
+            Log.i(TAG, "auto Enter skipped: excluded package $targetPkg")
+            recycleSafely(field)
+            bubble?.showInserted()
+            return
+        }
+        if (AutoEnter.shouldArm(ms, targetPkg, excluded) && targetPkg != null && bubble != null) {
+            setEnterTarget(EnterTarget(targetPkg, text, SystemClock.uptimeMillis(), field))
+            Log.i(TAG, "auto Enter armed: ${ms}ms in $targetPkg")
             bubble.showInserted(ms)
         } else {
+            recycleSafely(field)
             bubble?.showInserted()
+        }
+    }
+
+    /**
+     * 직전에 삽입한 [expectedText]를 현재 포커스 입력창(또는 [lastEditable])에서 되돌린다.
+     * 삽입 시 앞에 붙인 단일 공백까지 함께 제거하며, 입력창에 대상 문자열이 없으면 false를 반환한다.
+     */
+    fun undoLastInsert(expectedText: String): Boolean {
+        if (expectedText.isBlank()) return false
+        if (enterTarget != null) {
+            setEnterTarget(null)
+            BubbleService.instance?.cancelEnter()
+        }
+        val node = findHostFocusedEditable() ?: rememberedEditable()
+        if (node != null) {
+            return try {
+                node.refresh()
+                val current = currentText(node)
+                if (reportsLessThanItHolds(node, current)) {
+                    Log.i(TAG, "undo skipped: field reports less than it holds")
+                    return false
+                }
+                val (updated, cursor) = LastDictation.removeInserted(current, expectedText) ?: return false
+                val setArgs = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
+                }
+                if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)) return false
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
+                }
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                vibrateTick()
+                Log.i(TAG, "undo last insert succeeded via SET_TEXT")
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "undo last insert failed", e)
+                false
+            } finally {
+                recycleSafely(node)
+            }
+        }
+        return undoThroughInputConnection(expectedText)
+    }
+
+    /** 포커스된 editable 노드가 없을 때 입력 커넥션(Android 13+) 커서 직전의 직전 삽입 텍스트를 지운다. */
+    private fun undoThroughInputConnection(expectedText: String): Boolean {
+        if (Build.VERSION.SDK_INT < 33) return false
+        return try {
+            val im = inputMethod ?: return false
+            if (!im.currentInputStarted) return false
+            val ic = im.currentInputConnection ?: return false
+            val target = expectedText.trim().takeIf { it.isNotEmpty() } ?: return false
+            val around = ic.getSurroundingText(expectedText.length + 2, 0, 0) ?: return false
+            val text = around.text?.toString().orEmpty()
+            val sel = around.selectionStart.coerceIn(0, text.length)
+            val before = text.substring(0, sel)
+            val deleteLen = when {
+                before.endsWith(" $expectedText") -> expectedText.length + 1
+                before.endsWith(expectedText) -> expectedText.length
+                before.endsWith(" $target") -> target.length + 1
+                before.endsWith(target) -> target.length
+                else -> return false
+            }
+            ic.deleteSurroundingText(deleteLen, 0)
+            vibrateTick()
+            Log.i(TAG, "undo last insert succeeded via input connection")
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "undo through input connection failed", e)
+            false
         }
     }
 
@@ -599,7 +727,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
             else -> null
         } ?: return
         Log.i(TAG, "auto Enter cancelled: $reason")
-        enterTarget = null
+        setEnterTarget(null)
         BubbleService.instance?.cancelEnter()
     }
 
@@ -619,6 +747,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
                 // countdown ran out, and the dictated text was not in that one.
                 if (!field.refresh() || !field.isVisibleToUser || field.packageName?.toString() != t.pkg) {
                     Log.i(TAG, "auto Enter skipped: the field on screen is gone")
+                    recycleSafely(field)
                     return onDone(false)
                 }
                 findHostFocusedEditable()?.let { f ->
@@ -626,16 +755,21 @@ class OpenWisprAccessibilityService : AccessibilityService() {
                         Log.i(TAG, "auto Enter: focus is on ${f.packageName}/${f.className?.toString()?.substringAfterLast('.')} " +
                             "visible=${f.isVisibleToUser}; pressing in the field the text went into")
                     }
-                    @Suppress("DEPRECATION") f.recycle()
+                    recycleSafely(f)
                 }
                 @Suppress("DEPRECATION")
-                return enterOnNode(AccessibilityNodeInfo.obtain(field), t) { ok ->
+                val obtained = AccessibilityNodeInfo.obtain(field)
+                return enterOnNode(obtained, t) { ok ->
                     // Could not send: bring up the keyboard on the field so the user can finish.
                     // Only while the text is still there: gone means it was sent some other way.
-                    if (!ok && !enterCancelled && field.refresh() && AutoEnter.stillThere(currentText(field), t.text)) {
-                        Log.i(TAG, "auto Enter: could not send from the field on screen, raising the keyboard")
-                        field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                        field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    try {
+                        if (!ok && !enterCancelled && field.refresh() && AutoEnter.stillThere(currentText(field), t.text)) {
+                            Log.i(TAG, "auto Enter: could not send from the field on screen, raising the keyboard")
+                            field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                            field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        }
+                    } finally {
+                        recycleSafely(field)
                     }
                     onDone(ok)
                 }
@@ -651,11 +785,12 @@ class OpenWisprAccessibilityService : AccessibilityService() {
             val pkg = node.packageName?.toString()
             if (pkg != t.pkg) {
                 Log.i(TAG, "auto Enter skipped: focus is now in $pkg, not ${t.pkg}")
-                @Suppress("DEPRECATION") node.recycle()
+                recycleSafely(node)
                 return onDone(false)
             }
             enterOnNode(node, t, onDone)
         } catch (e: Exception) {
+            recycleSafely(t.field)
             Log.w(TAG, "auto Enter failed", e)
             onDone(false)
         }

@@ -163,24 +163,24 @@ object VoxLockEngine {
     fun computeEnrollment(enrollOnnx: File, sample48k: FloatArray): VoiceTensors {
         val fitted = fitSample(sample48k)
         val env = OrtEnvironment.getEnvironment()
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(2)
-            addConfigEntry("session.intra_op.allow_spinning", "0")
-        }
-        env.createSession(enrollOnnx.absolutePath, opts).use { session ->
-            val inp = OnnxTensor.createTensor(env, FloatBuffer.wrap(fitted), longArrayOf(1L, SAMPLE.toLong()))
-            try {
-                session.run(mapOf("enroll" to inp)).use { out ->
-                    val en = FloatArray(ENROLL_N_SIZE)
-                    val kk = FloatArray(KV_SIZE)
-                    val vv = FloatArray(KV_SIZE)
-                    (out[0] as OnnxTensor).floatBuffer.get(en)
-                    (out[1] as OnnxTensor).floatBuffer.get(kk)
-                    (out[2] as OnnxTensor).floatBuffer.get(vv)
-                    return VoiceTensors(en, kk, vv)
+        OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(2)
+            opts.addConfigEntry("session.intra_op.allow_spinning", "0")
+            env.createSession(enrollOnnx.absolutePath, opts).use { session ->
+                val inp = OnnxTensor.createTensor(env, FloatBuffer.wrap(fitted), longArrayOf(1L, SAMPLE.toLong()))
+                try {
+                    session.run(mapOf("enroll" to inp)).use { out ->
+                        val en = FloatArray(ENROLL_N_SIZE)
+                        val kk = FloatArray(KV_SIZE)
+                        val vv = FloatArray(KV_SIZE)
+                        (out[0] as OnnxTensor).floatBuffer.get(en)
+                        (out[1] as OnnxTensor).floatBuffer.get(kk)
+                        (out[2] as OnnxTensor).floatBuffer.get(vv)
+                        return VoiceTensors(en, kk, vv)
+                    }
+                } finally {
+                    inp.close()
                 }
-            } finally {
-                inp.close()
             }
         }
     }
@@ -191,14 +191,28 @@ object VoxLockEngine {
         private val session: OrtSession,
     ) {
         private val lock = Any()
+        @Volatile private var closed = false
 
         fun createRunner(voice: VoiceTensors): ChunkRunner {
             // 등록 텐서는 스트림 생명주기 동안 불변이므로 ORT 텐서 3개를 한 번만 만들어 재사용한다.
             val enTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(voice.enrollN), longArrayOf(257L, 376L))
-            val kTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(voice.k), longArrayOf(32L, 2L, 64L, 298L))
-            val vTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(voice.v), longArrayOf(32L, 2L, 298L, 64L))
+            val kTensor = try {
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(voice.k), longArrayOf(32L, 2L, 64L, 298L))
+            } catch (t: Throwable) {
+                runCatching { enTensor.close() }
+                throw t
+            }
+            val vTensor = try {
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(voice.v), longArrayOf(32L, 2L, 298L, 64L))
+            } catch (t: Throwable) {
+                runCatching { kTensor.close() }
+                runCatching { enTensor.close() }
+                throw t
+            }
 
             return object : ChunkRunner() {
+                private var runnerClosed = false
+
                 override fun run(
                     seg: FloatArray,
                     kFrames: Int,
@@ -207,6 +221,7 @@ object VoxLockEngine {
                     outFrames: FloatArray,
                 ) {
                     synchronized(lock) {
+                        if (closed || runnerClosed) return
                         val wavT = OnnxTensor.createTensor(env, FloatBuffer.wrap(seg), longArrayOf(1L, seg.size.toLong()))
                         val hT = OnnxTensor.createTensor(env, FloatBuffer.wrap(h), longArrayOf(6L, 32L, 256L))
                         val cT = OnnxTensor.createTensor(env, FloatBuffer.wrap(c), longArrayOf(6L, 32L, 256L))
@@ -233,15 +248,21 @@ object VoxLockEngine {
                 }
 
                 override fun close() {
-                    runCatching { enTensor.close() }
-                    runCatching { kTensor.close() }
-                    runCatching { vTensor.close() }
+                    synchronized(lock) {
+                        if (runnerClosed) return
+                        runnerClosed = true
+                        runCatching { enTensor.close() }
+                        runCatching { kTensor.close() }
+                        runCatching { vTensor.close() }
+                    }
                 }
             }
         }
 
         fun close() {
             synchronized(lock) {
+                if (closed) return
+                closed = true
                 runCatching { session.close() }
             }
         }
@@ -251,11 +272,11 @@ object VoxLockEngine {
                 if (!chunkOnnx.isFile || chunkOnnx.length() == 0L) return null
                 return try {
                     val env = OrtEnvironment.getEnvironment()
-                    val opts = OrtSession.SessionOptions().apply {
-                        setIntraOpNumThreads(2)
-                        addConfigEntry("session.intra_op.allow_spinning", "0")
+                    val session = OrtSession.SessionOptions().use { opts ->
+                        opts.setIntraOpNumThreads(2)
+                        opts.addConfigEntry("session.intra_op.allow_spinning", "0")
+                        env.createSession(chunkOnnx.absolutePath, opts)
                     }
-                    val session = env.createSession(chunkOnnx.absolutePath, opts)
                     Log.i(TAG, "loaded VoxLock chunk model; inputs=${session.inputNames}")
                     ChunkModel(env, session)
                 } catch (e: Exception) {

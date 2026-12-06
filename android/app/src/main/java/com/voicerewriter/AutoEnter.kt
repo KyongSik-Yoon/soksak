@@ -32,6 +32,17 @@ object AutoEnter {
         NOTHING,
     }
 
+    /**
+     * 자동 엔터를 무장해도 되는지 판정한다.
+     * [autoEnterMs]가 0 이하이거나 [packageName]이 비어 있거나 [excludedPackages]에 포함(대소문자 무시)되면 false.
+     */
+    fun shouldArm(autoEnterMs: Long, packageName: String?, excludedPackages: Set<String>): Boolean {
+        if (autoEnterMs <= 0L) return false
+        val pkg = packageName?.trim()?.lowercase().orEmpty()
+        if (pkg.isEmpty()) return false
+        return excludedPackages.none { it.trim().lowercase() == pkg }
+    }
+
     /** Whether the dictated text is still in the field, so Enter would send it and not something else. */
     fun stillThere(fieldText: String, inserted: String): Boolean {
         val said = inserted.trim()

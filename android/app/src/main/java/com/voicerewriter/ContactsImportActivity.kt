@@ -94,24 +94,23 @@ class ContactsImportActivity : ComponentActivity() {
         }
 
         Column(modifier = Modifier.fillMaxSize().systemBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Import from contacts", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text(tr("Import from contacts"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             Text(
-                "Names are split into individual words so company/role labels don't get added " +
-                    "as one entry. Uncheck anything you don't want.",
+                tr("Names are split into individual words so company/role labels don't get added as one entry. Uncheck anything you don't want."),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             val list = candidates
             when {
-                denied -> Text("Contacts permission denied. Enable it in system settings to import.",
+                denied -> Text(tr("Contacts permission denied. Enable it in system settings to import."),
                     color = MaterialTheme.colorScheme.error)
-                list == null -> Text("Reading contacts…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                list.isEmpty() -> Text("No new names found.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                list == null -> Text(tr("Reading contacts…"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                list.isEmpty() -> Text(tr("No new names found."), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 else -> {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { list.forEach { checked[it.token] = true } }) { Text("Select all") }
-                        TextButton(onClick = { checked.clear() }) { Text("Clear") }
+                        TextButton(onClick = { list.forEach { checked[it.token] = true } }) { Text(tr("Select all")) }
+                        TextButton(onClick = { checked.clear() }) { Text(tr("Clear")) }
                     }
                     Divider()
                     LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
@@ -149,12 +148,12 @@ class ContactsImportActivity : ComponentActivity() {
                                     }
                                 }
                                 repo.save(current)
-                                Toast.makeText(context, "Added $selectedCount to dictionary", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, trf("Added %s to dictionary", selectedCount), Toast.LENGTH_SHORT).show()
                                 setResult(Activity.RESULT_OK)
                                 finish()
                             }
                         },
-                    ) { Text("Add $selectedCount to dictionary") }
+                    ) { Text(trf("Add %s to dictionary", selectedCount)) }
                 }
             }
         }

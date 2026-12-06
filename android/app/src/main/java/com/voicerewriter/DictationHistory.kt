@@ -62,15 +62,34 @@ data class DictationStats(
 object DictationHistory {
     private const val PREFS = "dictation_history"
     private const val FILE = "dictation_history.jsonl"
-    private const val MAX_ENTRIES = 100
+    internal const val MAX_ENTRIES = 500
 
     // Time-saved model: typing ~40 wpm vs effective speaking ~150 wpm.
     private const val TYPING_WPM = 40.0
     private const val SPEAKING_WPM = 150.0
 
+    /** JSONL 파일 읽기/쓰기 직렬화 락. */
+    private val fileLock = Any()
+
     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private fun file(c: Context) = File(c.applicationContext.filesDir, FILE)
     private fun dayKey(ts: Long) = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ts))
+
+    /** 임시 파일에 기록 후 renameTo로 원자적 교체한다. */
+    private fun writeAtomically(target: File, content: String) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        try {
+            tmp.writeText(content)
+            if (!tmp.renameTo(target)) {
+                target.writeText(content)
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            runCatching { tmp.delete() }
+            throw e
+        }
+    }
 
     fun keepHistory(c: Context): Boolean = prefs(c).getBoolean("keep", true)
 
@@ -84,32 +103,13 @@ object DictationHistory {
         // user opts out we record nothing at all, matching the "nothing saved to disk" promise.
         if (!keepHistory(c)) return
         bumpCounters(c, entry)
-        runCatching {
-            val f = file(c)
-            val existing = if (f.exists()) f.readLines().filter { it.isNotBlank() } else emptyList()
-            val trimmed = (listOf(entry.toJson().toString()) + existing).take(MAX_ENTRIES)
-            f.writeText(trimmed.joinToString("\n"))
-        }
+        recordToFile(file(c), entry)
     }
 
     /** Newest-first feed entries. */
-    fun all(c: Context): List<DictationEntry> {
-        val f = file(c)
-        if (!f.exists()) return emptyList()
-        return runCatching {
-            f.readLines().filter { it.isNotBlank() }.map { DictationEntry.fromJson(JSONObject(it)) }
-        }.getOrDefault(emptyList())
-    }
+    fun all(c: Context): List<DictationEntry> = readAllFromFile(file(c))
 
-    fun delete(c: Context, id: String) {
-        val f = file(c)
-        if (!f.exists()) return
-        runCatching {
-            val kept = f.readLines().filter { it.isNotBlank() }
-                .filter { runCatching { JSONObject(it).optString("id") }.getOrNull() != id }
-            f.writeText(kept.joinToString("\n"))
-        }
-    }
+    fun delete(c: Context, id: String) = deleteFromFile(file(c), id)
 
     /**
      * Replace the kept text of one entry (found by [id]), recomputing its word count.
@@ -117,25 +117,72 @@ object DictationHistory {
      * counters in SharedPreferences are left untouched — they were tallied at record
      * time and shouldn't shift on a later edit.
      */
-    fun update(c: Context, id: String, newAfter: String) {
-        val f = file(c)
-        if (!f.exists()) return
-        runCatching {
-            val lines = f.readLines().filter { it.isNotBlank() }.map { line ->
-                val o = runCatching { JSONObject(line) }.getOrNull() ?: return@map line
-                if (o.optString("id") != id) return@map line
-                DictationEntry.fromJson(o).copy(
-                    after = newAfter,
-                    words = newAfter.trim().split(Regex("\\s+")).count { it.isNotBlank() },
-                ).toJson().toString()
+    fun update(c: Context, id: String, newAfter: String) = updateInFile(file(c), id, newAfter)
+
+    internal fun recordToFile(f: File, entry: DictationEntry, maxEntries: Int = MAX_ENTRIES) {
+        synchronized(fileLock) {
+            runCatching {
+                val existing = if (f.exists()) f.readLines().filter { it.isNotBlank() } else emptyList()
+                val trimmed = (listOf(entry.toJson().toString()) + existing).take(maxEntries)
+                writeAtomically(f, trimmed.joinToString("\n"))
             }
-            f.writeText(lines.joinToString("\n"))
+        }
+    }
+
+    internal fun readAllFromFile(f: File): List<DictationEntry> = synchronized(fileLock) {
+        if (!f.exists()) return emptyList()
+        runCatching {
+            // 한 줄이 손상돼도 나머지 기록을 잃지 않도록 줄별 파싱을 격리한다.
+            f.readLines()
+                .filter { it.isNotBlank() }
+                .mapNotNull { line -> runCatching { DictationEntry.fromJson(JSONObject(line)) }.getOrNull() }
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun deleteFromFile(f: File, id: String) {
+        synchronized(fileLock) {
+            if (!f.exists()) return
+            runCatching {
+                val kept = f.readLines().filter { it.isNotBlank() }
+                    .filter { runCatching { JSONObject(it).optString("id") }.getOrNull() != id }
+                writeAtomically(f, kept.joinToString("\n"))
+            }
+        }
+    }
+
+    internal fun updateInFile(f: File, id: String, newAfter: String) {
+        synchronized(fileLock) {
+            if (!f.exists()) return
+            runCatching {
+                val lines = f.readLines().filter { it.isNotBlank() }.map { line ->
+                    val o = runCatching { JSONObject(line) }.getOrNull() ?: return@map line
+                    if (o.optString("id") != id) return@map line
+                    DictationEntry.fromJson(o).copy(
+                        after = newAfter,
+                        words = newAfter.trim().split(Regex("\\s+")).count { it.isNotBlank() },
+                    ).toJson().toString()
+                }
+                writeAtomically(f, lines.joinToString("\n"))
+            }
         }
     }
 
     /** Clear the feed (counters are left intact — all-time totals shouldn't reset on a feed clear). */
-    fun clearFeed(c: Context) {
+    fun clearFeed(c: Context) = synchronized(fileLock) {
         runCatching { file(c).delete() }
+        runCatching { File(c.applicationContext.filesDir, "$FILE.tmp").delete() }
+    }
+
+    /** 기록 보관 설정(keep)은 유지하고 누적 통계 카운터만 초기화한다. */
+    fun clearStats(c: Context) {
+        prefs(c).edit()
+            .remove("count")
+            .remove("words")
+            .remove("accepted")
+            .remove("ondevice")
+            .remove("streak")
+            .remove("lastDay")
+            .apply()
     }
 
     fun stats(c: Context): DictationStats {

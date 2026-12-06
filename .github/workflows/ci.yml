@@ -14,6 +14,7 @@ on:
       # Benchmarks and model packaging have their own workflows; they don't change the app.
       - ".github/workflows/bench-models.yml"
       - ".github/workflows/chunk-bench.yml"
+      - ".github/workflows/convert-model.yml"
       - ".github/workflows/route-bench.yml"
       - ".github/workflows/npu-bench.yml"
       - ".github/workflows/npu-model.yml"
@@ -21,6 +22,11 @@ on:
       - ".github/workflows/npu-voxlock.yml"
   pull_request:
   workflow_dispatch:
+
+# main 릴리스 빌드 순서를 직렬화해 후발 빌드가 먼저 끝나 releases/latest가 역전되는 현상을 막는다.
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   # libsherpa-onnx-jni.so built with Qualcomm NPU (QNN) support — the published AAR has none, and
@@ -83,6 +89,9 @@ jobs:
       contents: write   # publish each main build as a release (Obtainium updates from it)
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check harness references
+        run: bash scripts/check-harness-refs.sh
 
       - name: Set up JDK 25
         uses: actions/setup-java@v4

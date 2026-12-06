@@ -3,6 +3,7 @@ package com.voicerewriter.patch
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +21,10 @@ class PatchRestartActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        }
 
         val mainPid = intent.getIntExtra(EXTRA_MAIN_PID, -1)
         if (mainPid > 0 && mainPid != Process.myPid()) {
@@ -34,7 +39,10 @@ class PatchRestartActivity : Activity() {
                 runCatching { startActivity(launch) }
             }
             finish()
-            overridePendingTransition(0, 0)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                @Suppress("DEPRECATION")
+                overridePendingTransition(0, 0)
+            }
             handler.postDelayed({
                 Process.killProcess(Process.myPid())
             }, 300L)

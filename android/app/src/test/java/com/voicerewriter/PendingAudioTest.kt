@@ -78,4 +78,90 @@ class PendingAudioTest {
         val settled = rec("s", ageDays = 0, result = "hello there")
         assertEquals(settled, PendingRecording.fromJson(JSONObject(settled.toJson().toString())))
     }
+
+    @Test fun sweepOrphansDeletesUnreferencedWavAndPartFiles() {
+        val dir = java.nio.file.Files.createTempDirectory("pending-audio-orphans").toFile()
+        try {
+            val pairedJson = java.io.File(dir, "keep-1.json").apply { writeText("{}") }
+            val pairedWav = java.io.File(dir, "keep-1.wav").apply { writeText("wav") }
+            val orphanWav = java.io.File(dir, "orphan-2.wav").apply { writeText("wav") }
+            val orphanPart = java.io.File(dir, "orphan-3.wav.part").apply { writeText("part") }
+            val orphanTmp = java.io.File(dir, "orphan-4.json.tmp").apply { writeText("tmp") }
+
+            PendingAudio.sweepOrphans(dir)
+
+            assertTrue(pairedJson.exists())
+            assertTrue(pairedWav.exists())
+            assertFalse(orphanWav.exists())
+            assertFalse(orphanPart.exists())
+            assertFalse(orphanTmp.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun `reason과 quietMode와 voiceIsolation이 JSON 왕복에서 보존되고 구버전 JSON과 호환된다`() {
+        val meta = PendingRecording(
+            id = "m-1",
+            timestamp = now,
+            durationSec = 4,
+            appPackage = "com.kakao.talk",
+            appLabel = "KakaoTalk",
+            sttModel = "whisper-large-v3-turbo",
+            result = null,
+            reason = "gate_rejected",
+            quietMode = true,
+            voiceIsolation = true,
+        )
+        val roundTripped = PendingRecording.fromJson(JSONObject(meta.toJson().toString()))
+        assertEquals(meta, roundTripped)
+        assertEquals("gate_rejected", roundTripped.reason)
+        assertTrue(roundTripped.quietMode)
+        assertTrue(roundTripped.voiceIsolation)
+
+        // 기존 구버전 JSON(신규 키 없음)도 기본값으로 안전하게 복원되어야 한다.
+        val legacyJson = JSONObject()
+            .put("id", "legacy-1")
+            .put("ts", now)
+            .put("dur", 2)
+            .put("pkg", "com.example")
+            .put("app", "Example")
+            .put("sttModel", "whisper")
+        val legacy = PendingRecording.fromJson(legacyJson)
+        assertEquals("", legacy.reason)
+        assertFalse(legacy.quietMode)
+        assertFalse(legacy.voiceIsolation)
+        assertNull(legacy.result)
+    }
+
+    @Test fun `updateReason이 다른 메타데이터를 유지한 채 실패 사유만 갱신한다`() {
+        val dir = java.nio.file.Files.createTempDirectory("pending-audio-reason").toFile()
+        try {
+            val initial = PendingRecording(
+                id = "r-1",
+                timestamp = now,
+                durationSec = 5,
+                appPackage = "com.termux",
+                appLabel = "Termux",
+                sttModel = "whisper",
+                result = null,
+                reason = "",
+                quietMode = true,
+                voiceIsolation = false,
+            )
+            java.io.File(dir, "r-1.json").writeText(initial.toJson().toString())
+
+            PendingAudio.updateReasonInDir(dir, "r-1", "empty")
+            val updated = PendingAudio.getInDir(dir, "r-1")!!
+            assertEquals("empty", updated.reason)
+            assertTrue(updated.quietMode)
+            assertFalse(updated.voiceIsolation)
+            assertNull(updated.result)
+
+            PendingAudio.updateReasonInDir(dir, "r-1", "error")
+            assertEquals("error", PendingAudio.getInDir(dir, "r-1")!!.reason)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -239,8 +239,12 @@ class BubbleView(context: Context) : View(context) {
     var listeningNote: String? = null
         set(value) { if (field != value) { field = value; invalidate() } }
 
-    /** Words on the [State.COPIED] pill: "Copied", how sending to the PC went, or "Not sent" (Auto Enter). */
-    var pillLabel: String = "Copied"
+    /** Words on the [State.COPIED] pill: "Copied", how sending to the PC went, "Not sent", "Cancelled", "Mic busy", etc. */
+    var pillLabel: String = tr("Copied")
+        set(value) { if (field != value) { field = value; invalidate() } }
+
+    /** [State.COPIED] 알약 왼쪽 클립보드 아이콘 표시 여부(취소·마이크 점유 등 상태 안내에서는 숨길 수 있다). */
+    var pillShowIcon: Boolean = true
         set(value) { if (field != value) { field = value; invalidate() } }
 
     /** Quiet mode is on: the model tab turns slate blue instead of coral. */
@@ -627,21 +631,32 @@ class BubbleView(context: Context) : View(context) {
         roundRect(canvas, content, fillPaint)
         fillPaint.clearShadowLayer()
 
-        val iconSize = dp(17f)
-        val gap = dp(7f)
         val text = pillLabel
         labelPaint.color = if (dark) COPIED_TEXT_DK else COPIED_TEXT_LIGHT
-        val textW = labelPaint.measureText(text)
-        var x = content.centerX() - (iconSize + gap + textW) / 2f
-        clipboard?.let { c ->
-            val top = (content.centerY() - iconSize / 2f).toInt()
-            c.setBounds(x.toInt(), top, (x + iconSize).toInt(), top + iconSize.toInt())
-            c.setTint(if (dark) COPIED_ICON_DK else COPIED_ICON_LIGHT)
-            c.draw(canvas)
+        val baseSize = dp(13f)
+        labelPaint.textSize = baseSize
+        val showIcon = pillShowIcon && clipboard != null
+        val iconSize = if (showIcon) dp(17f) else 0f
+        val gap = if (showIcon) dp(7f) else 0f
+        val maxTextW = (content.width() - dp(18f) - iconSize - gap).coerceAtLeast(dp(24f))
+        var textW = labelPaint.measureText(text)
+        if (textW > maxTextW && textW > 0f) {
+            labelPaint.textSize = (baseSize * (maxTextW / textW)).coerceAtLeast(dp(10f))
+            textW = labelPaint.measureText(text)
         }
-        x += iconSize + gap
+        var x = content.centerX() - (iconSize + gap + textW) / 2f
+        if (showIcon) {
+            clipboard?.let { c ->
+                val top = (content.centerY() - iconSize / 2f).toInt()
+                c.setBounds(x.toInt(), top, (x + iconSize).toInt(), top + iconSize.toInt())
+                c.setTint(if (dark) COPIED_ICON_DK else COPIED_ICON_LIGHT)
+                c.draw(canvas)
+            }
+            x += iconSize + gap
+        }
         val fm = labelPaint.fontMetrics
         canvas.drawText(text, x, content.centerY() - (fm.ascent + fm.descent) / 2f, labelPaint)
+        labelPaint.textSize = baseSize
         canvas.restoreToCount(save)
     }
 

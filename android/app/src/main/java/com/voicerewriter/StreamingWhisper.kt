@@ -267,13 +267,55 @@ class StreamingWhisper(
     @Volatile private var trustVad = false     // [vadTrusted] for the take so far, set by scan()
     private data class Piece(val range: IntRange, val isQuietTail: Boolean = false, val quietVoicedSamples: Int = 0, val gen: Int = 0)
 
+    /**
+     * 세대([AudioRecorder.streamGeneration])별 누적 전사 텍스트와 실패 상태를 원자적으로 관리한다.
+     * 원음 전환으로 세대가 올라가면 구 세대의 텍스트·실패를 즉시 폐기하고, 뒤늦게 완료된 구 세대
+     * `decode()` 결과나 예외도 현재 세대와 다르면 무시한다.
+     */
+    internal class GenerationResults {
+        private val lock = Any()
+        @Volatile var generation: Int = 0
+            private set
+        private val texts = ArrayList<String>()
+        private var failure: Throwable? = null
+
+        fun switchTo(newGen: Int): Boolean = synchronized(lock) {
+            if (newGen == generation) return false
+            generation = newGen
+            texts.clear()
+            failure = null
+            true
+        }
+
+        fun hasFailure(gen: Int): Boolean = synchronized(lock) {
+            gen == generation && failure != null
+        }
+
+        fun previousText(gen: Int): String? = synchronized(lock) {
+            if (gen != generation) null else texts.joinToString(" ")
+        }
+
+        fun appendText(gen: Int, text: String): Boolean = synchronized(lock) {
+            if (gen != generation) return false
+            if (text.isNotEmpty()) texts.add(text)
+            true
+        }
+
+        fun recordFailure(gen: Int, t: Throwable): Boolean = synchronized(lock) {
+            if (gen != generation) return false
+            failure = t
+            true
+        }
+
+        fun snapshotResult(): String? = synchronized(lock) {
+            if (failure != null) null else texts.joinToString(" ").trim()
+        }
+    }
+
     private var pieceStart = 0      // sample where the pending piece begins
     private var scanFrom = 0        // first frame not yet checked for a cut
-    @Volatile private var activeGen = 0
-    private var workerGen = 0
+    private val results = GenerationResults()
     private val queue = Channel<Piece>(Channel.UNLIMITED)
-    private val texts = ArrayList<String>()
-    @Volatile private var failure: Throwable? = null
     private var scanner: Job? = null
     private var worker: Job? = null
     private val model = OnDeviceStt.resolveModel(context, settings.sttModel)
@@ -291,16 +333,19 @@ class StreamingWhisper(
     fun start() {
         worker = scope.launch(Dispatchers.Default) {
             for (p in queue) {
-                if (failure != null) continue
-                if (p.gen != activeGen) {
+                if (p.gen != results.generation || results.hasFailure(p.gen)) {
                     doneSamples.addAndGet((p.range.last + 1 - p.range.first).toLong())
                     continue
                 }
-                if (p.gen != workerGen) {
-                    texts.clear()
-                    workerGen = p.gen
+                try {
+                    decode(p)
+                } catch (t: Throwable) {
+                    if (results.recordFailure(p.gen, t)) {
+                        Log.w(TAG, "piece failed", t)
+                    } else {
+                        Log.i(TAG, "ignoring failure from stale generation ${p.gen} != ${results.generation}", t)
+                    }
                 }
-                try { decode(p) } catch (t: Throwable) { failure = t; Log.w(TAG, "piece failed", t) }
                 val sec = (p.range.last + 1 - p.range.first) / SR.toFloat()
                 doneSamples.addAndGet((p.range.last + 1 - p.range.first).toLong())
                 TranscribeProgress.pieceDone(sec)
@@ -314,66 +359,84 @@ class StreamingWhisper(
         }
     }
 
+    private fun resetForGeneration(gen: Int) {
+        if (!results.switchTo(gen)) return
+        energies.clear()
+        vadFrames?.clear()
+        pieceStart = 0
+        scanFrom = 0
+        vadScanFrom = 0
+        pieces = 0
+        loudCuts = 0
+        vadCuts = 0
+        currentLevel = 0f
+        trustVad = false
+        quietRun = 0
+    }
+
     private fun scan() {
-        val gen = recorder.streamGeneration
-        if (gen != activeGen) {
-            activeGen = gen
-            energies.clear()
-            vadFrames?.clear()
-            pieceStart = 0
-            scanFrom = 0
-            vadScanFrom = 0
-            pieces = 0
-            loudCuts = 0
-            vadCuts = 0
-            currentLevel = 0f
-            trustVad = false
-        }
-        val len = recorder.rawLength()
-        val have = energies.size * FRAME
-        if (len - have >= FRAME) {
-            val pcm = recorder.gatedCopy(have, len - (len - have) % FRAME)
-            var off = 0
-            while (off + FRAME <= pcm.size) {
-                if (quiet != null) {
-                    quiet.feedPcm(pcm.copyOfRange(off, off + FRAME), FRAME, have + off + FRAME)
-                    quietRun = if (quiet.lastFrameSpeech) quietRun + 1 else 0
-                    energies.add(if (quietRun >= QUIET_SPEECH_RUN) 1f else 0f)
-                } else {
-                    energies.add(rms(pcm, off, off + FRAME))
+        for (attempt in 0..1) {
+            val gen = recorder.streamGeneration
+            resetForGeneration(gen)
+            val len = recorder.rawLength()
+            val have = energies.size * FRAME
+            if (len - have >= FRAME) {
+                val slice = recorder.gatedCopySnapshot(have, len - (len - have) % FRAME)
+                if (slice.generation != results.generation) {
+                    resetForGeneration(slice.generation)
+                    continue
                 }
-                off += FRAME
+                val pcm = slice.samples
+                var off = 0
+                while (off + FRAME <= pcm.size) {
+                    if (quiet != null) {
+                        quiet.feedPcm(pcm, off, FRAME, have + off + FRAME)
+                        quietRun = if (quiet.lastFrameSpeech) quietRun + 1 else 0
+                        energies.add(if (quietRun >= QUIET_SPEECH_RUN) 1f else 0f)
+                    } else {
+                        energies.add(rms(pcm, off, off + FRAME))
+                    }
+                    off += FRAME
+                }
             }
+            if (recorder.streamGeneration != results.generation) {
+                resetForGeneration(recorder.streamGeneration)
+                continue
+            }
+            if (vadFrames != null) recorder.speechFlags()?.let { vadFrames.addAll(framesFromFlags(it, vadFrames.size)) }
+            val lvl = if (quiet != null) 1f else level(energies)
+            currentLevel = lvl
+            if (vadFrames != null) {
+                val thr = maxOf(lvl * 0.1f, 1e-4f)
+                trustVad = vadTrusted(energies.count { it > thr }, vadFrames.count { it > 0.5f })
+            }
+            val curGen = results.generation
+            while (true) {
+                val c = if (quiet != null) {
+                    findCut(energies, pieceStart, scanFrom, lvl, QUIET_PAUSE_S, relax = true)?.let { Cut(it.first, it.second, false) }
+                } else {
+                    pickCut(energies, vadFrames, pieceStart, scanFrom, vadScanFrom, lvl)
+                } ?: break
+                enqueue(Piece(pieceStart until c.sample, gen = curGen))
+                pieces++
+                if (c.byVad) vadCuts++ else loudCuts++
+                pieceStart = c.sample
+                scanFrom = c.nextFrame
+                vadScanFrom = c.nextFrame
+            }
+            // Frames already checked can't start a new qualifying run on their own; keep a pause
+            // that is still growing (findCut walks back over it).
+            scanFrom = maxOf(scanFrom, energies.size)
+            if (vadFrames != null) vadScanFrom = maxOf(vadScanFrom, vadFrames.size)
+            break
         }
-        if (vadFrames != null) recorder.speechFlags()?.let { vadFrames.addAll(framesFromFlags(it, vadFrames.size)) }
-        val lvl = if (quiet != null) 1f else level(energies)
-        currentLevel = lvl
-        if (vadFrames != null) {
-            val thr = maxOf(lvl * 0.1f, 1e-4f)
-            trustVad = vadTrusted(energies.count { it > thr }, vadFrames.count { it > 0.5f })
-        }
-        while (true) {
-            val c = if (quiet != null) {
-                findCut(energies, pieceStart, scanFrom, lvl, QUIET_PAUSE_S, relax = true)?.let { Cut(it.first, it.second, false) }
-            } else {
-                pickCut(energies, vadFrames, pieceStart, scanFrom, vadScanFrom, lvl)
-            } ?: break
-            enqueue(Piece(pieceStart until c.sample, gen = activeGen))
-            pieces++
-            if (c.byVad) vadCuts++ else loudCuts++
-            pieceStart = c.sample
-            scanFrom = c.nextFrame
-            vadScanFrom = c.nextFrame
-        }
-        // Frames already checked can't start a new qualifying run on their own; keep a pause
-        // that is still growing (findCut walks back over it).
-        scanFrom = maxOf(scanFrom, energies.size)
-        if (vadFrames != null) vadScanFrom = maxOf(vadScanFrom, vadFrames.size)
     }
 
     private suspend fun decode(p: Piece) {
         val r = p.range
-        val pcm = recorder.gatedCopy(r.first, r.last + 1)
+        val slice = recorder.gatedCopySnapshot(r.first, r.last + 1)
+        if (slice.generation != p.gen || p.gen != results.generation) return
+        val pcm = slice.samples
         val samples = WavIo.toFloats(pcm)
         if (quiet != null) {
             if (!QuietSpeechDetector.hasSpeech(samples)) return
@@ -390,20 +453,32 @@ class StreamingWhisper(
                 return
             }
         }
+        val prevText = results.previousText(p.gen) ?: return
         val t0 = System.nanoTime()
-        val text = when (WhisperModelManager.model(model).engine) {
-            SpeechEngine.WHISPER -> LocalWhisperStt.transcribe(context, s, samples, bias(), previousText = texts.joinToString(" "))
-            else -> LocalSherpaStt.transcribe(context, s, samples)
-        }.trim()
+        val isWhisper = WhisperModelManager.model(model).engine == SpeechEngine.WHISPER
+        val text = OnDeviceStt.transcribe(
+            context,
+            s,
+            samples,
+            biasPrompt = if (isWhisper) bias() else null,
+            previousText = if (isWhisper) prevText else null,
+        ).trim()
         val ms = (System.nanoTime() - t0) / 1_000_000
         TranscribeProgress.record(model, pcm.size / SR.toFloat(), ms)
+        if (p.gen != results.generation) {
+            Log.i(TAG, "piece ${"%.1f".format(pcm.size / SR.toFloat())}s -> ${ms}ms (discarded stale gen ${p.gen} != ${results.generation})")
+            return
+        }
         if (dropsQuietTailHallucination(text, p.quietVoicedSamples, p.isQuietTail)) {
             Log.i(TAG, "piece ${"%.1f".format(pcm.size / SR.toFloat())}s -> ${ms}ms (dropped quiet tail hallucination: ${text.length} chars, voiced ${"%.2f".format(p.quietVoicedSamples / SR.toFloat())}s)")
             return
         }
+        if (!results.appendText(p.gen, text)) {
+            Log.i(TAG, "piece ${"%.1f".format(pcm.size / SR.toFloat())}s -> ${ms}ms (discarded stale gen ${p.gen} != ${results.generation})")
+            return
+        }
         Log.i(TAG, "piece ${"%.1f".format(pcm.size / SR.toFloat())}s -> ${ms}ms" +
             if (p.isQuietTail) " (quiet tail voiced ${"%.2f".format(p.quietVoicedSamples / SR.toFloat())}s)" else "")
-        if (text.isNotEmpty()) texts.add(text)
     }
 
     /**
@@ -432,7 +507,7 @@ class StreamingWhisper(
                 val toF = ((end + FRAME - 1) / FRAME).coerceIn(fromF, energies.size)
                 (fromF until toF).count { energies[it] >= 0.5f } * FRAME
             } else 0
-            enqueue(Piece(pieceStart until end, isQuietTail = isQuietTail, quietVoicedSamples = quietVoiced, gen = activeGen))
+            enqueue(Piece(pieceStart until end, isQuietTail = isQuietTail, quietVoicedSamples = quietVoiced, gen = results.generation))
         }
         queue.close()
         // What is still to decode now that the user has stopped: the tail plus any piece queued
@@ -448,8 +523,7 @@ class StreamingWhisper(
                 (vadFrames?.let { ", vad ${if (trustVad) "trusted" else "not trusted"}, vad pauses: ${pauseStats(it)}" } ?: ""))
         }
         Log.i(TAG, "finished: ${pieces + 1} pieces, wait after stop ${(System.nanoTime() - t0) / 1_000_000}ms")
-        if (failure != null) return null
-        return texts.joinToString(" ").trim()
+        return results.snapshotResult()
     }
 
     fun cancel() {

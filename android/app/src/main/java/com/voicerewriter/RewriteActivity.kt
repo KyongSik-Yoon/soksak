@@ -110,10 +110,14 @@ class RewriteActivity : ComponentActivity() {
         /** Re-transcribe a saved recording instead of opening the mic (see [PendingAudio]). */
         const val EXTRA_RETRY_ID = "com.voicerewriter.RETRY_ID"
 
-        /** Launch straight into a retry of the saved recording [id]. */
-        fun retryIntent(context: Context, id: String): Intent =
+        /** Optional model override when retrying a saved recording from Home. */
+        const val EXTRA_RETRY_MODEL = "com.voicerewriter.RETRY_MODEL"
+
+        /** Launch straight into a retry of the saved recording [id], optionally on [modelId]. */
+        fun retryIntent(context: Context, id: String, modelId: String? = null): Intent =
             Intent(context, RewriteActivity::class.java)
                 .putExtra(EXTRA_RETRY_ID, id)
+                .apply { if (!modelId.isNullOrBlank()) putExtra(EXTRA_RETRY_MODEL, modelId) }
 
         /**
          * How long the corrected text is shown before it auto-inserts — scaled to the
@@ -129,6 +133,7 @@ class RewriteActivity : ComponentActivity() {
     private lateinit var audioRecorder: AudioRecorder
     private var autoRecord: Boolean = false        // start recording on open (dictation)
     private var retryId: String? = null            // re-transcribe this saved recording instead
+    private var retryModelId: String? = null       // optional model override for retry
 
     /**
      * The durable recording this sheet is working on, if any. Compose state so the error
@@ -152,6 +157,7 @@ class RewriteActivity : ComponentActivity() {
 
         autoRecord = intent.getBooleanExtra(EXTRA_AUTO_RECORD, false)
         retryId = intent.getStringExtra(EXTRA_RETRY_ID)
+        retryModelId = intent.getStringExtra(EXTRA_RETRY_MODEL)
 
         // A retry from Home keeps its sheet: there is no focused field behind it, so with no
         // sheet the result would land on the clipboard with nothing on screen to say so.
@@ -188,7 +194,8 @@ class RewriteActivity : ComponentActivity() {
         // Through PcLink: with "PC only" the phone gets the text only if the PC could not take
         // it, which is after this activity has finished, hence the application context.
         val app = applicationContext
-        PcLink.deliver(s ?: Settings(), result) {
+        val effective = s ?: Settings()
+        PcLink.deliver(effective, result, enter = effective.pcEnter) {
             if (!OpenWisprAccessibilityService.enqueueInsert(result, s?.autoEnterMs() ?: 0L, s?.fieldOnScreen() == true)) {
                 (app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
                     .setPrimaryClip(ClipData.newPlainText("rewrite", result))
@@ -241,7 +248,7 @@ class RewriteActivity : ComponentActivity() {
     }
 
     private fun appLabel(pkg: String): String {
-        if (pkg.isBlank()) return "Dictation"
+        if (pkg.isBlank()) return tr("Dictation")
         return runCatching {
             val pm = packageManager
             pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
@@ -259,8 +266,8 @@ class RewriteActivity : ComponentActivity() {
         val channelId = "dictation_fix"
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             val ch = android.app.NotificationChannel(
-                channelId, "Dictation corrections", android.app.NotificationManager.IMPORTANCE_LOW,
-            ).apply { description = "Tap to fix a mis-heard name after dictation." }
+                channelId, tr("Dictation corrections"), android.app.NotificationManager.IMPORTANCE_LOW,
+            ).apply { description = tr("Tap to fix a mis-heard name after dictation.") }
             nm.createNotificationChannel(ch)
         }
         val pi = android.app.PendingIntent.getActivity(
@@ -269,8 +276,8 @@ class RewriteActivity : ComponentActivity() {
         )
         val notif = androidx.core.app.NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_mark)
-            .setContentTitle("Dictated ✓")
-            .setContentText("Got a name wrong? Tap to fix.")
+            .setContentTitle(tr("Dictated ✓"))
+            .setContentText(tr("Got a name wrong? Tap to fix."))
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_LOW)
             .setContentIntent(pi)
             .setOnlyAlertOnce(true)
@@ -304,11 +311,11 @@ class RewriteActivity : ComponentActivity() {
         return when {
             e is java.net.UnknownHostException || e is java.net.ConnectException ||
                 "unable to resolve host" in low || "failed to connect" in low ->
-                "No connection. Check your network, or switch to on-device in Settings."
+                tr("No connection. Check your network, or switch to on-device in Settings.")
             e is java.net.SocketTimeoutException || "timeout" in low || "timed out" in low ->
-                "That took too long. Try again."
+                tr("That took too long. Try again.")
             "401" in low || "403" in low || "unauthor" in low || "api key" in low || "invalid key" in low ->
-                "Check your API key in Settings."
+                tr("Check your API key in Settings.")
             else -> msg
         }
     }
@@ -330,6 +337,8 @@ class RewriteActivity : ComponentActivity() {
         var notice by remember { mutableStateOf<String?>(null) }  // soft, non-blocking note in REVIEW
         var streamJob by remember { mutableStateOf<Job?>(null) }
         var ampJob by remember { mutableStateOf<Job?>(null) }
+        var streaming by remember { mutableStateOf<StreamingWhisper?>(null) }
+        var transcribeProgress by remember { mutableStateOf(0f) }
         var pendingStart by remember { mutableStateOf(false) }
         var editing by remember { mutableStateOf(false) }
         var editText by remember { mutableStateOf("") }
@@ -343,12 +352,12 @@ class RewriteActivity : ComponentActivity() {
             ActivityResultContracts.RequestPermission()
         ) { granted ->
             if (granted) pendingStart = true
-            else { error = "Microphone permission denied."; stage = Stage.ERROR }
+            else { error = tr("Microphone permission denied."); stage = Stage.ERROR }
         }
 
         fun toReview(text: String) {
             // A blank result (e.g. cleanup or polish ate everything) should not leave an empty sheet.
-            if (text.isBlank()) { error = "Nothing to insert. Try again."; stage = Stage.ERROR; return }
+            if (text.isBlank()) { error = tr("Nothing to insert. Try again."); stage = Stage.ERROR; return }
             finalText = text; editText = text; countdown = 1f; editing = false
             // Dictation goes straight into the field unless the user asked to review first.
             // Inserting *is* the review: the text lands where they're already looking, with more
@@ -377,22 +386,51 @@ class RewriteActivity : ComponentActivity() {
          * attempt and every retry — a retry must not be a second, subtly different code path.
          * [recId] names the durable copy, if one could be written.
          */
-        fun runTranscription(s: Settings, samples: ShortArray, recId: String?) {
-            error = null; notice = null; finalText = ""
+        fun runTranscription(s: Settings, samples: ShortArray, recId: String?, stream: StreamingWhisper? = null) {
+            error = null; notice = null; finalText = ""; transcribeProgress = 0f
             recId?.let { PendingAudio.claim(it) }
             pendingId = recId
             stage = Stage.TRANSCRIBING
             streamJob = scope.launch {
+                val ticker = launch {
+                    while (isActive) {
+                        val f = TranscribeProgress.fraction(android.os.SystemClock.uptimeMillis()) ?: 0f
+                        transcribeProgress = f
+                        DictationStatus.progress.value = f
+                        delay(50L)
+                    }
+                }
                 try {
-                    val vocab = VocabRepository(this@RewriteActivity).get()
-                    // Personal vocab biases decoding (B3), then snaps
-                    // remaining near-misses afterward (B2).
-                    val bias = if (vocab.isEmpty()) null else VocabCorrector.biasPrompt(vocab)
-                    val raw = OnDeviceStt.transcribe(this@RewriteActivity, s, WavIo.toFloats(samples), bias)
+                    val host = (dictationHostPkg ?: OpenWisprAccessibilityService.lastHostPackage).orEmpty()
+                    val vocabRepo = VocabRepository(applicationContext)
+                    val vocab = vocabRepo.get()
+                    // 앱 컨텍스트에 맞춘 바이어스 프롬프트를 생성하고, 전사 후 단어장 교정을 적용한다.
+                    val bias = vocabRepo.biasPromptForPackage(host.ifBlank { null }).ifBlank { null }
+                    val raw = try {
+                        val streamed = stream?.finish()
+                        if (stream == null || HeadlessDictation.shouldFallbackWholeTake(streamed, samples.size)) {
+                            val floats = WavIo.toFloats(samples)
+                            TranscribeProgress.begin(
+                                OnDeviceStt.resolveModel(this@RewriteActivity, s.sttModel),
+                                floats.size / AudioRecorder.SAMPLE_RATE.toFloat(),
+                                android.os.SystemClock.uptimeMillis(),
+                            )
+                            OnDeviceStt.transcribe(this@RewriteActivity, s, floats, bias)
+                        } else {
+                            streamed.orEmpty()
+                        }
+                    } finally {
+                        ticker.cancel()
+                        TranscribeProgress.end()
+                    }
+                    transcribeProgress = 1f
+                    DictationStatus.progress.value = 1f
                     val text = if (vocab.isEmpty()) raw else VocabCorrector.correct(raw, vocab)
-                    if (text.isBlank()) { error = "Empty transcript. Try again."; stage = Stage.ERROR }
+                    if (text.isBlank()) { error = tr("Empty transcript. Try again."); stage = Stage.ERROR }
                     else process(s, text)
                 } catch (e: Exception) {
+                    ticker.cancel()
+                    TranscribeProgress.end()
                     // Deliberately does not touch the saved recording. This is exactly the
                     // failure the write-ahead copy exists for; deleting it here is what used
                     // to turn a transient error into permanently lost words.
@@ -404,13 +442,20 @@ class RewriteActivity : ComponentActivity() {
         /** Re-run the saved audio, optionally on a different engine. */
         fun retryTranscription(s: Settings) {
             val id = pendingId ?: return
-            val samples = PendingAudio.samples(this@RewriteActivity, id)
-            if (samples == null) {
-                error = "That recording is no longer on this device."
-                stage = Stage.ERROR
-                return
+            error = null; notice = null; finalText = ""
+            stage = Stage.TRANSCRIBING
+            streamJob?.cancel()
+            streamJob = scope.launch {
+                val samples = withContext(Dispatchers.IO) { PendingAudio.samples(this@RewriteActivity, id) }
+                if (!isActive) return@launch
+                if (samples == null) {
+                    BubbleService.instance?.showIdle()
+                    error = tr("That recording is no longer on this device.")
+                    stage = Stage.ERROR
+                    return@launch
+                }
+                runTranscription(s, samples, id)
             }
-            runTranscription(s, samples, id)
         }
 
         fun stopRecording(s: Settings) {
@@ -418,39 +463,74 @@ class RewriteActivity : ComponentActivity() {
             durationSec = ((System.currentTimeMillis() - recStartMs) / 1000L).toInt().coerceAtLeast(1)
             BubbleService.recordingStopper = null
             ampJob?.cancel()
+            val streamRef = streaming
+            streaming = null
+            transcribeProgress = 0f
             BubbleService.instance?.showIdle()
-            val samples = audioRecorder.stop()
+            stage = Stage.TRANSCRIBING
             val host = (dictationHostPkg ?: OpenWisprAccessibilityService.lastHostPackage).orEmpty()
-            val rejected = audioRecorder.gateRejection
-            if (samples == null && rejected != null) {
-                // The speaker gate matched none of it to the enrolled voice. Keep the speech so
-                // Retry (here or from Home) can transcribe it without the gate.
-                pendingId = PendingAudio.begin(
-                    this@RewriteActivity, rejected.samples, durationSec,
-                    appPackage = host, appLabel = appLabel(host),
-                    sttModel = s.sttModel,
-                )?.id
-                error = "Didn't sound like your registered voice, so nothing was typed. Retry to transcribe it anyway."
-                stage = Stage.ERROR
-                return
+            streamJob?.cancel()
+            streamJob = scope.launch {
+                val samples = withContext(Dispatchers.Default) { audioRecorder.stop() }
+                if (!isActive) {
+                    streamRef?.cancel()
+                    return@launch
+                }
+                if (audioRecorder.isolationFellBack) streamRef?.cancel()
+                val activeStream = streamRef.takeUnless { audioRecorder.isolationFellBack }
+                val rejected = audioRecorder.gateRejection
+                if (samples == null && rejected != null) {
+                    activeStream?.cancel()
+                    // The speaker gate matched none of it to the enrolled voice. Keep the speech so
+                    // Retry (here or from Home) can transcribe it without the gate.
+                    val label = appLabel(host)
+                    pendingId = withContext(Dispatchers.IO) {
+                        PendingAudio.begin(
+                            this@RewriteActivity,
+                            rejected.samples,
+                            durationSec,
+                            host,
+                            label,
+                            s.sttModel,
+                            reason = "gate_rejected",
+                            quietMode = s.quietMode,
+                            voiceIsolation = s.voiceIsolation,
+                        )?.id
+                    }
+                    BubbleService.instance?.showIdle()
+                    error = tr("Didn't sound like your registered voice, so nothing was typed. Retry to transcribe it anyway.")
+                    stage = Stage.ERROR
+                    return@launch
+                }
+                if (samples == null) {
+                    activeStream?.cancel()
+                    BubbleService.instance?.showIdle()
+                    error = tr("Didn't catch any audio. Tap and speak a little longer.")
+                    stage = Stage.ERROR
+                    return@launch
+                }
+                // Write-ahead: the take is on durable storage before the first transcription
+                // attempt, so a failure or process death doesn't take the recording with it.
+                val label = appLabel(host)
+                val rec = withContext(Dispatchers.IO) {
+                    PendingAudio.begin(
+                        this@RewriteActivity,
+                        samples,
+                        durationSec,
+                        host,
+                        label,
+                        s.sttModel,
+                        reason = "",
+                        quietMode = s.quietMode,
+                        voiceIsolation = s.voiceIsolation,
+                    )
+                }
+                runTranscription(s, samples, rec?.id, stream = activeStream)
             }
-            if (samples == null) {
-                error = "Didn't catch any audio. Tap and speak a little longer."
-                stage = Stage.ERROR
-                return
-            }
-            // Write-ahead: the take is on durable storage before the first transcription
-            // attempt, so a failure or process death doesn't take the recording with it.
-            val rec = PendingAudio.begin(
-                this@RewriteActivity, samples, durationSec,
-                appPackage = host, appLabel = appLabel(host),
-                sttModel = s.sttModel,
-            )
-            runTranscription(s, samples, rec?.id)
         }
 
         fun startRecording(s: Settings) {
-            error = null; notice = null; transcript = ""; finalText = ""; amps.clear()
+            error = null; notice = null; transcript = ""; finalText = ""; amps.clear(); transcribeProgress = 0f
             // "Keep history" off promises nothing is saved to disk. Clear anything a previous
             // session left behind (e.g. a crash mid-dictation) before this one writes its own.
             if (!DictationHistory.keepHistory(this@RewriteActivity)) {
@@ -461,6 +541,8 @@ class RewriteActivity : ComponentActivity() {
             // keeps its audio and stays retryable from Home; this take gets its own row.
             pendingId?.let { PendingAudio.release(it) }
             pendingId = null
+            streaming?.cancel()
+            streaming = null
             // Snapshot the target app now, while it still has focus, before our sheet or any
             // system window can steal it (otherwise the entry gets mislabelled, e.g. "System UI").
             dictationHostPkg = OpenWisprAccessibilityService.lastHostPackage
@@ -472,11 +554,26 @@ class RewriteActivity : ComponentActivity() {
                     quiet = s.quietMode,
                     speakerGate = s.speakerGate,
                     voiceIsolation = s.voiceIsolation,
+                    audioFocusMode = s.audioFocusMode,
+                    preferExternalMic = s.preferExternalMic,
                     onAutoStop = { stopRecording(s) },
                 )
             }
-            catch (e: Exception) { error = e.message ?: "Couldn't start the mic."; stage = Stage.ERROR; return }
+            catch (e: Exception) { error = e.message ?: tr("Couldn't start the mic."); stage = Stage.ERROR; return }
             stage = Stage.RECORDING
+            // 시트/리뷰 폴백 경로에서도 온디바이스 스트리밍 디코딩으로 대기 지연을 줄인다.
+            val host = dictationHostPkg
+            streaming = if (s.pipelinedWhisper && OnDeviceStt.isReady(applicationContext, s.sttModel)) {
+                var cached: String? = null
+                var loaded = false
+                StreamingWhisper(applicationContext, s, audioRecorder, scope) {
+                    if (!loaded) {
+                        cached = VocabRepository(applicationContext).biasPromptForPackage(host).ifBlank { null }
+                        loaded = true
+                    }
+                    cached
+                }.also { it.start() }
+            } else null
             BubbleService.instance?.showRecording()
             BubbleService.recordingStopper = { stopRecording(s) }
             ampJob?.cancel()
@@ -484,6 +581,7 @@ class RewriteActivity : ComponentActivity() {
                 while (isActive && audioRecorder.isRecording) {
                     val raw = audioRecorder.amplitude()
                     BubbleService.instance?.showAmplitude(raw)
+                    DictationStatus.silence.value = audioRecorder.silenceProgress()
                     amps.add(AudioRecorder.level(raw))
                     if (amps.size > 56) amps.removeAt(0)
                     delay(55)
@@ -505,7 +603,7 @@ class RewriteActivity : ComponentActivity() {
                 // spinner and start the moment it lands. With no download running there is
                 // nothing to wait for, so say so at once.
                 if (!WhisperModelManager.anyDownloading) {
-                    error = "On-device model not downloaded. Open Settings → Models & language."
+                    error = tr("On-device model not downloaded. Open Settings → Models & language.")
                     stage = Stage.ERROR
                     return
                 }
@@ -520,7 +618,7 @@ class RewriteActivity : ComponentActivity() {
                             return@launch
                         }
                     }
-                    error = "On-device model not downloaded. Open Settings → Models & language."
+                    error = tr("On-device model not downloaded. Open Settings → Models & language.")
                     stage = Stage.ERROR
                 }
                 return
@@ -544,6 +642,8 @@ class RewriteActivity : ComponentActivity() {
          */
         fun cancelAndFinish(discardAudio: Boolean = false) {
             streamJob?.cancel(); ampJob?.cancel()
+            streaming?.cancel(); streaming = null
+            TranscribeProgress.end()
             BubbleService.recordingStopper = null
             BubbleService.instance?.showIdle()
             audioRecorder.cancel()
@@ -565,11 +665,16 @@ class RewriteActivity : ComponentActivity() {
                 val rec = withContext(Dispatchers.IO) { PendingAudio.get(this@RewriteActivity, retry) }
                 val saved = withContext(Dispatchers.IO) { PendingAudio.samples(this@RewriteActivity, retry) }
                 if (rec == null || saved == null) {
-                    error = "That recording is no longer on this device."; stage = Stage.ERROR
+                    error = tr("That recording is no longer on this device."); stage = Stage.ERROR
                 } else {
                     durationSec = rec.durationSec
                     dictationHostPkg = rec.appPackage.ifBlank { null }
-                    runTranscription(s, saved, retry)
+                    val retrySettings = s.copy(
+                        sttModel = retryModelId?.takeIf { it.isNotBlank() } ?: s.sttModel,
+                        quietMode = rec.quietMode,
+                    )
+                    settings = retrySettings
+                    runTranscription(retrySettings, saved, retry)
                 }
             } else if (autoRecord) ensurePermissionThenRecord(s)
         }
@@ -598,6 +703,9 @@ class RewriteActivity : ComponentActivity() {
         }
         DisposableEffect(Unit) {
             onDispose {
+                streaming?.cancel()
+                streaming = null
+                TranscribeProgress.end()
                 BubbleService.recordingStopper = null
                 ampJob?.cancel()
                 BubbleService.instance?.showIdle()
@@ -624,24 +732,24 @@ class RewriteActivity : ComponentActivity() {
         BottomSheet(onScrimTap = { if (stage == Stage.RECORDING) onMicTap() else cancelAndFinish() }) {
             SheetHeader(
                 when (stage) {
-                    Stage.WAITING_MODEL -> "Finishing setup"
-                    Stage.RECORDING -> "Listening"
-                    Stage.TRANSCRIBING -> "Transcribing"
-                    Stage.REVIEW -> "Ready"
-                    else -> "Soksak"
+                    Stage.WAITING_MODEL -> tr("Finishing setup")
+                    Stage.RECORDING -> tr("Listening")
+                    Stage.TRANSCRIBING -> tr("Transcribing")
+                    Stage.REVIEW -> tr("Ready")
+                    else -> tr("Soksak")
                 }
             )
 
             when (stage) {
                 Stage.WAITING_MODEL -> {
-                    TranscribingRing("Finishing setup")
+                    TranscribingRing(tr("Finishing setup"))
                     Text(
-                        "Your speech model is still downloading. I'll start listening the moment it's ready.",
+                        tr("Your speech model is still downloading. I'll start listening the moment it's ready."),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = { cancelAndFinish() }) { Text("Cancel") }
+                        TextButton(onClick = { cancelAndFinish() }) { Text(tr("Cancel")) }
                     }
                 }
 
@@ -653,21 +761,21 @@ class RewriteActivity : ComponentActivity() {
                     // ran on and looked broken.
                     Text(
                         when {
-                            audioRecorder.vadActive -> "Speak now. I'll stop when you pause."
-                            else -> "Speak now. Tap Done when you're finished."
+                            audioRecorder.vadActive -> tr("Speak now. I'll stop when you pause.")
+                            else -> tr("Speak now. Tap Done when you're finished.")
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = { cancelAndFinish() }) { Text("Cancel") }
+                        TextButton(onClick = { cancelAndFinish() }) { Text(tr("Cancel")) }
                         TextButton(onClick = { onMicTap() }) {
-                            Icon(Icons.Default.Check, null, Modifier.size(18.dp)); Text("  Done")
+                            Icon(Icons.Default.Check, null, Modifier.size(18.dp)); Text("  " + tr("Done"))
                         }
                     }
                 }
 
-                Stage.TRANSCRIBING -> TranscribingRing("Transcribing")
+                Stage.TRANSCRIBING -> TranscribingRing(tr("Transcribing"), progress = transcribeProgress)
 
                 Stage.REVIEW -> {
                     if (editing) {
@@ -681,7 +789,7 @@ class RewriteActivity : ComponentActivity() {
                                 runCatching { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
                                 cancelAndFinish(discardAudio = true)
                             }) {
-                                Icon(Icons.Default.Close, null, Modifier.size(18.dp)); Text("  Discard")
+                                Icon(Icons.Default.Close, null, Modifier.size(18.dp)); Text("  " + tr("Discard"))
                             }
                             TextButton(onClick = {
                                 runCatching { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
@@ -689,7 +797,7 @@ class RewriteActivity : ComponentActivity() {
                                 recordHistory(transcript, editText, durationSec, edited = true)
                                 acceptVoice(editText, settings)
                             }) {
-                                Icon(Icons.Default.Check, null, Modifier.size(18.dp)); Text("  Insert")
+                                Icon(Icons.Default.Check, null, Modifier.size(18.dp)); Text("  " + tr("Insert"))
                             }
                         }
                     } else {
@@ -711,19 +819,19 @@ class RewriteActivity : ComponentActivity() {
                                 runCatching { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
                                 editing = true
                             }) {
-                                Icon(Icons.Default.Edit, null, Modifier.size(18.dp)); Text("  Edit")
+                                Icon(Icons.Default.Edit, null, Modifier.size(18.dp)); Text("  " + tr("Edit"))
                             }
                             Row {
                                 TextButton(onClick = {
                                     runCatching { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
                                     cancelAndFinish(discardAudio = true)
-                                }) { Text("Discard") }
+                                }) { Text(tr("Discard")) }
                                 TextButton(onClick = {
                                     runCatching { haptics.performHapticFeedback(HapticFeedbackType.LongPress) }
                                     recordHistory(transcript, finalText, durationSec, edited = false)
                                                     acceptVoice(finalText, settings)
                                 }) {
-                                    Icon(Icons.Default.Check, null, Modifier.size(18.dp)); Text("  Insert")
+                                    Icon(Icons.Default.Check, null, Modifier.size(18.dp)); Text("  " + tr("Insert"))
                                 }
                             }
                         }
@@ -741,7 +849,7 @@ class RewriteActivity : ComponentActivity() {
                     val saved = pendingId
                     if (saved != null) {
                         Text(
-                            "Your recording is saved on this device. Nothing was lost.",
+                            tr("Your recording is saved on this device. Nothing was lost."),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -751,12 +859,12 @@ class RewriteActivity : ComponentActivity() {
                             TextButton(onClick = {
                                 settings?.let { s -> retryTranscription(s) }
                             }) {
-                                Icon(Icons.Default.Refresh, null, Modifier.size(18.dp)); Text("  Retry")
+                                Icon(Icons.Default.Refresh, null, Modifier.size(18.dp)); Text("  " + tr("Retry"))
                             }
                         }
                         TextButton(onClick = { onMicTap() }) {
                             Icon(Icons.Default.Mic, null, Modifier.size(18.dp))
-                            Text(if (saved != null) "  Record again" else "  Try again")
+                            Text("  " + if (saved != null) tr("Record again") else tr("Try again"))
                         }
                     }
                 }
@@ -807,31 +915,56 @@ class RewriteActivity : ComponentActivity() {
         }
     }
 
-    /** Transcribing/Polishing: a rotating dusk ring around the mark. */
+    /** Transcribing/Polishing: a rotating dusk ring around the mark, or determinate progress when known. */
     @Composable
-    private fun TranscribingRing(label: String) {
+    private fun TranscribingRing(label: String, progress: Float = 0f) {
         val t = rememberInfiniteTransition(label = "ring")
         val angle by t.animateFloat(
             initialValue = 0f, targetValue = 360f,
             animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
             label = "spin",
         )
+        val clamped = progress.coerceIn(0f, 1f)
+        val trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 Canvas(Modifier.fillMaxSize()) {
-                    rotate(angle) {
-                        val w = 4.dp.toPx()
+                    val w = 4.dp.toPx()
+                    val arcTopLeft = Offset(w / 2f, w / 2f)
+                    val arcSize = Size(size.width - w, size.height - w)
+                    if (clamped > 0.01f) {
                         drawArc(
-                            brush = Brush.sweepGradient(
-                                listOf(BrandLavender.copy(alpha = 0f), BrandLavender, BrandViolet, BrandDusk),
-                            ),
+                            color = trackColor,
                             startAngle = 0f,
-                            sweepAngle = 300f,
+                            sweepAngle = 360f,
                             useCenter = false,
-                            topLeft = Offset(w / 2f, w / 2f),
-                            size = Size(size.width - w, size.height - w),
+                            topLeft = arcTopLeft,
+                            size = arcSize,
                             style = Stroke(width = w, cap = StrokeCap.Round),
                         )
+                        drawArc(
+                            brush = Brush.sweepGradient(listOf(BrandLavender, BrandViolet, BrandDusk, BrandLavender)),
+                            startAngle = -90f,
+                            sweepAngle = 360f * clamped,
+                            useCenter = false,
+                            topLeft = arcTopLeft,
+                            size = arcSize,
+                            style = Stroke(width = w, cap = StrokeCap.Round),
+                        )
+                    } else {
+                        rotate(angle) {
+                            drawArc(
+                                brush = Brush.sweepGradient(
+                                    listOf(BrandLavender.copy(alpha = 0f), BrandLavender, BrandViolet, BrandDusk),
+                                ),
+                                startAngle = 0f,
+                                sweepAngle = 300f,
+                                useCenter = false,
+                                topLeft = arcTopLeft,
+                                size = arcSize,
+                                style = Stroke(width = w, cap = StrokeCap.Round),
+                            )
+                        }
                     }
                 }
                 Icon(
@@ -842,7 +975,7 @@ class RewriteActivity : ComponentActivity() {
                 )
             }
             Text(
-                label.uppercase(),
+                if (clamped > 0.01f) "${label.uppercase()} ${(clamped * 100).toInt()}%" else label.uppercase(),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

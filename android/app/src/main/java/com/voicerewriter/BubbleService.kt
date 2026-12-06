@@ -6,6 +6,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -31,8 +32,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.runBlocking
@@ -141,7 +140,7 @@ class BubbleService : Service() {
     private var morph: ValueAnimator? = null
 
     /** Lives as long as the service; cancelled in [onDestroy]. */
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     /** Speech-model menu, opened by tapping the model tab under the bubble or flicking the bubble up. */
     private var picker: ModelPicker? = null
@@ -157,7 +156,7 @@ class BubbleService : Service() {
      * while RewriteActivity's `onDispose` resets the bubble as it finishes — which is the same
      * instant. Without this the green check would be wiped before a frame of it ever drew.
      */
-    private var holdUntil = 0L
+    @Volatile private var holdUntil = 0L
 
     // Field-gated visibility: when on (and accessibility is available), the bubble
     // only appears while a text field is focused — like a contextual keyboard key.
@@ -169,6 +168,7 @@ class BubbleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        syncUiLanguage()
         enterForeground()
         DictateWidget.refreshAll(this)
         gateSetting = true // if the read fails
@@ -177,6 +177,7 @@ class BubbleService : Service() {
         watchModelBadge()
         isRunning = true
         instance = this
+        BubbleTileService.requestRefresh(this)
         // If gated, start hidden until the accessibility service reports a focused field.
         applyGating(animate = false)
         // In case a field is already focused when the bubble starts, ask for a check.
@@ -189,29 +190,52 @@ class BubbleService : Service() {
      * Never crashes the service: preloads the cached Whisper context, which is reused across dictations.
      */
     private fun warmModels() {
-        CoroutineScope(Dispatchers.IO).launch {
+        serviceScope.launch(Dispatchers.IO) {
             try {
                 val s = SettingsRepository(applicationContext).get()
-                OnDeviceStt.warm(applicationContext, s.sttModel)
+                OnDeviceStt.warm(applicationContext, s.forDictation().sttModel)
             } catch (e: Exception) {
                 android.util.Log.w("BubbleService", "warmup skipped", e)
             }
         }
     }
 
-    /** Keep the bubble's model tab in step with the setting, wherever it gets changed. */
+    /** 메모리 압박 신호 시 유휴 STT/VoiceLock 네이티브 컨텍스트를 해제한다. */
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching { OnDeviceStt.trimMemory(aggressive = aggressive) }
+                runCatching { VoiceLockManager.trimMemory() }
+            }
+        }
+    }
+
+    /** 부팅·백그라운드 재기동 시 포그라운드 알림과 버블 알약이 저장된 UI 언어를 따르도록 동기화한다. */
+    private fun syncUiLanguage() {
+        runCatching {
+            val lang = runBlocking(Dispatchers.IO) { SettingsRepository(applicationContext).get().uiLanguage }
+            if (I18n.mode != lang) I18n.mode = lang
+        }
+    }
+
+    /** Keep the bubble's model tab and Auto Enter exclusions in step with settings, wherever changed. */
     private fun watchModelBadge() {
         serviceScope.launch {
             SettingsRepository(applicationContext).settings
-                .map { s ->
-                    Triple(
-                        s.forDictation().sttModel.ifBlank { WhisperModelManager.DEFAULT_MODEL },
-                        s.quietMode,
-                        s.voiceIsolation && !s.quietMode,
-                    )
-                }
-                .distinctUntilChanged()
-                .collect { (id, quiet, voiceIso) ->
+                .collect { s ->
+                    if (I18n.mode != s.uiLanguage) {
+                        I18n.mode = s.uiLanguage
+                        runCatching {
+                            getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification())
+                        }
+                    }
+                    OpenWisprAccessibilityService.autoEnterExcludedPackages = s.excludedPackageSet()
+                    val id = s.forDictation().sttModel.ifBlank { WhisperModelManager.DEFAULT_MODEL }
+                    val quiet = s.quietMode
+                    val voiceIso = s.voiceIsolation && !s.quietMode
                     bubble?.badge = WhisperModelManager.MODELS.firstOrNull { it.id == id }?.badge
                     bubble?.badgeQuiet = quiet
                     bubble?.badgeVoiceLock = voiceIso
@@ -224,18 +248,28 @@ class BubbleService : Service() {
      * the speech model and loads it in the background so the next dictation doesn't wait.
      */
     private fun showModelPicker() {
-        val v = bubble ?: return
+        if (!isRunning || bubble == null) return
         serviceScope.launch {
             val settings = SettingsRepository(applicationContext).get()
-            val (items, canIsolate) = withContext(Dispatchers.IO) {
+            val (items, canIsolate, lastText) = withContext(Dispatchers.IO) {
                 val models = WhisperModelManager.MODELS
                     .filter { WhisperModelManager.isReady(applicationContext, it.id) }
                     .map { ModelPicker.Item(it.id, it.label, it.badge) }
-                models to VoiceLockManager.canIsolate(applicationContext)
+                Triple(
+                    models,
+                    VoiceLockManager.canIsolate(applicationContext),
+                    LastDictation.get(applicationContext).trim(),
+                )
             }
+            val v = bubble ?: return@launch
+            if (!isRunning) return@launch
             val p = picker ?: ModelPicker(this@BubbleService, wm, overlayType).also { picker = it }
             val cw = params.width - 2 * pad()
             val left = params.x + pad()
+            val profiles = PcLink.parseProfiles(settings.pcProfiles)
+            val activeProfileName = if (profiles.size >= 2) {
+                (PcLink.activeProfile(settings) ?: profiles.first()).let { it.name.ifBlank { it.host } }
+            } else null
             p.show(
                 items = items,
                 currentId = settings.forDictation().sttModel.ifBlank { WhisperModelManager.DEFAULT_MODEL },
@@ -247,10 +281,7 @@ class BubbleService : Service() {
                 screenW = screenW(),
                 screenH = screenH(),
                 onPick = { id -> pickModel(id) },
-                onMore = {
-                    startActivity(Intent(this@BubbleService, SettingsActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                },
+                onMore = { openModelsSettings() },
                 quiet = settings.quietMode,
                 onQuiet = { on -> setQuietMode(on) },
                 voiceIsolation = settings.voiceIsolation && !settings.quietMode,
@@ -259,9 +290,44 @@ class BubbleService : Service() {
                 onPcSend = { cyclePcSend() },
                 pcType = settings.pcType,
                 onPcType = { togglePcType() },
+                pcProfileName = activeProfileName,
+                onPcProfile = { cyclePcProfile() },
                 autoEnter = settings.autoEnterSeconds,
                 onAutoEnter = { cycleAutoEnter() },
+                onFixLast = if (lastText.isNotEmpty()) { { openFixLastWord() } } else null,
+                onUndoLast = if (lastText.isNotEmpty()) { { undoLastInsert(lastText) } } else null,
             )
+        }
+    }
+
+    /** 버블 메뉴 하단 "Models…" 탭 시 설정의 Models & language 화면으로 바로 이동한다. */
+    fun openModelsSettings() {
+        startActivity(
+            Intent(this, SettingsActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(SettingsActivity.EXTRA_PAGE, "models"),
+        )
+    }
+
+    /** 직전 받아쓰기의 잘못 인식된 단어를 바로 교정하는 화면을 연다. */
+    private fun openFixLastWord() {
+        hapticStart()
+        startActivity(
+            Intent(this, FixDictationActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+
+    /** 직전에 입력창에 삽입된 텍스트를 되돌리고 결과를 버블 알약으로 알린다. */
+    private fun undoLastInsert(expectedText: String) {
+        val ok = OpenWisprAccessibilityService.instance?.undoLastInsert(expectedText) == true
+        if (ok) {
+            hapticEnd()
+            LastDictation.clear(applicationContext)
+            showStatusPill(tr("Undone"), INSERTED_HOLD_MS)
+        } else {
+            hapticThreshold()
+            showStatusPill(tr("Can't undo"), FALLBACK_HOLD_MS)
         }
     }
 
@@ -273,9 +339,9 @@ class BubbleService : Service() {
             val cur = repo.get()
             val s = cur.copy(quietMode = on, voiceIsolation = if (on) false else cur.voiceIsolation)
             repo.save(s)
+            if (isRunning && bubble != null) showModelPicker()
             withContext(Dispatchers.IO) { runCatching { OnDeviceStt.warm(applicationContext, s.forDictation().sttModel) } }
         }
-        mainHandler.postDelayed({ showModelPicker() }, 120)
     }
 
     /** Real-time VoxLock isolation on/off from the bubble menu; turns quiet mode off when enabled. */
@@ -287,9 +353,9 @@ class BubbleService : Service() {
             val cur = repo.get()
             val s = cur.copy(voiceIsolation = on, quietMode = if (on) false else cur.quietMode)
             repo.save(s)
+            if (isRunning && bubble != null) showModelPicker()
             withContext(Dispatchers.IO) { runCatching { OnDeviceStt.warm(applicationContext, s.forDictation().sttModel) } }
         }
-        mainHandler.postDelayed({ showModelPicker() }, 120)
     }
 
     /** In Quiet mode the menu picks Quiet mode's model; otherwise the normal one. */
@@ -351,12 +417,13 @@ class BubbleService : Service() {
         dark = isNightMode(),
     )
 
-    /** Re-reads the settings that decide the bubble's gate and the lock-screen tab. */
+    /** Re-reads the settings that decide the bubble's gate, Auto Enter exclusions and the lock-screen tab. */
     private fun readGateSettings() {
         try {
             val s = runBlocking { SettingsRepository(applicationContext).get() }
             gateSetting = gateFor(s)
             lockHandleWanted = !gateSetting && PcLink.configured(s)
+            OpenWisprAccessibilityService.autoEnterExcludedPackages = s.excludedPackageSet()
         } catch (_: Exception) {}
         OpenWisprAccessibilityService.refreshLockHandle()
     }
@@ -404,7 +471,7 @@ class BubbleService : Service() {
     private fun beginDictation(fromWidget: Boolean = false) {
         // A new take means the last one is not to be sent. Before the take's own state posts.
         mainHandler.post { cancelEnterNow() }
-        CoroutineScope(Dispatchers.Main).launch {
+        serviceScope.launch {
             val s = runCatching {
                 SettingsRepository(applicationContext).get().let { if (fromWidget) widgetTake(it) else it }.forDictation()
             }.getOrNull()
@@ -451,7 +518,7 @@ class BubbleService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Floating bubble", NotificationManager.IMPORTANCE_MIN)
+                NotificationChannel(CHANNEL_ID, tr("Floating bubble"), NotificationManager.IMPORTANCE_MIN)
             )
         }
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -462,8 +529,8 @@ class BubbleService : Service() {
         }
         return builder
             .setSmallIcon(R.drawable.ic_mark)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText("Tap to dictate · hold for the menu")
+            .setContentTitle(tr("Soksak"))
+            .setContentText(tr("Tap to dictate · hold for the menu"))
             .setOngoing(true)
             .build()
     }
@@ -602,6 +669,16 @@ class BubbleService : Service() {
                 dy <= -dp(FLICK_MIN_DP) && abs(dy) >= 1.5f * abs(dx)
         }
 
+        /**
+         * 녹음·변환 중 아래로 빠르게 휙 내리는 취소 제스처([isFlickUp]과 대칭).
+         */
+        fun isFlickDown(e: MotionEvent): Boolean {
+            val dx = e.rawX - downRawX
+            val dy = e.rawY - downRawY
+            return e.eventTime - e.downTime <= FLICK_MAX_MS &&
+                dy >= dp(FLICK_MIN_DP) && abs(dy) >= 1.5f * abs(dx)
+        }
+
         view.setOnTouchListener { _, e ->
             // A touch during the Auto Enter countdown stops it and does nothing else: no take,
             // no drag, no menu. The rest of that gesture is swallowed.
@@ -717,7 +794,20 @@ class BubbleService : Service() {
                     // Nothing the user meant: no tap, no flick, no dismiss — just re-dock.
                     val cancelled = e.action == MotionEvent.ACTION_CANCEL
                     if (cancelled) overDismiss = false
-                    if (!cancelled && moved && !overDismiss && recordingStopper == null && isFlickUp(e)) {
+                    val canCancelHeadless = HeadlessDictation.active &&
+                        (view.state == BubbleView.State.LISTENING || view.state == BubbleView.State.PROCESSING)
+                    if (!cancelled && moved && !overDismiss && canCancelHeadless && isFlickDown(e)) {
+                        hideDismiss()
+                        hideRails()
+                        overDismiss = false
+                        params.x = startX
+                        params.y = startY
+                        bubble?.let { wm.updateViewLayout(it, params) }
+                        hapticEnd()
+                        cancelHeadlessDictation()
+                        return@setOnTouchListener true
+                    }
+                    if (!cancelled && moved && !overDismiss && recordingStopper == null && !HeadlessDictation.active && isFlickUp(e)) {
                         // A quick upward flick isn't a move: put the bubble back where it was
                         // and open the model menu instead.
                         hideDismiss()
@@ -733,6 +823,16 @@ class BubbleService : Service() {
                     }
                     if (moved && overDismiss) {
                         vibrate(longArrayOf(0, 40))
+                        if (canCancelHeadless) {
+                            // 녹음·변환 중 X 영역으로 끌면 버블을 끄는 대신 진행 중인 받아쓰기만 취소한다.
+                            hideDismiss()
+                            hideRails()
+                            overDismiss = false
+                            params.y = clampY(startY)
+                            bubble?.let { wm.updateViewLayout(it, params) }
+                            cancelHeadlessDictation()
+                            return@setOnTouchListener true
+                        }
                         // Drag-to-dismiss is the user switching the bubble off, so it must not
                         // come back on the next boot. Note the position is deliberately NOT
                         // saved here: the last thing they did was drag it onto the dismiss
@@ -1122,7 +1222,7 @@ class BubbleService : Service() {
      * waveform; a flat waveform alone looked like the app had stopped (2026-11-24).
      */
     fun showVoiceUnheard(unheard: Boolean) {
-        mainHandler.post { bubble?.listeningNote = if (unheard) "No voice" else null }
+        mainHandler.post { bubble?.listeningNote = if (unheard) tr("No voice") else null }
     }
 
     fun showAmplitude(amp: Int) {
@@ -1208,7 +1308,8 @@ class BubbleService : Service() {
                     // does. Going back to idle looked the same as having sent it.
                     recording = true
                     ensureVisible()
-                    bubble?.pillLabel = "Not sent"
+                    bubble?.pillShowIcon = true
+                    bubble?.pillLabel = tr("Not sent")
                     setState(BubbleView.State.COPIED)
                     hold(FALLBACK_HOLD_MS)
                 }
@@ -1257,7 +1358,8 @@ class BubbleService : Service() {
             // gate could hide the bubble before the user has seen where their text went.
             recording = true
             ensureVisible()
-            bubble?.pillLabel = "Copied"
+            bubble?.pillShowIcon = true
+            bubble?.pillLabel = tr("Copied")
             setState(BubbleView.State.COPIED)
             hold(FALLBACK_HOLD_MS)
         }
@@ -1270,7 +1372,7 @@ class BubbleService : Service() {
     fun showAccessibilityStuck() {
         android.util.Log.w("BubbleService", "accessibility is on but not connected; text went to the clipboard")
         showClipboardFallback()
-        mainHandler.post { bubble?.pillLabel = "No access" }
+        mainHandler.post { bubble?.pillLabel = tr("No access") }
     }
 
     /**
@@ -1290,8 +1392,15 @@ class BubbleService : Service() {
             }
             recording = true
             ensureVisible()
+            bubble?.pillShowIcon = true
             // "PC clip": typing was asked for, the PC only allows its clipboard.
-            bubble?.pillLabel = if (!sent.ok) "No PC" else if (sent.clipboardOnly) "PC clip" else "To PC"
+            // "PC typed": typing + Enter was asked for, the PC only typed (Enter not allowed).
+            bubble?.pillLabel = when {
+                !sent.ok -> tr("No PC")
+                sent.clipboardOnly -> tr("PC clip")
+                sent.typedOnly -> tr("PC typed")
+                else -> tr("To PC")
+            }
             setState(BubbleView.State.COPIED)
             hold(FALLBACK_HOLD_MS)
         }
@@ -1306,7 +1415,8 @@ class BubbleService : Service() {
         mainHandler.post {
             recording = true
             ensureVisible()
-            bubble?.pillLabel = "Not you"
+            bubble?.pillShowIcon = true
+            bubble?.pillLabel = tr("Not you")
             setState(BubbleView.State.COPIED)
             hold(FALLBACK_HOLD_MS)
         }
@@ -1318,7 +1428,8 @@ class BubbleService : Service() {
         mainHandler.post {
             recording = true
             ensureVisible()
-            bubble?.pillLabel = "No text"
+            bubble?.pillShowIcon = true
+            bubble?.pillLabel = tr("No text")
             setState(BubbleView.State.COPIED)
             hold(FALLBACK_HOLD_MS)
         }
@@ -1330,9 +1441,40 @@ class BubbleService : Service() {
         mainHandler.post {
             recording = true
             ensureVisible()
-            bubble?.pillLabel = "Failed"
+            bubble?.pillShowIcon = true
+            bubble?.pillLabel = tr("Failed")
             setState(BubbleView.State.COPIED)
             hold(FALLBACK_HOLD_MS)
+        }
+    }
+
+    /** 타 앱 마이크 점유로 녹음이 무음 차단되었을 때 2.6초간 알약을 표시하고 대기 상태로 복귀한다. */
+    fun showMicSilenced() {
+        showStatusPill(tr("Mic busy"), FALLBACK_HOLD_MS)
+    }
+
+    /** 진행 중인 헤드리스 녹음·변환을 즉시 취소하고 취소 알약을 표시한다. */
+    private fun cancelHeadlessDictation() {
+        HeadlessDictation.cancel()
+        showCancelled()
+    }
+
+    /** 헤드리스 녹음·변환이 취소되었음을 버블 알약으로 짧게 알린 뒤 대기 상태로 복귀한다. */
+    fun showCancelled() {
+        showStatusPill(tr("Cancelled"), INSERTED_HOLD_MS)
+    }
+
+    /** 상태 안내 알약을 [holdMs] 동안 표시한 뒤 자동으로 대기 상태로 되돌린다. */
+    private fun showStatusPill(label: String, holdMs: Long, showIcon: Boolean = false) {
+        DictationStatus.phase.value = DictationStatus.Phase.IDLE
+        holdUntil = SystemClock.uptimeMillis() + holdMs
+        mainHandler.post {
+            recording = true
+            ensureVisible()
+            bubble?.pillShowIcon = showIcon
+            bubble?.pillLabel = label
+            setState(BubbleView.State.COPIED)
+            hold(holdMs)
         }
     }
 
@@ -1348,8 +1490,8 @@ class BubbleService : Service() {
             val s = repo.get()
             repo.save(s.copy(pcSend = PcLink.next(PcLink.mode(s))))
             refreshGating()
+            if (isRunning && bubble != null) showModelPicker()
         }
-        mainHandler.postDelayed({ showModelPicker() }, 120)
     }
 
     /** Next Auto Enter delay from the bubble menu; the menu reopens to show it. */
@@ -1359,8 +1501,8 @@ class BubbleService : Service() {
             val repo = SettingsRepository(applicationContext)
             val s = repo.get()
             repo.save(s.copy(autoEnterSeconds = nextAutoEnter(s.autoEnterSeconds)))
+            if (isRunning && bubble != null) showModelPicker()
         }
-        mainHandler.postDelayed({ showModelPicker() }, 120)
     }
 
     /** Clipboard or typing on the PC, from the bubble menu; the menu reopens to show it. */
@@ -1369,9 +1511,24 @@ class BubbleService : Service() {
         serviceScope.launch {
             val repo = SettingsRepository(applicationContext)
             val s = repo.get()
-            repo.save(s.copy(pcType = !s.pcType))
+            repo.save(PcLink.syncActiveProfileFields(s.copy(pcType = !s.pcType)))
+            if (isRunning && bubble != null) showModelPicker()
         }
-        mainHandler.postDelayed({ showModelPicker() }, 120)
+    }
+
+    /** 다음 PC 프로필로 순환 전환하고 메뉴를 다시 열어 현재 PC를 표시한다. */
+    private fun cyclePcProfile() {
+        hapticStart()
+        serviceScope.launch {
+            val repo = SettingsRepository(applicationContext)
+            val s = repo.get()
+            val next = PcLink.nextProfile(s)
+            if (next != s) {
+                repo.save(next)
+                refreshGating()
+            }
+            if (isRunning && bubble != null) showModelPicker()
+        }
     }
 
     private fun hold(ms: Long) {
@@ -1588,6 +1745,7 @@ class BubbleService : Service() {
         railRight = null
         isRunning = false
         if (instance === this) instance = null
+        BubbleTileService.requestRefresh(this)
         OpenWisprAccessibilityService.refreshLockHandle() // no bubble, no lock-screen tab
     }
 }

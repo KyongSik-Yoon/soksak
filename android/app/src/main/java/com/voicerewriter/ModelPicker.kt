@@ -68,9 +68,16 @@ class ModelPicker(
         /** What the PC does with the text ([Settings.pcType]); its row shows while sending. */
         pcType: Boolean = false,
         onPcType: () -> Unit = {},
+        /** Active PC profile name when 2+ profiles are saved; null hides the row. */
+        pcProfileName: String? = null,
+        onPcProfile: () -> Unit = {},
         /** Auto Enter delay in seconds ([Settings.autoEnterSeconds]); null hides the row. */
         autoEnter: Double? = null,
         onAutoEnter: () -> Unit = {},
+        /** 직전 받아쓰기 단어 교정 진입점(최근 받아쓰기가 있을 때만 표시). */
+        onFixLast: (() -> Unit)? = null,
+        /** 직전 삽입 텍스트 되돌리기 진입점(최근 받아쓰기가 있을 때만 표시). */
+        onUndoLast: (() -> Unit)? = null,
     ) {
         dismiss()
         val ink = if (dark) CREAM else INK
@@ -118,6 +125,12 @@ class ModelPicker(
                 dismiss()
                 onPcSend()
             })
+            if (pcProfileName != null) {
+                card.addView(switchRow(R.drawable.ic_menu_pc, tr("PC"), pcProfileName, accent, on, ink, sub, font) {
+                    dismiss()
+                    onPcProfile()
+                })
+            }
             if (on) {
                 val icon = if (pcType) R.drawable.ic_menu_keyboard else R.drawable.ic_clipboard
                 card.addView(switchRow(icon, tr("On the PC"), tr(PcLink.actionLabel(pcType)), sub, false, ink, sub, font) {
@@ -157,6 +170,21 @@ class ModelPicker(
                 setTextColor(sub)
                 setPadding(dp(16), dp(2), dp(16), dp(6))
             })
+        }
+        if (onFixLast != null || onUndoLast != null) {
+            card.addView(divider(dark))
+            if (onFixLast != null) {
+                card.addView(actionRow(R.drawable.ic_edit, tr("Fix last word"), sub, ink, font) {
+                    dismiss()
+                    onFixLast()
+                })
+            }
+            if (onUndoLast != null) {
+                card.addView(actionRow(R.drawable.ic_close, tr("Undo last insert"), sub, ink, font) {
+                    dismiss()
+                    onUndoLast()
+                })
+            }
         }
         card.addView(divider(dark))
         card.addView(row(tr("Models…"), null, false, sub, accent, font) { dismiss(); onMore() })
@@ -253,9 +281,29 @@ class ModelPicker(
                 setTextColor(if (on) tint else sub)
                 typeface = if (on) Typeface.create(font, Typeface.BOLD) else font
                 maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = dp(150)
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginStart = dp(20)
             })
+        }
+
+    /** 아이콘과 단일 라벨로 구성된 즉시 실행 액션 행(직전 단어 교정·직전 입력 되돌리기). */
+    private fun actionRow(
+        icon: Int,
+        label: String,
+        tint: Int,
+        ink: Int,
+        font: Typeface?,
+        onClick: () -> Unit,
+    ): View =
+        rowShell(onClick).apply {
+            addView(lead(ImageView(context).apply {
+                setImageResource(icon)
+                setColorFilter(tint)
+                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.START or Gravity.CENTER_VERTICAL)
+            }))
+            addView(name(label, ink, font), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
 
     /**

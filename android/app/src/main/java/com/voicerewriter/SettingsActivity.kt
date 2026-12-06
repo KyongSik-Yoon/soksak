@@ -18,6 +18,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -82,6 +83,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -109,14 +113,40 @@ import kotlinx.coroutines.withContext
  * Compare models) open it straight from the index. Changes persist immediately.
  */
 class SettingsActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_PAGE = "settings_page"
+
+        internal fun parsePage(raw: String?): SettingsPage? = when (raw?.trim()?.lowercase()) {
+            "models" -> SettingsPage.MODELS
+            "dictation", "recording" -> SettingsPage.DICTATION
+            "voice_lock", "voicelock" -> SettingsPage.VOICE_LOCK
+            "bubble" -> SettingsPage.BUBBLE
+            "send_to_pc", "pc" -> SettingsPage.PC
+            "privacy" -> SettingsPage.PRIVACY
+            "updates" -> SettingsPage.UPDATES
+            "trouble", "troubleshooting" -> SettingsPage.TROUBLE
+            "general" -> SettingsPage.GENERAL
+            else -> null
+        }
+    }
+
+    private var pendingPage by mutableStateOf<SettingsPage?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        pendingPage = parsePage(intent?.getStringExtra(EXTRA_PAGE))
         val repo = SettingsRepository(applicationContext)
         setContent {
             SoksakTheme {
                 Column(Modifier.fillMaxSize()) {
-                    Box(Modifier.weight(1f)) { SettingsScreen(repo) { lifecycleScope.launch { it() } } }
+                    Box(Modifier.weight(1f)) {
+                        SettingsScreen(
+                            repo = repo,
+                            initialPage = pendingPage,
+                            onInitialPageConsumed = { pendingPage = null },
+                        ) { lifecycleScope.launch { it() } }
+                    }
                     AppBottomBar(
                         AppTab.SETTINGS,
                         onHome = { AppNav.home(this@SettingsActivity) },
@@ -127,10 +157,21 @@ class SettingsActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        parsePage(intent.getStringExtra(EXTRA_PAGE))?.let { pendingPage = it }
+    }
 }
 
 @Composable
-internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Unit) -> Unit) {
+internal fun SettingsScreen(
+    repo: SettingsRepository,
+    initialPage: SettingsPage? = null,
+    onInitialPageConsumed: () -> Unit = {},
+    launch: (suspend () -> Unit) -> Unit,
+) {
     val context = LocalContext.current
     var loaded by remember { mutableStateOf(false) }
     // null is the index: a short grouped list. Every section lives on its own page, but all of
@@ -163,7 +204,12 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
     var pcHost by remember { mutableStateOf("") }
     var pcCode by remember { mutableStateOf("") }
     var pcType by remember { mutableStateOf(false) }
+    var pcEnter by remember { mutableStateOf(false) }
+    var pcProfiles by remember { mutableStateOf("") }
+    var pcActiveProfile by remember { mutableStateOf("") }
     var pcTestStatus by remember { mutableStateOf("") }
+    var showSaveProfileDialog by remember { mutableStateOf(false) }
+    var profileNameDraft by remember { mutableStateOf("") }
     var updateStatus by remember { mutableStateOf("") }
     val latestBuild = UpdateCheck.available // shared with Home's banner and dialog
     var updateProgress by remember { mutableStateOf<Float?>(null) }
@@ -171,6 +217,9 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
     var bubbleOnlyOnFields by remember { mutableStateOf(true) }
     var keepHistory by remember { mutableStateOf(DictationHistory.keepHistory(context)) }
     var audioKeepDays by remember { mutableStateOf(PendingAudio.keepDays(context)) }
+    var audioFocusMode by remember { mutableStateOf(AUDIO_FOCUS_OFF) }
+    var preferExternalMic by remember { mutableStateOf(false) }
+    var autoEnterExcludePackages by remember { mutableStateOf("") }
 
     // download tracking (a single in-flight download at a time)
     var dlId by remember { mutableStateOf<String?>(null) }
@@ -188,15 +237,48 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
     var vlEnrolling by remember { mutableStateOf(false) }
     var vlEnrollSec by remember { mutableFloatStateOf(0f) }
     var vlEnrollLevel by remember { mutableFloatStateOf(0f) }
-    // Enrollment takes one recording per VoiceEnrollment.PHRASES entry; a null slot is still to record.
+    // Enrollment takes one recording per VoiceEnrollment.activePhrases() entry; a null slot is still to record.
     var vlEnrollActive by remember { mutableStateOf(false) }
-    val vlClips = remember { mutableStateListOf<VoiceLockManager.EnrollClip?>(*arrayOfNulls(VoiceEnrollment.PHRASES.size)) }
+    val vlClips = remember { mutableStateListOf<VoiceLockManager.EnrollClip?>(*arrayOfNulls(VoiceEnrollment.activePhrases().size)) }
     var vlErrorMsg by remember { mutableStateOf<String?>(null) }
     var pendingDeleteVl by remember { mutableStateOf(false) }
+    var pendingClearAll by remember { mutableStateOf(false) }
     val enrollRecorder = remember { AudioRecorder(context.applicationContext) }
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    // Voice lock 실시간 테스트 미터 & 현재 환경 샘플 보강 상태
+    var vlLiveActive by remember { mutableStateOf(false) }
+    var vlLiveStopper by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var vlLiveSim by remember { mutableFloatStateOf(0f) }
+    var vlLiveRmsDb by remember { mutableFloatStateOf(-60f) }
+    var vlLiveClipped by remember { mutableStateOf(false) }
+    var vlLiveSpeech by remember { mutableStateOf(false) }
+    var vlLiveHasReading by remember { mutableStateOf(false) }
+    var vlLiveError by remember { mutableStateOf<String?>(null) }
+    var vlAppendRecording by remember { mutableStateOf(false) }
+    var vlAppending by remember { mutableStateOf(false) }
+    var vlAppendSec by remember { mutableFloatStateOf(0f) }
+    var vlAppendStatus by remember { mutableStateOf<String?>(null) }
+
+    fun stopLiveVoiceTest() {
+        vlLiveStopper?.invoke()
+        vlLiveStopper = null
+        vlLiveActive = false
+    }
 
     DisposableEffect(Unit) {
-        onDispose { enrollRecorder.cancel() }
+        onDispose {
+            stopLiveVoiceTest()
+            enrollRecorder.cancel()
+        }
+    }
+
+    DisposableEffect(page) {
+        onDispose {
+            if (page == SettingsPage.VOICE_LOCK) {
+                stopLiveVoiceTest()
+            }
+        }
     }
 
     val overlayLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -230,7 +312,9 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
         sttLanguage = DictationLanguage.normalize(s.sttLanguage)
         vadAutoStop = s.vadAutoStop; autoStopSeconds = s.autoStopSeconds; autoEnterSeconds = s.autoEnterSeconds; headlessRecording = s.headlessRecording; promptExample = s.promptExample; pipelinedWhisper = s.pipelinedWhisper; quietMode = s.quietMode; quietModel = s.quietModel; npuDiagnostics = s.npuDiagnostics; bubbleOnlyOnFields = s.bubbleOnlyOnFields
         speakerGate = s.speakerGate; voiceIsolation = s.voiceIsolation
-        pcSend = s.pcSend; pcHost = s.pcHost; pcCode = s.pcCode; pcType = s.pcType
+        audioFocusMode = s.audioFocusMode; preferExternalMic = s.preferExternalMic; autoEnterExcludePackages = s.autoEnterExcludePackages
+        pcSend = s.pcSend; pcHost = s.pcHost; pcCode = s.pcCode; pcType = s.pcType; pcEnter = s.pcEnter
+        pcProfiles = s.pcProfiles; pcActiveProfile = s.pcActiveProfile
         reviewBeforeInsert = s.reviewBeforeInsert
         uiLanguage = s.uiLanguage
         vlModelsReady = withContext(Dispatchers.IO) { VoiceLockManager.isModelsReady(context) }
@@ -245,6 +329,25 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
         notifOn = SetupUtils.notificationsGranted(context)
         micGranted = SetupUtils.micGranted(context)
         loaded = true
+    }
+
+    // 딥링크(soksak://pair) 등으로 특정 설정 페이지를 열어야 할 때 최신 PC 상태를 반영해 진입한다.
+    LaunchedEffect(initialPage) {
+        if (initialPage != null) {
+            if (initialPage == SettingsPage.PC) {
+                val s = repo.get()
+                pcSend = s.pcSend
+                pcHost = s.pcHost
+                pcCode = s.pcCode
+                pcType = s.pcType
+                pcEnter = s.pcEnter
+                pcProfiles = s.pcProfiles
+                pcActiveProfile = s.pcActiveProfile
+                pcTestStatus = ""
+            }
+            page = initialPage
+            onInitialPageConsumed()
+        }
     }
 
     // The bubble's menu writes these while this screen stays composed (it is a tab on Home, and
@@ -264,7 +367,18 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                 if (c.sttModel != null) sttModel = c.sttModel
                 if (c.pcSend != null) pcSend = c.pcSend
                 if (c.pcType != null) pcType = c.pcType
+                if (c.pcEnter != null) pcEnter = c.pcEnter
+                if (c.pcActiveProfile != null) {
+                    pcActiveProfile = c.pcActiveProfile
+                    pcProfiles = s.pcProfiles
+                    pcHost = s.pcHost
+                    pcCode = s.pcCode
+                    pcType = s.pcType
+                    pcEnter = s.pcEnter
+                    pcTestStatus = ""
+                }
                 if (c.voiceIsolation != null) voiceIsolation = c.voiceIsolation
+                if (c.autoEnterSeconds != null) autoEnterSeconds = c.autoEnterSeconds
             }
         }
     }
@@ -305,7 +419,7 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
     // answer changes while Settings is open.
     val fit = remember { DeviceFit.plan(context) }
     val recommendedId = fit.sttModel
-    val deviceHint = remember { DeviceFit.recommendationLabel(context) }
+    val deviceHint = remember(I18n.korean) { DeviceFit.recommendationLabel(context) }
 
     // Issue #53: a downloaded model you no longer want. Holds what's pending while the
     // confirmation is up; null when nothing is.
@@ -317,10 +431,14 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
     fun snapshot() = Settings(
         sttModel = sttModel.trim(), sttLanguage = sttLanguage,
         vadAutoStop = vadAutoStop, autoStopSeconds = autoStopSeconds, autoEnterSeconds = autoEnterSeconds, headlessRecording = headlessRecording, promptExample = promptExample, pipelinedWhisper = pipelinedWhisper, quietMode = quietMode, quietModel = quietModel, npuDiagnostics = npuDiagnostics, uiLanguage = uiLanguage, bubbleOnlyOnFields = bubbleOnlyOnFields,
-        pcSend = pcSend, pcHost = pcHost.trim(), pcCode = pcCode.trim(), pcType = pcType,
+        pcSend = pcSend, pcHost = pcHost.trim(), pcCode = pcCode.trim(), pcType = pcType, pcEnter = pcEnter,
+        pcProfiles = pcProfiles, pcActiveProfile = pcActiveProfile,
         reviewBeforeInsert = reviewBeforeInsert,
         hasCompletedOnboarding = true,
         speakerGate = speakerGate, voiceIsolation = voiceIsolation,
+        audioFocusMode = audioFocusMode,
+        preferExternalMic = preferExternalMic,
+        autoEnterExcludePackages = autoEnterExcludePackages,
     )
 
     // Persist silently on every change (the design saves immediately).
@@ -341,7 +459,14 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
         if (uri == null) return@rememberLauncherForActivityResult
         launch {
             val msg = try {
-                val json = Backup.encode(snapshot(), VocabRepository(context).rawJson())
+                val extra = Backup.ExtraPrefs(
+                    keepHistory = DictationHistory.keepHistory(context),
+                    pendingKeepDays = PendingAudio.keepDays(context),
+                    bubbleEnabled = BubblePrefs.enabled(context),
+                    bubbleX = BubblePrefs.x(context).takeIf { it != BubblePrefs.UNSET },
+                    bubbleY = BubblePrefs.y(context).takeIf { it != BubblePrefs.UNSET },
+                )
+                val json = Backup.encode(snapshot(), VocabRepository(context).rawJson() ?: "[]", extra)
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(json.toByteArray()) }
                 }
@@ -360,6 +485,24 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                 val restored = Backup.decode(text, repo.get())
                 restored.vocabJson?.let { VocabRepository(context).replaceJson(it) }
                 repo.save(restored.settings)
+                withContext(Dispatchers.IO) {
+                    restored.extraPrefs.keepHistory?.let { keep ->
+                        DictationHistory.setKeepHistory(context, keep)
+                        if (!keep) PendingAudio.purgeAll(context)
+                    }
+                    restored.extraPrefs.pendingKeepDays?.let { days ->
+                        PendingAudio.setKeepDays(context, days)
+                    }
+                    restored.extraPrefs.bubbleEnabled?.let { enabled ->
+                        BubblePrefs.setEnabled(context, enabled)
+                    }
+                    val bx = restored.extraPrefs.bubbleX
+                    val by = restored.extraPrefs.bubbleY
+                    if (bx != null && by != null) {
+                        BubblePrefs.setPosition(context, bx, by)
+                    }
+                }
+                BubbleService.instance?.refreshGating()
                 I18n.mode = restored.settings.uiLanguage
                 Toast.makeText(context, tr("Backup restored."), Toast.LENGTH_LONG).show()
                 // Every field on this screen is state read once at start; reread them all.
@@ -558,6 +701,74 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                 )
             }
 
+            if (showSaveProfileDialog) {
+                AlertDialog(
+                    onDismissRequest = { showSaveProfileDialog = false },
+                    title = { Text(tr("Save PC profile")) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                tr("Give this computer a short name so you can switch between PCs quickly."),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            KeyField(profileNameDraft, tr("e.g. Work laptop")) { profileNameDraft = it }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            val updated = PcLink.saveCurrentAsProfile(snapshot(), profileNameDraft)
+                            pcProfiles = updated.pcProfiles
+                            pcActiveProfile = updated.pcActiveProfile
+                            pcHost = updated.pcHost
+                            pcCode = updated.pcCode
+                            showSaveProfileDialog = false
+                            persist()
+                        }) { Text(tr("Save")) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showSaveProfileDialog = false }) { Text(tr("Cancel")) }
+                    },
+                )
+            }
+
+            if (pendingClearAll) {
+                AlertDialog(
+                    onDismissRequest = { pendingClearAll = false },
+                    title = { Text(tr("Clear all data?")) },
+                    text = {
+                        Text(
+                            tr("This permanently deletes your dictation history, stats, saved recordings, personal dictionary, and voice profile on this device. This cannot be undone."),
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            pendingClearAll = false
+                            launch {
+                                withContext(Dispatchers.IO) {
+                                    DictationHistory.clearFeed(context)
+                                    DictationHistory.clearStats(context)
+                                    LastDictation.set(context, "")
+                                    runCatching { java.io.File(context.applicationContext.filesDir, "last_dictation.txt").delete() }
+                                    PendingAudio.purgeAll(context)
+                                    VocabRepository(context).clear()
+                                    VoiceLockManager.clearProfile(context)
+                                }
+                                vlProfileReady = false
+                                if (voiceIsolation) {
+                                    voiceIsolation = false
+                                    persist()
+                                }
+                                Toast.makeText(context, tr("All on-device data cleared"), Toast.LENGTH_SHORT).show()
+                            }
+                        }) { Text(tr("Clear"), color = Color(0xFFB4502E)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingClearAll = false }) { Text(tr("Cancel")) }
+                    },
+                )
+            }
+
             // ---------------- INDEX ----------------
             if (shown == null) {
                 fun open(p: SettingsPage): () -> Unit = { page = p }
@@ -578,7 +789,15 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                     Card {
                         IndexRow(Icons.Outlined.ChatBubbleOutline, tr(SettingsPage.BUBBLE.title), if (bubbleOn) tr("On") else tr("Off"), open(SettingsPage.BUBBLE))
                         Divider()
-                        IndexRow(Icons.Outlined.Computer, tr(SettingsPage.PC.title), tr(PcLink.label(PcLink.mode(snapshot()))), open(SettingsPage.PC))
+                        val snapPc = snapshot()
+                        val pcModeIdx = PcLink.mode(snapPc)
+                        val activePcName = PcLink.activeProfile(snapPc)?.name?.takeIf { it.isNotBlank() }
+                        val pcSub = if (pcModeIdx != PcLink.OFF && activePcName != null) {
+                            "${tr(PcLink.label(pcModeIdx))} · $activePcName"
+                        } else {
+                            tr(PcLink.label(pcModeIdx))
+                        }
+                        IndexRow(Icons.Outlined.Computer, tr(SettingsPage.PC.title), pcSub, open(SettingsPage.PC))
                     }
                 }
                 Section(tr("Personalization")) {
@@ -685,9 +904,70 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                         persist()
                     }
                     Divider()
+                    Padded {
+                        val excludedCount = snapshot().excludedPackageSet().size
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Label(tr("Auto Enter excluded apps"))
+                            if (excludedCount > 0) {
+                                Badge(
+                                    trf("%s excluded", excludedCount),
+                                    MaterialTheme.colorScheme.primary,
+                                    MaterialTheme.colorScheme.primaryContainer,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            tr("Package names where Auto Enter is skipped (comma or newline separated, e.g. com.kakao.talk, com.Slack)."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        KeyField(
+                            value = autoEnterExcludePackages,
+                            placeholder = "com.kakao.talk, com.Slack",
+                            singleLine = false,
+                        ) {
+                            autoEnterExcludePackages = it
+                            persist()
+                        }
+                    }
+                    Divider()
+                    Padded {
+                        Label(tr("Audio focus while recording"))
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            tr("Choose what happens to music or videos playing on your phone while you dictate."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(11.dp))
+                        Segment(
+                            options = listOf(
+                                AUDIO_FOCUS_OFF to tr("Off"),
+                                AUDIO_FOCUS_DUCK to tr("Lower volume"),
+                                AUDIO_FOCUS_PAUSE to tr("Pause"),
+                            ),
+                            selected = audioFocusMode,
+                            onSelect = { mode ->
+                                audioFocusMode = mode
+                                persist()
+                            },
+                        )
+                    }
+                    Divider()
+                    ToggleRow(
+                        tr("Prefer Bluetooth or external mic"),
+                        tr("Route recording to a connected Bluetooth or wired microphone when available"),
+                        preferExternalMic,
+                    ) { preferExternalMic = it; persist() }
+                    Divider()
                     ToggleRow(
                         tr("Quiet mode"),
-                        tr("For whispering in a quiet office: keeps the whole recording, stops on your own voice level instead of the speech detector, and uses its own model. Also in the bubble's menu (tap the model tab under the bubble)."),
+                        tr("For whispering in a quiet office: keeps the whole recording, stops on your own voice level instead of the speech detector, and uses its own model. Also in the bubble's menu (hold or flick up on the bubble)."),
                         quietMode,
                     ) { quietMode = it; persist() }
                     if (quietMode) {
@@ -880,7 +1160,8 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 val vlStep = vlClips.indexOfFirst { it == null }
-                                val phraseCount = VoiceEnrollment.PHRASES.size
+                                val activePhrases = VoiceEnrollment.activePhrases()
+                                val phraseCount = activePhrases.size
                                 Text(
                                     when {
                                         vlEnrollActive && vlStep >= 0 -> trf("Phrase %s of %s — read it at your normal pace:", vlStep + 1, phraseCount)
@@ -894,7 +1175,7 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                                 )
                                 if (vlEnrollActive && vlStep >= 0) {
                                     Text(
-                                        "\"${VoiceEnrollment.PHRASES[vlStep]}\"",
+                                        "\"${activePhrases[vlStep]}\"",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
@@ -983,6 +1264,240 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                     }
                 }
             }
+            if (shown == SettingsPage.VOICE_LOCK && vlModelsReady && vlProfileReady) Section(tr("Voice test & tuning")) {
+                fun startLiveVoiceTest() {
+                    if (!micGranted) {
+                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        return
+                    }
+                    if (vlEnrollRecording || vlEnrolling || vlAppendRecording || vlAppending) return
+                    vlLiveError = null
+                    vlLiveHasReading = false
+                    vlLiveSim = 0f
+                    vlLiveRmsDb = -60f
+                    vlLiveClipped = false
+                    vlLiveSpeech = false
+                    vlLiveActive = true
+                    vlLiveStopper = VoiceLockManager.startLiveTest(
+                        context,
+                        { reading ->
+                            mainHandler.post {
+                                vlLiveSim = reading.similarity.coerceIn(0f, 1f)
+                                vlLiveRmsDb = reading.rmsDb
+                                vlLiveClipped = reading.clipped
+                                vlLiveSpeech = reading.speech
+                                vlLiveHasReading = true
+                            }
+                        },
+                        { err ->
+                            mainHandler.post {
+                                vlLiveActive = false
+                                vlLiveStopper = null
+                                vlLiveError = tr(err.ifBlank { "Couldn't start live voice test." })
+                            }
+                        },
+                    )
+                }
+
+                fun startRoomSampleAppend() {
+                    if (!micGranted) {
+                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        return
+                    }
+                    if (vlEnrollRecording || vlEnrolling || vlAppendRecording || vlAppending) return
+                    stopLiveVoiceTest()
+                    vlAppendStatus = null
+                    vlAppendSec = 0f
+                    try {
+                        enrollRecorder.start(
+                            vadAutoStop = false,
+                            rawCaptureOnly = true,
+                        )
+                        vlAppendRecording = true
+                        launch {
+                            val startedAt = System.currentTimeMillis()
+                            while (vlAppendRecording && enrollRecorder.isRecording) {
+                                val sec = (System.currentTimeMillis() - startedAt) / 1000f
+                                vlAppendSec = sec.coerceAtMost(3f)
+                                if (sec >= 3f) break
+                                kotlinx.coroutines.delay(55)
+                            }
+                            if (!vlAppendRecording) return@launch
+                            vlAppendRecording = false
+                            vlAppending = true
+                            val samples = withContext(Dispatchers.IO) { enrollRecorder.stop() }
+                            if (samples == null || samples.isEmpty()) {
+                                vlAppendStatus = tr("Didn't catch enough of your voice. Please read the phrase again.")
+                            } else {
+                                val result = withContext(Dispatchers.IO) {
+                                    VoiceLockManager.appendProfileSample(context, samples)
+                                }
+                                result.onSuccess { sim ->
+                                    vlAppendStatus = trf("Profile updated (similarity %s).", "%.2f".format(sim))
+                                    Toast.makeText(context, vlAppendStatus, Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    vlAppendStatus = tr(err.message ?: "Failed to save voice profile.")
+                                }
+                            }
+                            vlAppending = false
+                        }
+                    } catch (e: Exception) {
+                        vlAppendRecording = false
+                        vlAppendStatus = e.message ?: tr("Couldn't start the mic.")
+                    }
+                }
+
+                Card {
+                    Padded {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Label(tr("Live voice test"))
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    tr("Speak normally to check your CAM++ match score and microphone level in real time."),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (vlLiveActive) {
+                                PillOutline(tr("Stop")) { stopLiveVoiceTest() }
+                            } else {
+                                PillButton(tr("Start")) { startLiveVoiceTest() }
+                            }
+                        }
+
+                        if (vlLiveActive || vlLiveHasReading) {
+                            Spacer(Modifier.height(14.dp))
+                            val threshold = SpeakerGate.SIM_THRESHOLD
+                            val matched = vlLiveSpeech && vlLiveSim >= threshold
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    trf("Similarity %s", "%.2f".format(vlLiveSim)),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = when {
+                                        !vlLiveSpeech -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        matched -> Color(0xFF2E6F4E)
+                                        else -> Color(0xFFB4502E)
+                                    },
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (vlLiveClipped) {
+                                        Badge(tr("Clipping"), Color(0xFFB4502E), Color(0xFFFDE8E2))
+                                    }
+                                    Text(
+                                        trf("Input %s dB", vlLiveRmsDb.toInt()),
+                                        style = MonoEyebrow,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            val trackColor = MaterialTheme.colorScheme.surfaceVariant
+                            val barColor = when {
+                                !vlLiveSpeech -> MaterialTheme.colorScheme.outline
+                                matched -> Color(0xFF2E6F4E)
+                                else -> Color(0xFFB4502E)
+                            }
+                            val markerColor = MaterialTheme.colorScheme.onSurface
+                            Canvas(Modifier.fillMaxWidth().height(16.dp)) {
+                                val barH = 8.dp.toPx()
+                                val barTop = (size.height - barH) / 2f
+                                val r = CornerRadius(barH / 2f, barH / 2f)
+                                drawRoundRect(
+                                    color = trackColor,
+                                    topLeft = Offset(0f, barTop),
+                                    size = Size(size.width, barH),
+                                    cornerRadius = r,
+                                )
+                                val fillW = size.width * vlLiveSim.coerceIn(0f, 1f)
+                                if (fillW > 0f) {
+                                    drawRoundRect(
+                                        color = barColor,
+                                        topLeft = Offset(0f, barTop),
+                                        size = Size(fillW, barH),
+                                        cornerRadius = r,
+                                    )
+                                }
+                                val thresholdX = size.width * threshold.coerceIn(0f, 1f)
+                                drawLine(
+                                    color = markerColor,
+                                    start = Offset(thresholdX, 0f),
+                                    end = Offset(thresholdX, size.height),
+                                    strokeWidth = 2.dp.toPx(),
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    when {
+                                        !vlLiveSpeech -> tr("Silence")
+                                        matched -> tr("Matched your voice")
+                                        else -> tr("Below threshold")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    trf("Threshold %s", "%.2f".format(threshold)),
+                                    style = MonoEyebrow,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        vlLiveError?.let { err ->
+                            Spacer(Modifier.height(8.dp))
+                            Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    Divider()
+                    Padded {
+                        Label(tr("Reinforce with current room sample"))
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            tr("Record 3 seconds of your voice here to adapt your profile to this environment."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        when {
+                            vlAppendRecording -> {
+                                LinearProgressIndicator(
+                                    progress = { (vlAppendSec / 3f).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(3.dp)),
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    trf("Recording sample… %ss / 3.0s", "%.1f".format(vlAppendSec)),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            vlAppending -> {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    Text(tr("Updating voice profile…"), style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            else -> {
+                                PillOutline(tr("Add room sample")) { startRoomSampleAppend() }
+                            }
+                        }
+                        vlAppendStatus?.let { status ->
+                            Spacer(Modifier.height(8.dp))
+                            Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
 
             // ---------------- BUBBLE ----------------
             if (shown == SettingsPage.BUBBLE) Section {
@@ -1011,14 +1526,59 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                     Padded {
                         Text(tr("Copies each dictation to the clipboard of your computer, directly over Tailscale. The computer runs soksak-daemon; `soksak-daemon pair` there shows the address and code. Nothing is sent while this is set to this phone only."),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            PillOutline(tr("Paste pairing link")) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                val clip = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                val parsed = PcLink.parsePairUri(clip)
+                                if (parsed == null) {
+                                    pcTestStatus = tr("No soksak://pair link found on clipboard.")
+                                } else {
+                                    val updated = PcLink.applyPairInfo(snapshot(), parsed)
+                                    pcHost = updated.pcHost
+                                    pcCode = updated.pcCode
+                                    pcType = updated.pcType
+                                    pcEnter = updated.pcEnter
+                                    pcProfiles = updated.pcProfiles
+                                    pcActiveProfile = updated.pcActiveProfile
+                                    pcTestStatus = trf("Filled from pairing link (%s).", parsed.name.ifBlank { parsed.host })
+                                    persist()
+                                }
+                            }
+                            if (pcHost.isNotBlank() && PcLink.normalizeCode(pcCode).isNotEmpty()) {
+                                PillOutline(tr("Save profile")) {
+                                    val active = PcLink.activeProfile(snapshot())
+                                    profileNameDraft = if (active != null && active.host.equals(pcHost.trim(), ignoreCase = true)) {
+                                        active.name
+                                    } else {
+                                        pcHost.trim()
+                                    }
+                                    showSaveProfileDialog = true
+                                }
+                            }
+                        }
                         Spacer(Modifier.height(12.dp))
                         Label(tr("PC address"))
                         Spacer(Modifier.height(6.dp))
-                        KeyField(pcHost, "100.x.y.z:${PcLink.DEFAULT_PORT}") { pcHost = it; pcTestStatus = ""; persist() }
+                        KeyField(pcHost, "100.x.y.z:${PcLink.DEFAULT_PORT}") {
+                            pcHost = it
+                            pcTestStatus = ""
+                            val active = PcLink.activeProfile(snapshot())
+                            if (active != null && !active.host.equals(it.trim(), ignoreCase = true)) {
+                                pcActiveProfile = ""
+                            }
+                            persist()
+                        }
                         Spacer(Modifier.height(12.dp))
                         Label(tr("Pairing code"))
                         Spacer(Modifier.height(6.dp))
-                        KeyField(pcCode, "ABCDE-FGHJK", secret = true) { pcCode = it; pcTestStatus = ""; persist() }
+                        KeyField(pcCode, "ABCDE-FGHJK", secret = true) {
+                            pcCode = it
+                            pcTestStatus = ""
+                            pcProfiles = PcLink.syncActiveProfileFields(snapshot()).pcProfiles
+                            persist()
+                        }
                         Spacer(Modifier.height(12.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(pcTestStatus.ifBlank { tr("Check that the computer answers.") },
@@ -1030,10 +1590,13 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                                 } else {
                                     pcTestStatus = tr("Connecting…")
                                     launch {
-                                        val sent = PcLink.send(pcHost, pcCode, "", pcType)
+                                        val sent = PcLink.send(pcHost, pcCode, "", pcType, pcEnter)
                                         pcTestStatus = tr(sent.error
-                                            ?: if (sent.clipboardOnly) "Connected. This computer only allows its clipboard; typing needs allow_type = true in its soksak-daemon config."
-                                            else "Connected.")
+                                            ?: when {
+                                                sent.clipboardOnly -> "Connected. This computer only allows its clipboard; typing needs allow_type = true in its soksak-daemon config."
+                                                sent.typedOnly -> "Connected. Typing works, but this computer did not allow Auto Enter (set allow_enter = true in its soksak-daemon config)."
+                                                else -> "Connected."
+                                            })
                                     }
                                 }
                             }
@@ -1060,7 +1623,87 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                         trf("%s · tap to change", tr(PcLink.actionLabel(pcType))) + "\n" +
                             tr(if (pcType) "Typed into the window that has focus there, and copied too. The computer must allow it: allow_type = true in its soksak-daemon config."
                                else "Copied to its clipboard; paste it where you want it."),
-                    ) { pcType = !pcType; pcTestStatus = ""; persist() }
+                    ) {
+                        pcType = !pcType
+                        pcTestStatus = ""
+                        pcProfiles = PcLink.syncActiveProfileFields(snapshot()).pcProfiles
+                        persist()
+                    }
+                    if (pcType) {
+                        Divider()
+                        ToggleRow(
+                            tr("PC Auto Enter"),
+                            tr("Presses Enter on the PC after typing. Only works when allow_enter = true is set in soksak-daemon config."),
+                            pcEnter,
+                        ) {
+                            pcEnter = it
+                            pcTestStatus = ""
+                            pcProfiles = PcLink.syncActiveProfileFields(snapshot()).pcProfiles
+                            persist()
+                        }
+                    }
+                }
+            }
+            val savedPcProfiles = if (shown == SettingsPage.PC) PcLink.parseProfiles(pcProfiles) else emptyList()
+            if (shown == SettingsPage.PC && savedPcProfiles.isNotEmpty()) Section(tr("Saved PCs")) {
+                Card {
+                    savedPcProfiles.forEachIndexed { idx, profile ->
+                        if (idx > 0) Divider()
+                        val selected = profile.id == pcActiveProfile
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable {
+                                    val switched = PcLink.selectProfile(snapshot(), profile.id)
+                                    pcActiveProfile = switched.pcActiveProfile
+                                    pcHost = switched.pcHost
+                                    pcCode = switched.pcCode
+                                    pcType = switched.pcType
+                                    pcEnter = switched.pcEnter
+                                    pcTestStatus = ""
+                                    persist()
+                                }
+                                .padding(16.dp, 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        profile.name.ifBlank { profile.host },
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    if (selected) Badge(tr("Active"), Color(0xFF2E6F4E), Color(0xFFDCEFE2))
+                                }
+                                Text(
+                                    profile.host,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    val updated = PcLink.deleteProfile(snapshot(), profile.id)
+                                    pcProfiles = updated.pcProfiles
+                                    pcActiveProfile = updated.pcActiveProfile
+                                    pcHost = updated.pcHost
+                                    pcCode = updated.pcCode
+                                    pcType = updated.pcType
+                                    pcEnter = updated.pcEnter
+                                    pcTestStatus = ""
+                                    persist()
+                                },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.Delete,
+                                    contentDescription = trf("Delete %s", profile.name.ifBlank { profile.host }),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1096,17 +1739,7 @@ internal fun SettingsScreen(repo: SettingsRepository, launch: (suspend () -> Uni
                     }
                     Divider()
                     NavRow(tr("Clear all data"), danger = true, icon = Icons.Default.Delete) {
-                        launch {
-                            DictationHistory.all(context).forEach { DictationHistory.delete(context, it.id) }
-                            PendingAudio.purgeAll(context)
-                            VoiceLockManager.clearProfile(context)
-                            vlProfileReady = false
-                            if (voiceIsolation) {
-                                voiceIsolation = false
-                                persist()
-                            }
-                        }
-                        Toast.makeText(context, tr("On-device history cleared"), Toast.LENGTH_SHORT).show()
+                        pendingClearAll = true
                     }
                 }
             }
@@ -1618,11 +2251,17 @@ private fun NavRow(title: String, subtitle: String? = null, danger: Boolean = fa
 }
 
 @Composable
-private fun KeyField(value: String, placeholder: String, secret: Boolean = false, onChange: (String) -> Unit) {
+private fun KeyField(
+    value: String,
+    placeholder: String,
+    secret: Boolean = false,
+    singleLine: Boolean = true,
+    onChange: (String) -> Unit,
+) {
     val cs = MaterialTheme.colorScheme
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).background(cs.surface).border(1.5.dp, cs.outline, RoundedCornerShape(11.dp)).padding(13.dp)) {
         BasicTextField(
-            value = value, onValueChange = onChange, singleLine = true,
+            value = value, onValueChange = onChange, singleLine = singleLine,
             visualTransformation = if (secret) androidx.compose.ui.text.input.PasswordVisualTransformation()
                 else androidx.compose.ui.text.input.VisualTransformation.None,
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = cs.onSurface),
