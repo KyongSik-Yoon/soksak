@@ -3,6 +3,11 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-06 — 소셜 프리뷰 새 아이콘 통일, 구 LLM 잔재 문구 정리 및 설정 인덱스 실시간 요약 (`b4bf832`, build-204)
+- `docs/assets/social-preview.png`(1280×640)를 새 'S' 파동 리본 아이콘·버블로 재생성해 GitHub·웹 브랜드를 통일했다.
+- `RewriteActivity.kt`의 구 클라우드·API 키 오류 문구와 `AccessibilityConsent.kt` 영문 원문의 `rewritten` 표현을 100% 온디바이스 문구로 정리하고 `CLAUDE.md`의 아이콘·버블 메뉴 설명을 최신화했다.
+- 설정 탭 목록(`SettingsActivity.kt`)의 `모델 · 언어`, `녹음 · 입력`, `내 목소리 학습 · 차단`, `개인정보` 행에 현재 활성 설정을 실시간 요약으로 표시하도록 개선했다. 순수 Kotlin 변경이라 `build-203`에서 동적 코드 패치로 바로 반영된다. 폰 확인 전.
+
 ## 2026-12-06 — 앱 아이콘·브랜드 마크 'S' 파동 리본(D 시안) 전면 개편 (`05e1ae7`, build-203)
 - 기존 단색 선화 말풍선 아이콘을 Dusk 그라데이션 배경 위 투톤 'S' 파동 리본 모노그램(D 시안)으로 전면 교체했다. Android Adaptive Icon(`ic_launcher_background`/`ic_launcher_foreground`), 전용 모노크롬 레이어(`ic_launcher_monochrome`), API 24-25 폴백, Android 12+ 스플래시(`splash_logo`), 공용 UI 마크(`ic_mark`, 투톤 알파), `AppBottomBar` 홈 탭 아이콘 분리(`Icons.Filled/Outlined.Home`), `docs/assets/icon.svg`·`docs/index.html`까지 일괄 통일했다. 리소스 변경이므로 전체 APK 설치 1회가 필요하다. 폰 확인 전.
 
