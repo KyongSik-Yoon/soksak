@@ -49,7 +49,7 @@ fun AccessibilityConsentDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
         text = {
             Column {
                 Text(
-                    tr("Soksak uses Android's Accessibility service for one job: typing your dictated and rewritten text into the field you're focused on."),
+                    tr("Soksak uses Android's Accessibility service for one job: typing your dictated text into the field you're focused on."),
                     style = MaterialTheme.typography.bodyLarge,
                     color = cs.onSurfaceVariant,
                 )

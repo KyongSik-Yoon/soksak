@@ -488,7 +488,7 @@ object I18n {
 
         // Phase 5: AccessibilityConsent
         "Turn on auto-insert" to "자동 입력 켜기",
-        "Soksak uses Android's Accessibility service for one job: typing your dictated and rewritten text into the field you're focused on." to
+        "Soksak uses Android's Accessibility service for one job: typing your dictated text into the field you're focused on." to
             "속삭은 Android 접근성 서비스를 오직 한 가지 목적에만 사용해요: 받아쓴 글을 현재 선택된 입력창에 바로 써 넣는 일이에요.",
         "What it accesses" to "접근하는 내용",
         "The text field you're currently focused in, so it can place your text there." to
@@ -577,10 +577,17 @@ object I18n {
         "Tap to fix a mis-heard name after dictation." to "받아쓰기 후 잘못 인식된 이름이나 단어를 탭해서 바로 고쳐요.",
         "Dictated ✓" to "받아쓰기 완료 ✓",
         "Got a name wrong? Tap to fix." to "틀린 단어가 있나요? 탭해서 고치세요.",
-        "No connection. Check your network, or switch to on-device in Settings." to
-            "네트워크에 연결할 수 없어요. 연결을 확인하거나 설정에서 기기 내 모델로 전환해 주세요.",
         "That took too long. Try again." to "응답 시간이 초과됐어요. 다시 시도해 주세요.",
-        "Check your API key in Settings." to "설정에서 API 키를 확인해 주세요.",
+        "Not enough memory for this model. Try a smaller model in Settings." to
+            "이 모델을 돌리기에 메모리가 부족해요. 설정에서 더 작은 모델을 선택해 보세요.",
+        "Transcription failed. Try again." to "변환에 실패했어요. 다시 시도해 주세요.",
+        "Auto Enter %ss" to "자동 엔터 %s초",
+        "Auto-stop %ss" to "자동 중지 %s초",
+        "Auto-stop off" to "자동 중지 꺼짐",
+        "Not enrolled yet" to "아직 등록되지 않음",
+        "Registered" to "등록됨",
+        "History off" to "기록 보관 꺼짐",
+        "Keep history · %s" to "기록 보관 · %s",
         "Microphone permission denied." to "마이크 권한이 거부됐어요.",
         "Nothing to insert. Try again." to "입력할 내용이 없어요. 다시 시도해 주세요.",
         "On-device model not downloaded. Open Settings → Models & language." to

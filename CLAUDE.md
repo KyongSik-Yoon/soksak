@@ -15,7 +15,7 @@
   플로팅 버튼 사용성을 **로컬 Whisper**로 구현한다. 앱스토어 배포 없음, 개인용.
 - 원본: RohitAg13/openWispr (MIT). 포크 네트워크에서 분리(detach). 2026-11-10 공개 전환(저작권 점검·고지·서명 키 교체·앱 ID 변경 후). 원본 업데이트는 `upstream` remote로 수동 반영.
 - 이름: 2026-11-10 OpenWispr → **속삭(Soksak)**으로 바꿨다. 원작이 Play 스토어에 같은 이름으로 있어 혼동을 피하고, README 맨 위에 포크임을 밝힌다.
-  저장소도 `soksak`으로 rename(옛 주소는 GitHub가 리다이렉트). 아이콘은 말풍선+음파 마크(`ic_mark`), 런처·스플래시 배경은 자주색 #3B2F4A.
+  저장소도 `soksak`으로 rename(옛 주소는 GitHub가 리다이렉트). 아이콘은 Dusk 그라데이션 배경 위 투톤 'S' 파동 리본 모노그램(`ic_mark` · `ic_launcher_foreground` · `ic_launcher_monochrome`), 스플래시 배경은 자주색 #3B2F4A.
   앱 색도 원작의 코랄 "muted sunset"에서 보라 계열 "dusk"(`android/app/src/main/java/com/voicerewriter/ui/Theme.kt`, 버블·모델 메뉴·레일은 같은 값을 자체 상수로)로 바꿨다 — 원작과 똑같아 보이지 않게. 레이아웃·폰트는 원작 것 유지.
   화면 문구만 바꾸고 저장·등록된 식별자는 유지: `OpenWisprAccessibilityService`(접근성 활성화가 컴포넌트 이름에 묶임), 로그 태그 `OpenWisprA11y`,
   Kotlin 패키지 `com.voicerewriter`. 앱 ID는 공개 준비 때 서명 키와 함께 바꿨다(아래 빌드·배포 절).
@@ -121,7 +121,7 @@
   버블 창(`TYPE_APPLICATION_OVERLAY`)은 잠금화면 아래에 그려져서 접근성 서비스가 `TYPE_ACCESSIBILITY_OVERLAY` 창으로 따로 띄운다 — 이 창 종류는 그 서비스의 WindowManager로만 붙일 수 있어 서비스가 소유한다. 잠금 상태 콜백이 앱에 없어 SCREEN_ON/OFF·USER_PRESENT마다 `isKeyguardLocked`·`isInteractive`를 다시 보고, USER_PRESENT 뒤에는 다음 SCREEN_OFF까지 띄우지 않으며, 떠 있는 동안 창 변경 접근성 이벤트마다 다시 본다 — build-160에서 잠금을 풀어도 남았다(USER_PRESENT 때 아직 잠김으로 읽혔거나 안 왔을 것, 로그로는 미확인). 로그 `lock handle shown/removed/tapped/moved`(태그 `OpenWisprA11y`).
   번인 방지(2026-11-29): 화면이 켜진 잠금화면에 표시 중인 동안만 `Intent.ACTION_TIME_TICK`(1분 주기 시스템 브로드캐스트, 추가 웨이크업 없음)을 받아 `System.currentTimeMillis() / 60_000L` 기준 삼각파(`LockHandle.shiftSlot`)로 매 분 4dp씩 버블 자리 ±64dp(64분 왕복, 탭 높이 64dp의 2배) 범위를 부드럽게 오간다. 화면 꺼짐·AOD·잠금 해제 중에는 뷰와 리시버를 모두 내려 오버헤드와 번인 위험을 없앤다.
 - 모델 전환: 버블을 **길게 누르거나**(450ms 움직임 없이, `LONG_PRESS_MS`; 손이 닿은 채로 메뉴가 뜨고 떼면 아무것도 안 함. 녹음 중에는 메뉴 없이 뗄 때 탭=중지, 변환 중·결과 표시 중에는 아무것도 안 함) 버블을 **위로 휙 밀면**(250ms 안에 36dp 이상, 수직 위주; `isFlickUp`) `ModelPicker.kt` 오버레이 메뉴가 뜬다
-  (FLAG_NOT_FOCUSABLE이라 대상 앱 포커스 유지, 바깥 터치·6초 무동작이면 닫힘). 위쪽은 설정 행(선 아이콘 `ic_menu_*` + 이름 + 현재 값, 이모지·글자 배지는 쓰지 않음), 구분선 아래가 모델 목록. 고르면 `sttModel` 저장 + 백그라운드 warm.
+  (FLAG_NOT_FOCUSABLE이라 대상 앱 포커스 유지, 바깥 터치·6초 무동작이면 닫힘). 상단은 2×2 퀵 토글 타일(조용히 말하기·내 목소리만·PC 전송·자동 엔터, ON 시 기능 고유 색 틴트·테두리 강조) + 조건부 1줄 PC 서브 바, 중단은 2열 컴팩트 모델 칩(헤더 우측 `관리 ›` 통합), 하단은 직전 작업 2분할 바(`방금 말 고치기` | `되돌리기`). 고르면 `sttModel` 저장 + 백그라운드 warm.
   길게 누르기는 원래 누르는 동안 녹음(hold-to-talk)이었는데, 조금 오래 누르면 의도치 않게 녹음이 시작돼 2026-11-17 없앴다(사용자 요청). 받아쓰기는 탭으로 시작·중지만 한다.
   모델 탭(배지)을 누르면 메뉴가 열리던 것(2026-11-13, 위로 밀기를 다른 개발자들이 어려워해서 추가)도 같은 날 뺐다 — 실수로 눌렸다. 배지는 표시만 하고, 그 자리를 누르면 버블 탭이다. 메뉴는 길게 누르기(주)와 위로 밀기로만.
   버블 아래쪽 작은 탭에 현재 모델 약자(`WhisperModel.badge`: SA T MN TN)를 표시. 느린 끌기는 그대로 위치 이동.

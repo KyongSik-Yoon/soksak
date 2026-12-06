@@ -774,13 +774,29 @@ internal fun SettingsScreen(
                 fun open(p: SettingsPage): () -> Unit = { page = p }
                 fun start(c: Class<*>): () -> Unit = { context.startActivity(Intent(context, c)) }
                 val modelLabel = WhisperModelManager.MODELS.firstOrNull { it.id == sttModel }?.label
+                val modelsSub = if (modelLabel != null) {
+                    "${ModelPicker.compactModelLabel(modelLabel)} · ${DictationLanguage.label(sttLanguage)}"
+                } else {
+                    tr("Model, dictation language, style example")
+                }
+                val dictationSub = dictationIndexSummary(
+                    quietMode = quietMode,
+                    autoEnterSeconds = autoEnterSeconds,
+                    vadAutoStop = vadAutoStop,
+                    autoStopSeconds = autoStopSeconds,
+                )
+                val voiceLockSub = voiceLockIndexSummary(
+                    profileReady = vlProfileReady,
+                    speakerGate = speakerGate,
+                    voiceIsolation = voiceIsolation,
+                )
                 Section(tr("Dictation")) {
                     Card {
-                        IndexRow(Icons.Outlined.GraphicEq, tr(SettingsPage.MODELS.title), modelLabel ?: tr("Model, dictation language, style example"), open(SettingsPage.MODELS))
+                        IndexRow(Icons.Outlined.GraphicEq, tr(SettingsPage.MODELS.title), modelsSub, open(SettingsPage.MODELS))
                         Divider()
-                        IndexRow(Icons.Outlined.Tune, tr(SettingsPage.DICTATION.title), tr("Auto-stop, Auto Enter, Quiet mode"), open(SettingsPage.DICTATION))
+                        IndexRow(Icons.Outlined.Tune, tr(SettingsPage.DICTATION.title), dictationSub, open(SettingsPage.DICTATION))
                         Divider()
-                        IndexRow(Icons.Outlined.RecordVoiceOver, tr(SettingsPage.VOICE_LOCK.title), tr("Enroll your voice, speaker gate, isolation"), open(SettingsPage.VOICE_LOCK))
+                        IndexRow(Icons.Outlined.RecordVoiceOver, tr(SettingsPage.VOICE_LOCK.title), voiceLockSub, open(SettingsPage.VOICE_LOCK))
                         Divider()
                         IndexRow(Icons.Outlined.Science, tr("Compare models"), tr("Re-run a recent dictation on every model"), start(CompareActivity::class.java))
                     }
@@ -811,7 +827,12 @@ internal fun SettingsScreen(
                 }
                 Section(tr("App")) {
                     Card {
-                        IndexRow(Icons.Outlined.Lock, tr(SettingsPage.PRIVACY.title), tr("History, kept audio, clear all data"), open(SettingsPage.PRIVACY))
+                        IndexRow(
+                            Icons.Outlined.Lock,
+                            tr(SettingsPage.PRIVACY.title),
+                            privacyIndexSummary(keepHistory = keepHistory, audioKeepDays = audioKeepDays),
+                            open(SettingsPage.PRIVACY),
+                        )
                         Divider()
                         IndexRow(
                             Icons.Outlined.SystemUpdate, tr(SettingsPage.UPDATES.title),
@@ -2319,4 +2340,52 @@ private fun appVersion(context: Context): String = try {
 } catch (_: Exception) {
     // Can only really happen if the package is being replaced out from under us.
     "unknown"
+}
+
+/** 설정 목록의 '녹음 · 입력' 행 실시간 상태 요약을 만든다. */
+internal fun dictationIndexSummary(
+    quietMode: Boolean,
+    autoEnterSeconds: Double,
+    vadAutoStop: Boolean,
+    autoStopSeconds: Double,
+): String {
+    val parts = buildList {
+        if (quietMode) add(tr("Quiet mode"))
+        if (autoEnterSeconds > 0.0) {
+            add(trf("Auto Enter %ss", "%.1f".format(java.util.Locale.US, autoEnterSeconds).removeSuffix(".0")))
+        }
+        if (vadAutoStop) {
+            add(trf("Auto-stop %ss", "%.1f".format(java.util.Locale.US, autoStopSeconds).removeSuffix(".0")))
+        } else {
+            add(tr("Auto-stop off"))
+        }
+    }
+    return parts.joinToString(" · ")
+}
+
+/** 설정 목록의 '내 목소리 학습 · 차단' 행 실시간 상태 요약을 만든다. */
+internal fun voiceLockIndexSummary(
+    profileReady: Boolean,
+    speakerGate: Boolean,
+    voiceIsolation: Boolean,
+): String {
+    if (!profileReady) return tr("Not enrolled yet")
+    val active = when {
+        voiceIsolation -> tr("Isolate my voice")
+        speakerGate -> tr("Speaker gate")
+        else -> tr("Off")
+    }
+    return "${tr("Registered")} · $active"
+}
+
+/** 설정 목록의 '개인정보' 행 실시간 상태 요약을 만든다. */
+internal fun privacyIndexSummary(keepHistory: Boolean, audioKeepDays: Int): String {
+    if (!keepHistory) return tr("History off")
+    val keepLabel = when (audioKeepDays) {
+        7 -> tr("7 days")
+        30 -> tr("30 days")
+        90 -> tr("90 days")
+        else -> tr("Forever")
+    }
+    return trf("Keep history · %s", keepLabel)
 }

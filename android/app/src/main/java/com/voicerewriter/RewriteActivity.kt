@@ -305,20 +305,7 @@ class RewriteActivity : ComponentActivity() {
     }
 
     /** Map a raw exception to plain, actionable copy for the sheet. */
-    private fun friendlyError(e: Throwable): String {
-        val msg = e.message ?: e.toString()
-        val low = msg.lowercase()
-        return when {
-            e is java.net.UnknownHostException || e is java.net.ConnectException ||
-                "unable to resolve host" in low || "failed to connect" in low ->
-                tr("No connection. Check your network, or switch to on-device in Settings.")
-            e is java.net.SocketTimeoutException || "timeout" in low || "timed out" in low ->
-                tr("That took too long. Try again.")
-            "401" in low || "403" in low || "unauthor" in low || "api key" in low || "invalid key" in low ->
-                tr("Check your API key in Settings.")
-            else -> msg
-        }
-    }
+    private fun friendlyError(e: Throwable): String = friendlyTranscriptionError(e)
 
     // ---------------- voice dictation sheet ----------------
 
@@ -1032,5 +1019,19 @@ class RewriteActivity : ComponentActivity() {
                 }
             }
         }
+    }
+}
+
+/** 온디바이스 전사 예외를 사용자에게 이해하기 쉬운 문구로 변환한다. */
+internal fun friendlyTranscriptionError(e: Throwable): String {
+    val msg = e.message?.trim().orEmpty()
+    val low = msg.lowercase()
+    return when {
+        e is OutOfMemoryError || "out of memory" in low ->
+            tr("Not enough memory for this model. Try a smaller model in Settings.")
+        e is java.net.SocketTimeoutException || "timeout" in low || "timed out" in low ->
+            tr("That took too long. Try again.")
+        msg.isNotEmpty() -> msg
+        else -> tr("Transcription failed. Try again.")
     }
 }
