@@ -1,4 +1,5 @@
 #!/bin/sh
+set -eu
 # "Type it" for Hyprland: soksak-daemon has already put the text on the clipboard, so this
 # presses paste in the focused window (Ctrl+Shift+V in a terminal, Ctrl+V elsewhere).
 #
@@ -14,7 +15,11 @@ cat >/dev/null # the text comes on stdin; it is already on the clipboard
 sleep 0.1      # let wl-copy take the selection first
 
 mods=CTRL
-if hyprctl activewindow -j | grep -q '"terminal'; then
+win=$(hyprctl activewindow -j 2>/dev/null || true)
+# Omarchy의 "terminal" 태그 또는 일반 Hyprland 터미널 클래스(대소문자 무시) 판별
+if printf '%s\n' "$win" | grep -q '"terminal'; then
+  mods="CTRL SHIFT"
+elif printf '%s\n' "$win" | grep -qiE '"(initial)?class"[[:space:]]*:[[:space:]]*"([^"]*\.)?(alacritty|kitty|ghostty|foot|footclient|wezterm|konsole|gnome-terminal|tilix|xterm|st|urxvt)(-[^"]*)?"'; then
   mods="CTRL SHIFT"
 fi
 hyprctl dispatch "hl.dsp.send_key_state({ mods = \"$mods\", key = \"V\", state = \"down\" })" >/dev/null

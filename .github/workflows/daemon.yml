@@ -7,15 +7,51 @@ on:
     paths: ["daemon/**", ".github/workflows/daemon.yml"]
   pull_request:
     paths: ["daemon/**", ".github/workflows/daemon.yml"]
+  workflow_dispatch:
 
 jobs:
   test:
-    name: cargo test
+    name: cargo fmt, shellcheck, test & clippy
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: daemon
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked
-      - run: cargo clippy --all-targets -- -D warnings
+      - name: Check Rust formatting
+        run: cargo fmt --check
+      - name: Lint soksak-paste with shellcheck
+        working-directory: .
+        run: shellcheck daemon/soksak-paste
+      - name: Run cargo test
+        run: cargo test --locked
+      - name: Run cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  build-artifact:
+    name: Build linux-x86_64 release artifact
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release binary
+        working-directory: daemon
+        run: cargo build --release --locked
+      - name: Package linux-x86_64 artifact & checksums
+        run: |
+          mkdir -p dist
+          cp daemon/target/release/soksak-daemon dist/soksak-daemon
+          cp daemon/soksak-paste dist/soksak-paste
+          chmod +x dist/soksak-daemon dist/soksak-paste
+          (cd dist && sha256sum soksak-daemon soksak-paste > SHA256SUMS)
+          ls -la dist
+          cat dist/SHA256SUMS
+      - name: Upload linux-x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soksak-daemon-linux-x86_64
+          path: |
+            dist/soksak-daemon
+            dist/soksak-paste
+            dist/SHA256SUMS

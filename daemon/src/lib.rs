@@ -3,39 +3,62 @@
 //! Wire format, one request per connection (the Android side is `PcLink.kt`):
 //!
 //! ```text
-//! SOKSAK/1 <pairing code> <byte length>[ type]\n
+//! SOKSAK/1 <pairing code> <byte length>[ type][ enter]\n
 //! <that many bytes of UTF-8 text>
 //! ```
 //!
-//! answered with `OK\n`, `OK clipboard\n` or `ERR <reason>\n`. The text always goes on the
-//! clipboard. With `type` the phone also asks for it to be typed into the focused window, which
-//! happens only if this computer's config has `allow_type = true`; otherwise the answer is
-//! `OK clipboard`, so the phone can say the text is waiting to be pasted. A length of 0 is a
-//! connection test: the code is checked, nothing is copied, and the answer is the one a real
-//! request would get.
+//! answered with `OK\n`, `OK clipboard\n`, `OK typed\n` or `ERR <reason>\n`. The text always
+//! goes on the clipboard. With `type` the phone also asks for it to be typed into the focused
+//! window, which happens only if this computer's config has `allow_type = true`; otherwise the
+//! answer is `OK clipboard`, so the phone can say the text is waiting to be pasted. With `enter`
+//! alongside `type`, the daemon presses Enter after typing only when `allow_enter = true` and the
+//! active window class matches `enter_allow_classes` (if set); otherwise it only types and answers
+//! `OK typed`. A length of 0 is a connection test: the code is checked, nothing is copied, and the
+//! answer is the one a real request would get.
 //!
 //! There is no encryption here. The daemon only answers peers on the Tailscale network (which
 //! is WireGuard) unless `allow_lan` is set, and the pairing code keeps other devices on that
 //! network from writing to the clipboard.
 
+pub mod qr;
+
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 pub const DEFAULT_PORT: u16 = 48620;
 pub const PROTOCOL: &str = "SOKSAK/1";
 /// A long dictation is a few KB; this only stops a peer from making us buffer without limit.
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
+/// 동시 처리 가능한 최대 TCP 연결 수. 초과 시 즉시 `ERR busy\n`으로 거절한다.
+pub const MAX_CONNECTIONS: usize = 16;
+
+pub const OK: &str = "OK";
+/// The phone asked for typing and this computer doesn't allow it: copied, waiting to be pasted.
+pub const OK_CLIPBOARD: &str = "OK clipboard";
+/// The phone asked for Enter after typing, but this computer did not allow Enter: typed only.
+pub const OK_TYPED: &str = "OK typed";
+
 const MAX_HEADER_BYTES: usize = 128;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const CMD_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const ENTER_DELAY: Duration = Duration::from_millis(50);
+const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+const BUSY_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// No 0/O or 1/I/L: the code is read off a terminal and typed on a phone.
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LEN: usize = 10;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -49,6 +72,12 @@ pub struct Config {
     pub type_cmd: String,
     /// Answer peers outside Tailscale too. Off: the text would cross the LAN unencrypted.
     pub allow_lan: bool,
+    /// 타이핑 직후 Enter 키 전송 허용 여부(기본 비활성, opt-in).
+    pub allow_enter: bool,
+    /// Enter 전송에 사용할 셸 명령(기본 `wtype -k Return`).
+    pub enter_cmd: String,
+    /// Enter 허용 창 클래스 목록(비어 있으면 전체 허용, 지정 시 Hyprland 활성 창 클래스 일치 시만 허용).
+    pub enter_allow_classes: Vec<String>,
 }
 
 impl Default for Config {
@@ -59,6 +88,9 @@ impl Default for Config {
             copy_cmd: "wl-copy".into(),
             type_cmd: "wtype -".into(),
             allow_lan: false,
+            allow_enter: false,
+            enter_cmd: "wtype -k Return".into(),
+            enter_allow_classes: Vec::new(),
         }
     }
 }
@@ -77,15 +109,56 @@ impl Config {
                 .ok_or_else(|| format!("line {}: expected key = value", n + 1))?;
             let (key, value) = (key.trim(), value.trim());
             match key {
-                "port" => c.port = value.parse().map_err(|_| format!("line {}: bad port", n + 1))?,
-                "allow_type" => c.allow_type = flag(value).ok_or_else(|| format!("line {}: allow_type is true or false", n + 1))?,
+                "port" => {
+                    c.port = value
+                        .parse()
+                        .map_err(|_| format!("line {}: bad port", n + 1))?;
+                }
+                "allow_type" => {
+                    c.allow_type = flag(value)
+                        .ok_or_else(|| format!("line {}: allow_type is true or false", n + 1))?;
+                }
                 "copy_cmd" => c.copy_cmd = value.into(),
                 "type_cmd" => c.type_cmd = value.into(),
-                "allow_lan" => c.allow_lan = flag(value).ok_or_else(|| format!("line {}: allow_lan is true or false", n + 1))?,
+                "allow_lan" => {
+                    c.allow_lan = flag(value)
+                        .ok_or_else(|| format!("line {}: allow_lan is true or false", n + 1))?;
+                }
+                "allow_enter" => {
+                    c.allow_enter = flag(value)
+                        .ok_or_else(|| format!("line {}: allow_enter is true or false", n + 1))?;
+                }
+                "enter_cmd" => c.enter_cmd = value.into(),
+                "enter_allow_classes" => {
+                    c.enter_allow_classes = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                }
                 _ => return Err(format!("line {}: unknown key {key}", n + 1)),
             }
         }
+        c.validate()?;
         Ok(c)
+    }
+
+    /// 설정 값의 필수 불변 조건(유효 포트, 비어 있지 않은 실행 명령)을 검증한다.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.port == 0 {
+            return Err("port must be between 1 and 65535".into());
+        }
+        if self.copy_cmd.trim().is_empty() {
+            return Err("copy_cmd must not be empty".into());
+        }
+        if self.type_cmd.trim().is_empty() {
+            return Err("type_cmd must not be empty".into());
+        }
+        if self.enter_cmd.trim().is_empty() {
+            return Err("enter_cmd must not be empty".into());
+        }
+        Ok(())
     }
 
     pub fn load(dir: &Path) -> Result<Config, String> {
@@ -112,13 +185,18 @@ pub fn config_dir() -> PathBuf {
     }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
     base.join("soksak-daemon")
 }
 
 /// Upper-case letters and digits only, so `abcd-efgh 23` and `ABCDEFGH23` are the same code.
 pub fn normalize_code(code: &str) -> String {
-    code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 /// `ABCDE-FGHJK`, as shown to the user.
@@ -142,6 +220,46 @@ fn new_code() -> io::Result<String> {
     Ok(out)
 }
 
+/// 설정 디렉터리를 생성하고 Unix에서는 소유자 전용(`0700`) 권한을 적용한다.
+fn ensure_config_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// 임시 파일(`0600`)에 기록 후 `fs::rename()`으로 `dir/code`를 원자적으로 교체한다.
+fn write_code_atomic(dir: &Path, code: &str) -> io::Result<()> {
+    ensure_config_dir(dir)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".code.tmp.{}.{seq}", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(format!("{code}\n").as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, dir.join("code")) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// The pairing code in `dir/code`, made on first use and readable only by this user.
 pub fn load_or_create_code(dir: &Path) -> io::Result<String> {
     let path = dir.join("code");
@@ -151,33 +269,28 @@ pub fn load_or_create_code(dir: &Path) -> io::Result<String> {
             return Ok(code);
         }
     }
-    fs::create_dir_all(dir)?;
     let code = new_code()?;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(&path)?.write_all(format!("{code}\n").as_bytes())?;
+    write_code_atomic(dir, &code)?;
     Ok(code)
 }
 
 /// Replace the pairing code (`soksak-daemon pair --new`): every paired phone must re-enter it.
 pub fn reset_code(dir: &Path) -> io::Result<String> {
-    let _ = fs::remove_file(dir.join("code"));
-    load_or_create_code(dir)
+    let code = new_code()?;
+    write_code_atomic(dir, &code)?;
+    Ok(code)
 }
 
-/// Compares every byte whatever the first difference, so timing says nothing about the code.
+/// 모든 바이트를 끝까지 비교하고 `black_box`로 최적화 단락을 막는 고정 시간 비교.
 pub fn same_code(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = a.len() ^ b.len();
+    let mut diff = std::hint::black_box(a.len() ^ b.len());
     for i in 0..a.len().max(b.len()) {
-        diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
+        let ab = *a.get(i).unwrap_or(&0);
+        let bb = *b.get(i).unwrap_or(&0);
+        diff |= std::hint::black_box(usize::from(ab ^ bb));
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// This machine and the Tailscale ranges (100.64.0.0/10, fd7a:115c:a1e0::/48).
@@ -208,20 +321,28 @@ pub struct Header {
     pub len: usize,
     /// The phone asked for the text to be typed, not only copied.
     pub type_text: bool,
+    /// The phone asked for Enter to be pressed after typing.
+    pub enter: bool,
 }
 
-/// Parses `SOKSAK/1 <code> <len>[ type]` (without the newline).
+/// Parses `SOKSAK/1 <code> <len>[ type][ enter]` (without the newline).
 pub fn parse_header(line: &str) -> Result<Header, &'static str> {
     let mut parts = line.trim_end_matches('\r').split(' ');
     if parts.next() != Some(PROTOCOL) {
         return Err("protocol");
     }
     let code = parts.next().ok_or("header")?;
-    let len: usize = parts.next().ok_or("header")?.parse().map_err(|_| "header")?;
-    let type_text = match parts.next() {
-        None => false,
-        Some("type") => true,
-        Some(_) => return Err("header"),
+    let len: usize = parts
+        .next()
+        .ok_or("header")?
+        .parse()
+        .map_err(|_| "header")?;
+    let (type_text, enter) = match (parts.next(), parts.next()) {
+        (None, None) => (false, false),
+        (Some("type"), None) => (true, false),
+        (Some("type"), Some("enter")) => (true, true),
+        (Some("enter"), None) => (false, true),
+        _ => return Err("header"),
     };
     if parts.next().is_some() {
         return Err("header");
@@ -229,19 +350,49 @@ pub fn parse_header(line: &str) -> Result<Header, &'static str> {
     if len > MAX_TEXT_BYTES {
         return Err("too long");
     }
-    Ok(Header { code: normalize_code(code), len, type_text })
+    Ok(Header {
+        code: normalize_code(code),
+        len,
+        type_text,
+        enter,
+    })
 }
 
 pub fn request(code: &str, text: &str, type_text: bool) -> Vec<u8> {
-    let ask = if type_text { " type" } else { "" };
+    request_with_enter(code, text, type_text, false)
+}
+
+pub fn request_with_enter(code: &str, text: &str, type_text: bool, enter: bool) -> Vec<u8> {
+    let ask = match (type_text, enter) {
+        (true, true) => " type enter",
+        (true, false) => " type",
+        (false, true) => " enter",
+        (false, false) => "",
+    };
     let mut out = format!("{PROTOCOL} {} {}{ask}\n", normalize_code(code), text.len()).into_bytes();
     out.extend_from_slice(text.as_bytes());
     out
 }
 
-/// Runs `cmd` through the shell with `text` on stdin. Output is discarded rather than piped:
-/// `wl-copy` leaves a child holding the selection, and a pipe it inherited would never close.
-pub fn feed(cmd: &str, text: &str) -> Result<(), String> {
+/// 자식 명령 실행 오류 유형(타임아웃과 일반 실행 실패 분리).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedError {
+    Timeout(String),
+    Failed(String),
+}
+
+impl FeedError {
+    pub fn detail(&self) -> &str {
+        match self {
+            FeedError::Timeout(s) | FeedError::Failed(s) => s,
+        }
+    }
+}
+
+/// Runs `cmd` through the shell with `text` on stdin, enforcing `timeout` via `try_wait` polling.
+/// Output is discarded rather than piped: `wl-copy` leaves a child holding the selection, and a
+/// pipe it inherited would never close.
+pub fn feed_with_timeout(cmd: &str, text: &str, timeout: Duration) -> Result<(), FeedError> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(cmd)
@@ -249,28 +400,240 @@ pub fn feed(cmd: &str, text: &str) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("{cmd}: {e}"))?;
-    let written = child.stdin.take().expect("piped stdin").write_all(text.as_bytes());
-    let status = child.wait().map_err(|e| format!("{cmd}: {e}"))?;
-    written.map_err(|e| format!("{cmd}: {e}"))?;
+        .map_err(|e| FeedError::Failed(format!("{cmd}: {e}")))?;
+
+    let stdin = child.stdin.take().expect("piped stdin");
+    let writer = if text.is_empty() {
+        drop(stdin);
+        None
+    } else {
+        let bytes = text.as_bytes().to_vec();
+        Some(thread::spawn(move || -> io::Result<()> {
+            let mut stdin = stdin;
+            stdin.write_all(&bytes)
+        }))
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = writer {
+                        let _ = handle.join();
+                    }
+                    return Err(FeedError::Timeout(format!(
+                        "{cmd}: timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                let sleep_for = CMD_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+                thread::sleep(sleep_for);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = writer {
+                    let _ = handle.join();
+                }
+                return Err(FeedError::Failed(format!("{cmd}: {e}")));
+            }
+        }
+    };
+
+    if let Some(handle) = writer {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(FeedError::Failed(format!("{cmd}: {e}"))),
+            Err(_) => return Err(FeedError::Failed(format!("{cmd}: stdin writer panicked"))),
+        }
+    }
+
     if status.success() {
         Ok(())
     } else {
-        Err(format!("{cmd}: {status}"))
+        Err(FeedError::Failed(format!("{cmd}: {status}")))
     }
 }
 
-const OK: &str = "OK";
-/// The phone asked for typing and this computer doesn't allow it: copied, waiting to be pasted.
-const OK_CLIPBOARD: &str = "OK clipboard";
+/// Runs `cmd` through the shell with `text` on stdin using the default command timeout.
+pub fn feed(cmd: &str, text: &str) -> Result<(), String> {
+    feed_with_timeout(cmd, text, CMD_TIMEOUT).map_err(|e| e.detail().to_string())
+}
 
-fn read_header(stream: &mut TcpStream) -> Result<String, &'static str> {
+/// `hyprctl activewindow -j` JSON 출력에서 `"class"` 문자열 값을 추출한다.
+pub fn parse_hyprctl_class(json: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let needle = b"\"class\"";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    let mut out = String::new();
+                    let rest = &json[j..];
+                    let mut chars = rest.chars();
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '"' => return (!out.is_empty()).then_some(out),
+                            '\\' => {
+                                if let Some(esc) = chars.next() {
+                                    out.push(esc);
+                                }
+                            }
+                            _ => out.push(ch),
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn active_window_class() -> Option<String> {
+    let out = Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(out.stdout).ok()?;
+    parse_hyprctl_class(&stdout)
+}
+
+fn enter_class_allowed(allow_classes: &[String], current_class: Option<&str>) -> bool {
+    if allow_classes.is_empty() {
+        return true;
+    }
+    current_class.is_some_and(|cur| {
+        allow_classes
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(cur))
+    })
+}
+
+/// 피어별·전역 연속 인증 실패 지수 백오프(1s → 2s → 4s → 8s → 최대 16s).
+#[derive(Debug, Default)]
+struct RateLimiter {
+    peers: HashMap<IpAddr, (u32, Instant)>,
+    global: Option<(u32, Instant)>,
+}
+
+impl RateLimiter {
+    fn backoff(failures: u32) -> Duration {
+        if failures == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(1u64 << (failures - 1).min(4))
+        }
+    }
+
+    fn is_limited(&self, ip: IpAddr, now: Instant) -> bool {
+        if let Some(&(n, last)) = self.peers.get(&ip) {
+            if now.saturating_duration_since(last) < Self::backoff(n) {
+                return true;
+            }
+        }
+        if let Some((n, last)) = self.global {
+            if now.saturating_duration_since(last) < Self::backoff(n) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        if self.peers.len() >= 1024 {
+            self.peers.retain(|_, &mut (_, last)| {
+                now.saturating_duration_since(last) < Duration::from_secs(300)
+            });
+        }
+        let entry = self.peers.entry(ip).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+
+        let g_failures = self.global.map_or(0, |(n, _)| n).saturating_add(1);
+        self.global = Some((g_failures, now));
+    }
+
+    fn record_success(&mut self, ip: IpAddr) {
+        self.peers.remove(&ip);
+        self.global = None;
+    }
+}
+
+struct RequestError {
+    /// 클라이언트로 전달되는 고정 에러 토큰(로컬 경로·명령 인자 절대 포함 불가).
+    client_token: &'static str,
+    /// 데몬 stderr 로그 전용 상세 원인.
+    log_detail: String,
+}
+
+impl RequestError {
+    fn token(token: &'static str) -> Self {
+        RequestError {
+            client_token: token,
+            log_detail: token.to_string(),
+        }
+    }
+
+    fn from_feed(action_token: &'static str, err: FeedError) -> Self {
+        match err {
+            FeedError::Timeout(detail) => RequestError {
+                client_token: "timeout",
+                log_detail: format!("{action_token}: {detail}"),
+            },
+            FeedError::Failed(detail) => RequestError {
+                client_token: action_token,
+                log_detail: detail,
+            },
+        }
+    }
+}
+
+fn remaining_timeout(deadline: Instant) -> Result<Duration, &'static str> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err("timeout");
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
+fn read_header(stream: &mut TcpStream, deadline: Instant) -> Result<String, &'static str> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
+        let rem = remaining_timeout(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut byte) {
             Ok(1) if byte[0] == b'\n' => break,
             Ok(1) => line.push(byte[0]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err("timeout");
+            }
             _ => return Err("header"),
         }
         if line.len() > MAX_HEADER_BYTES {
@@ -280,49 +643,164 @@ fn read_header(stream: &mut TcpStream) -> Result<String, &'static str> {
     String::from_utf8(line).map_err(|_| "header")
 }
 
-/// One request. Returns what to log (never the text itself) and the reply.
-fn handle(stream: &mut TcpStream, code: &str, config: &Config) -> Result<(String, &'static str), String> {
-    let header = parse_header(&read_header(stream)?)?;
-    if !same_code(&header.code, code) {
-        // Slows down guessing; a mistyped code on the phone waits a second for its answer.
-        thread::sleep(Duration::from_secs(1));
-        return Err("code".into());
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), &'static str> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        let rem = remaining_timeout(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut buf[offset..]) {
+            Ok(0) => return Err("body"),
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err("timeout");
+            }
+            Err(_) => return Err("body"),
+        }
     }
+    Ok(())
+}
+
+struct LiveConfig {
+    code: String,
+    config: Config,
+}
+
+struct ServerState {
+    live: Arc<RwLock<LiveConfig>>,
+    active_conns: Arc<AtomicUsize>,
+    max_conns: usize,
+    action_lock: Arc<Mutex<()>>,
+    rate_limiter: Arc<Mutex<RateLimiter>>,
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn(counter: &Arc<AtomicUsize>, max: usize) -> Option<ConnGuard> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < max).then_some(cur + 1)
+        })
+        .ok()
+        .map(|_| ConnGuard(Arc::clone(counter)))
+}
+
+/// One request. Returns what to log (never the text itself) and the reply.
+fn handle(
+    stream: &mut TcpStream,
+    peer_ip: IpAddr,
+    state: &ServerState,
+    deadline: Instant,
+) -> Result<(String, &'static str), RequestError> {
+    let line = read_header(stream, deadline).map_err(RequestError::token)?;
+    let header = parse_header(&line).map_err(RequestError::token)?;
+
+    // 코드 검증 전 레이트 리밋 확인
+    {
+        let limiter = state.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        if limiter.is_limited(peer_ip, Instant::now()) {
+            return Err(RequestError::token("rate_limit"));
+        }
+    }
+
+    let (code, config) = {
+        let guard = state.live.read().unwrap_or_else(|e| e.into_inner());
+        (guard.code.clone(), guard.config.clone())
+    };
+
+    if !same_code(&header.code, &code) {
+        let mut limiter = state.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        limiter.record_failure(peer_ip, Instant::now());
+        return Err(RequestError::token("code"));
+    }
+    {
+        let mut limiter = state.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        limiter.record_success(peer_ip);
+    }
+
     let typing = header.type_text && config.allow_type;
-    let reply = if header.type_text && !typing { OK_CLIPBOARD } else { OK };
+    let want_enter = header.enter && typing;
+    let enter_allowed = if want_enter {
+        config.allow_enter && {
+            if config.enter_allow_classes.is_empty() {
+                true
+            } else {
+                let cls = active_window_class();
+                enter_class_allowed(&config.enter_allow_classes, cls.as_deref())
+            }
+        }
+    } else {
+        false
+    };
+
+    let reply = if header.type_text && !typing {
+        OK_CLIPBOARD
+    } else if want_enter && !enter_allowed {
+        OK_TYPED
+    } else {
+        OK
+    };
+
     if header.len == 0 {
         return Ok(("connection test".into(), reply));
     }
+
     let mut body = vec![0u8; header.len];
-    stream.read_exact(&mut body).map_err(|_| "body")?;
-    let text = String::from_utf8(body).map_err(|_| "utf-8")?;
-    // The clipboard first, also when typing: if the wrong window had focus the text is not lost.
-    feed(&config.copy_cmd, &text)?;
-    if typing {
-        feed(&config.type_cmd, &text)?;
+    read_exact_deadline(stream, &mut body, deadline).map_err(RequestError::token)?;
+    let text = String::from_utf8(body).map_err(|_| RequestError::token("utf-8"))?;
+
+    // 클립보드 복사·타이핑·엔터 실행 구간을 직렬화해 동시 요청 간 충돌을 방지한다.
+    {
+        let _action_guard = state.action_lock.lock().unwrap_or_else(|e| e.into_inner());
+        feed_with_timeout(&config.copy_cmd, &text, CMD_TIMEOUT)
+            .map_err(|e| RequestError::from_feed("copy", e))?;
+        if typing {
+            feed_with_timeout(&config.type_cmd, &text, CMD_TIMEOUT)
+                .map_err(|e| RequestError::from_feed("type", e))?;
+        }
+        if enter_allowed {
+            thread::sleep(ENTER_DELAY);
+            feed_with_timeout(&config.enter_cmd, "", CMD_TIMEOUT)
+                .map_err(|e| RequestError::from_feed("enter", e))?;
+        }
     }
-    let how = if typing { "typed" } else { "copied" };
+
+    let how = if enter_allowed {
+        "typed+enter"
+    } else if typing {
+        "typed"
+    } else {
+        "copied"
+    };
     Ok((format!("{} characters {how}", text.chars().count()), reply))
 }
 
-fn serve_one(mut stream: TcpStream, peer: SocketAddr, code: &str, config: &Config) {
-    // 100.x rather than ::ffff:100.x in the log, now that the socket is dual-stack.
-    let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
-    if !peer_allowed(peer.ip(), config.allow_lan) {
-        eprintln!("{}: refused, not on Tailscale", peer.ip());
-        return;
-    }
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+fn serve_one(mut stream: TcpStream, peer: SocketAddr, state: &ServerState, _guard: ConnGuard) {
+    let deadline = Instant::now() + IO_TIMEOUT;
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let reply = match handle(&mut stream, code, config) {
+    let reply = match handle(&mut stream, peer.ip(), state, deadline) {
         Ok((what, reply)) => {
             eprintln!("{}: {what}", peer.ip());
             format!("{reply}\n")
         }
-        Err(why) => {
-            eprintln!("{}: rejected ({why})", peer.ip());
-            // Only the first word reaches the phone: command errors can hold local paths.
-            format!("ERR {}\n", why.split(':').next().unwrap_or("error"))
+        Err(err) => {
+            eprintln!("{}: rejected ({})", peer.ip(), err.log_detail);
+            format!("ERR {}\n", err.client_token)
         }
     };
     let _ = stream.write_all(reply.as_bytes());
@@ -333,26 +811,203 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr, code: &str, config: &Confi
     let _ = io::copy(&mut (&stream).take(MAX_TEXT_BYTES as u64), &mut io::sink());
 }
 
-/// Accepts connections until the process ends.
-pub fn serve(listener: TcpListener, code: String, config: Config) {
-    let shared = Arc::new((code, config));
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let Ok(peer) = stream.peer_addr() else { continue };
-        let shared = Arc::clone(&shared);
-        thread::spawn(move || serve_one(stream, peer, &shared.0, &shared.1));
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        ino,
+    })
+}
+
+struct FileWatcher {
+    dir: PathBuf,
+    code_stamp: Option<FileStamp>,
+    config_stamp: Option<FileStamp>,
+    last_check: Instant,
+    interval: Duration,
+}
+
+impl FileWatcher {
+    fn new(dir: PathBuf, interval: Duration) -> Self {
+        let code_stamp = file_stamp(&dir.join("code"));
+        let config_stamp = file_stamp(&dir.join("config"));
+        FileWatcher {
+            dir,
+            code_stamp,
+            config_stamp,
+            last_check: Instant::now(),
+            interval,
+        }
     }
+
+    fn maybe_reload(&mut self, live: &RwLock<LiveConfig>) {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_check) < self.interval {
+            return;
+        }
+        self.last_check = now;
+
+        let new_code_stamp = file_stamp(&self.dir.join("code"));
+        if new_code_stamp != self.code_stamp {
+            self.code_stamp = new_code_stamp;
+            match fs::read_to_string(self.dir.join("code")) {
+                Ok(raw) => {
+                    let normalized = normalize_code(&raw);
+                    if !normalized.is_empty() {
+                        let mut guard = live.write().unwrap_or_else(|e| e.into_inner());
+                        if guard.code != normalized {
+                            guard.code = normalized;
+                            eprintln!("reloaded pairing code");
+                        }
+                    }
+                }
+                Err(e) => eprintln!("code reload failed: {e}"),
+            }
+        }
+
+        let new_config_stamp = file_stamp(&self.dir.join("config"));
+        if new_config_stamp != self.config_stamp {
+            self.config_stamp = new_config_stamp;
+            match Config::load(&self.dir) {
+                Ok(mut new_cfg) => {
+                    let mut guard = live.write().unwrap_or_else(|e| e.into_inner());
+                    if new_cfg.port != guard.config.port {
+                        eprintln!(
+                            "config reloaded (port change {} -> {} requires restart)",
+                            guard.config.port, new_cfg.port
+                        );
+                        new_cfg.port = guard.config.port;
+                    } else {
+                        eprintln!("reloaded config");
+                    }
+                    guard.config = new_cfg;
+                }
+                Err(e) => eprintln!("config reload ignored ({e})"),
+            }
+        }
+    }
+}
+
+fn serve_inner(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    watcher: Option<Arc<Mutex<FileWatcher>>>,
+) {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let Ok(peer) = stream.peer_addr() else {
+            continue;
+        };
+        // 100.x rather than ::ffff:100.x in the log, now that the socket is dual-stack.
+        let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+
+        if let Some(ref w) = watcher {
+            let mut guard = w.lock().unwrap_or_else(|e| e.into_inner());
+            guard.maybe_reload(&state.live);
+        }
+
+        let allow_lan = state
+            .live
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .allow_lan;
+        if !peer_allowed(peer.ip(), allow_lan) {
+            eprintln!("{}: refused, not on Tailscale", peer.ip());
+            continue;
+        }
+
+        let Some(conn_guard) = try_acquire_conn(&state.active_conns, state.max_conns) else {
+            eprintln!("{}: rejected (busy)", peer.ip());
+            let _ = stream.set_write_timeout(Some(BUSY_WRITE_TIMEOUT));
+            let _ = stream.write_all(b"ERR busy\n");
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        };
+
+        let state = Arc::clone(&state);
+        thread::spawn(move || serve_one(stream, peer, &state, conn_guard));
+    }
+}
+
+/// Accepts connections until the process ends (고정 코드·설정, 테스트 및 단순 실행용).
+pub fn serve(listener: TcpListener, code: String, config: Config) {
+    let state = Arc::new(ServerState {
+        live: Arc::new(RwLock::new(LiveConfig { code, config })),
+        active_conns: Arc::new(AtomicUsize::new(0)),
+        max_conns: MAX_CONNECTIONS,
+        action_lock: Arc::new(Mutex::new(())),
+        rate_limiter: Arc::new(Mutex::new(RateLimiter::default())),
+    });
+    serve_inner(listener, state, None);
+}
+
+/// Accepts connections while watching `dir/code` 및 `dir/config`의 mtime 변화를 최소 1초 간격으로
+/// 감지해 서비스 재시작 없이 자동 리로드한다.
+pub fn serve_live(listener: TcpListener, dir: PathBuf, code: String, config: Config) {
+    let state = Arc::new(ServerState {
+        live: Arc::new(RwLock::new(LiveConfig { code, config })),
+        active_conns: Arc::new(AtomicUsize::new(0)),
+        max_conns: MAX_CONNECTIONS,
+        action_lock: Arc::new(Mutex::new(())),
+        rate_limiter: Arc::new(Mutex::new(RateLimiter::default())),
+    });
+    let watcher = Arc::new(Mutex::new(FileWatcher::new(dir, RELOAD_INTERVAL)));
+
+    // 유휴 상태에서도 `pair --new`나 설정 변경이 1초 주기로 즉시 반영되도록 백그라운드 감시
+    let bg_live = Arc::downgrade(&state.live);
+    let bg_watcher = Arc::clone(&watcher);
+    thread::spawn(move || loop {
+        thread::sleep(RELOAD_INTERVAL);
+        let Some(live) = bg_live.upgrade() else {
+            break;
+        };
+        let mut guard = bg_watcher.lock().unwrap_or_else(|e| e.into_inner());
+        guard.maybe_reload(&live);
+    });
+
+    serve_inner(listener, state, Some(watcher));
 }
 
 /// Client side, for `soksak-daemon send` and the tests. Ok carries the daemon's `OK…` line.
 pub fn send(addr: &str, code: &str, text: &str, type_text: bool) -> Result<String, String> {
+    send_with_enter(addr, code, text, type_text, false)
+}
+
+/// `enter` 옵션까지 지원하는 클라이언트 전송 함수.
+pub fn send_with_enter(
+    addr: &str,
+    code: &str,
+    text: &str,
+    type_text: bool,
+    enter: bool,
+) -> Result<String, String> {
     let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    stream.write_all(&request(code, text, type_text)).map_err(|e| e.to_string())?;
+    stream
+        .write_all(&request_with_enter(code, text, type_text, enter))
+        .map_err(|e| e.to_string())?;
     let mut reply = String::new();
-    stream.read_to_string(&mut reply).map_err(|e| e.to_string())?;
+    stream
+        .read_to_string(&mut reply)
+        .map_err(|e| e.to_string())?;
     match reply.trim_end() {
-        ok @ (OK | OK_CLIPBOARD) => Ok(ok.to_string()),
+        ok @ (OK | OK_CLIPBOARD | OK_TYPED) => Ok(ok.to_string()),
         other => Err(other.to_string()),
     }
 }
@@ -378,15 +1033,35 @@ mod tests {
     #[test]
     fn header_round_trip() {
         for type_text in [false, true] {
-            let req = request("abcde-fgh23", "안녕 hello", type_text);
-            let text = String::from_utf8(req).unwrap();
-            let (line, body) = text.split_once('\n').unwrap();
-            assert_eq!(parse_header(line), Ok(Header { code: "ABCDEFGH23".into(), len: body.len(), type_text }));
-            assert_eq!(body, "안녕 hello");
+            for enter in [false, true] {
+                let req = request_with_enter("abcde-fgh23", "안녕 hello", type_text, enter);
+                let text = String::from_utf8(req).unwrap();
+                let (line, body) = text.split_once('\n').unwrap();
+                assert_eq!(
+                    parse_header(line),
+                    Ok(Header {
+                        code: "ABCDEFGH23".into(),
+                        len: body.len(),
+                        type_text,
+                        enter,
+                    })
+                );
+                assert_eq!(body, "안녕 hello");
+            }
         }
         // What the phone sends, spelled out: PcLinkTest.kt checks the same bytes.
-        assert_eq!(request("ABCDEFGH23", "hi", false), b"SOKSAK/1 ABCDEFGH23 2\nhi");
-        assert_eq!(request("ABCDEFGH23", "hi", true), b"SOKSAK/1 ABCDEFGH23 2 type\nhi");
+        assert_eq!(
+            request("ABCDEFGH23", "hi", false),
+            b"SOKSAK/1 ABCDEFGH23 2\nhi"
+        );
+        assert_eq!(
+            request("ABCDEFGH23", "hi", true),
+            b"SOKSAK/1 ABCDEFGH23 2 type\nhi"
+        );
+        assert_eq!(
+            request_with_enter("ABCDEFGH23", "hi", true, true),
+            b"SOKSAK/1 ABCDEFGH23 2 type enter\nhi"
+        );
     }
 
     #[test]
@@ -396,7 +1071,15 @@ mod tests {
         assert_eq!(parse_header("SOKSAK/1 CODE x"), Err("header"));
         assert_eq!(parse_header("SOKSAK/1 CODE 1 extra"), Err("header"));
         assert_eq!(parse_header("SOKSAK/1 CODE 1 type extra"), Err("header"));
-        assert_eq!(parse_header(&format!("SOKSAK/1 CODE {}", MAX_TEXT_BYTES + 1)), Err("too long"));
+        assert_eq!(
+            parse_header("SOKSAK/1 CODE 1 type enter extra"),
+            Err("header")
+        );
+        assert_eq!(parse_header("SOKSAK/1 CODE 1 enter type"), Err("header"));
+        assert_eq!(
+            parse_header(&format!("SOKSAK/1 CODE {}", MAX_TEXT_BYTES + 1)),
+            Err("too long")
+        );
     }
 
     #[test]
@@ -416,16 +1099,41 @@ mod tests {
     }
 
     #[test]
-    fn config_file() {
+    fn config_file_and_validation() {
         assert_eq!(Config::parse("# nothing\n\n"), Ok(Config::default()));
         assert!(!Config::default().allow_type);
-        let c = Config::parse("port = 5000\nallow_type = true\ncopy_cmd = xclip -selection clipboard\nallow_lan = true\n").unwrap();
+        assert!(!Config::default().allow_enter);
+        assert_eq!(Config::default().enter_cmd, "wtype -k Return");
+        assert!(Config::default().enter_allow_classes.is_empty());
+
+        let c = Config::parse(
+            "port = 5000\n\
+             allow_type = true\n\
+             copy_cmd = xclip -selection clipboard\n\
+             allow_lan = true\n\
+             allow_enter = true\n\
+             enter_cmd = wtype -k Return\n\
+             enter_allow_classes = Alacritty, kitty, com.mitchellh.ghostty\n",
+        )
+        .unwrap();
         assert_eq!(c.port, 5000);
         assert!(c.allow_type);
         assert_eq!(c.copy_cmd, "xclip -selection clipboard");
         assert!(c.allow_lan);
+        assert!(c.allow_enter);
+        assert_eq!(c.enter_cmd, "wtype -k Return");
+        assert_eq!(
+            c.enter_allow_classes,
+            vec!["Alacritty", "kitty", "com.mitchellh.ghostty"]
+        );
+
         assert!(Config::parse("prot = 1").is_err());
         assert!(Config::parse("allow_type = yes").is_err());
+        assert!(Config::parse("allow_enter = yes").is_err());
+        assert!(Config::parse("port = 0").is_err());
+        assert!(Config::parse("copy_cmd = ").is_err());
+        assert!(Config::parse("type_cmd =   ").is_err());
+        assert!(Config::parse("enter_cmd = ").is_err());
     }
 
     #[test]
@@ -433,5 +1141,106 @@ mod tests {
         let code = new_code().unwrap();
         assert_eq!(code.len(), CODE_LEN);
         assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)));
+    }
+
+    #[test]
+    fn rate_limiter_exponential_backoff_and_reset() {
+        let mut rl = RateLimiter::default();
+        let ip: IpAddr = "100.64.0.10".parse().unwrap();
+        let other_ip: IpAddr = "100.64.0.11".parse().unwrap();
+        let t0 = Instant::now();
+
+        assert!(!rl.is_limited(ip, t0));
+        // 1회 실패 -> 1초 백오프
+        rl.record_failure(ip, t0);
+        assert!(rl.is_limited(ip, t0 + Duration::from_millis(500)));
+        assert!(!rl.is_limited(ip, t0 + Duration::from_secs(1)));
+
+        // 2회 실패 -> 2초 백오프
+        let t1 = t0 + Duration::from_secs(1);
+        rl.record_failure(ip, t1);
+        assert!(rl.is_limited(ip, t1 + Duration::from_millis(1500)));
+        assert!(!rl.is_limited(ip, t1 + Duration::from_secs(2)));
+
+        // 3회 -> 4초, 4회 -> 8초, 5회 -> 16초, 6회 -> 최대 16초 유지
+        let t2 = t1 + Duration::from_secs(2);
+        rl.record_failure(ip, t2);
+        assert!(rl.is_limited(ip, t2 + Duration::from_secs(3)));
+        assert!(!rl.is_limited(ip, t2 + Duration::from_secs(4)));
+
+        let t3 = t2 + Duration::from_secs(4);
+        rl.record_failure(ip, t3);
+        assert!(rl.is_limited(ip, t3 + Duration::from_secs(7)));
+        assert!(!rl.is_limited(ip, t3 + Duration::from_secs(8)));
+
+        let t4 = t3 + Duration::from_secs(8);
+        rl.record_failure(ip, t4);
+        assert!(rl.is_limited(ip, t4 + Duration::from_secs(15)));
+        assert!(!rl.is_limited(ip, t4 + Duration::from_secs(16)));
+
+        let t5 = t4 + Duration::from_secs(16);
+        rl.record_failure(ip, t5);
+        assert!(rl.is_limited(other_ip, t5 + Duration::from_secs(15)));
+        assert!(!rl.is_limited(ip, t5 + Duration::from_secs(16)));
+
+        // 성공 시 즉시 초기화
+        rl.record_success(ip);
+        assert!(!rl.is_limited(ip, t5 + Duration::from_millis(1)));
+        assert!(!rl.is_limited(other_ip, t5 + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn hyprctl_class_parsing_and_matching() {
+        let json = r#"{
+            "address": "0x55a1",
+            "class": "com.mitchellh.ghostty",
+            "title": "zsh"
+        }"#;
+        assert_eq!(
+            parse_hyprctl_class(json),
+            Some("com.mitchellh.ghostty".into())
+        );
+        assert_eq!(parse_hyprctl_class(r#"{"class": ""}"#), None);
+        assert_eq!(parse_hyprctl_class("{}"), None);
+
+        assert!(enter_class_allowed(&[], None));
+        let allow = vec!["Alacritty".into(), "com.mitchellh.ghostty".into()];
+        assert!(enter_class_allowed(&allow, Some("alacritty")));
+        assert!(enter_class_allowed(&allow, Some("com.mitchellh.ghostty")));
+        assert!(!enter_class_allowed(&allow, Some("firefox")));
+        assert!(!enter_class_allowed(&allow, None));
+    }
+
+    #[test]
+    fn feed_with_timeout_kills_hanging_child() {
+        let err =
+            feed_with_timeout("exec sleep 30", "hello", Duration::from_millis(150)).unwrap_err();
+        assert!(matches!(err, FeedError::Timeout(_)), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_dir_and_atomic_reset_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("soksak-perm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let c1 = load_or_create_code(&dir).unwrap();
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let code_mode = fs::metadata(dir.join("code")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(code_mode, 0o600);
+
+        let c2 = reset_code(&dir).unwrap();
+        assert_ne!(c1, c2);
+        let code_mode2 = fs::metadata(dir.join("code")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(code_mode2, 0o600);
+        assert_eq!(
+            normalize_code(&fs::read_to_string(dir.join("code")).unwrap()),
+            c2
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
