@@ -28,8 +28,9 @@ object WhisperCpuConfig {
     private const val MAX_THREADS = 6
     private const val RESERVED_CORES = 2
 
-    val preferredThreadCount: Int
-        get() = try {
+    // 프로세스 수명 동안 CPU 코어 토폴로지는 변하지 않으므로 최초 1회만 /proc/cpuinfo를 읽어 캐시한다.
+    val preferredThreadCount: Int by lazy {
+        try {
             val cores = Runtime.getRuntime().availableProcessors()
             val bigCores = CpuInfo.getBigCoreCount()
             val threads = if (bigCores < cores) bigCores else bigCores - RESERVED_CORES
@@ -38,6 +39,7 @@ object WhisperCpuConfig {
             Log.d(LOG_TAG, "Couldn't size the thread pool from /proc/cpuinfo", e)
             conservativeThreadCount(Runtime.getRuntime().availableProcessors())
         }
+    }
 
     /** What we shipped before any of this: assume a phone SoC of ~1 prime + 3 big cores. */
     private fun conservativeThreadCount(cores: Int) = cores.coerceIn(2, 4)

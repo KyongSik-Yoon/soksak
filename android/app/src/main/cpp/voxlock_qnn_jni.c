@@ -76,6 +76,12 @@ typedef struct {
     QnnHtpDevice_PerfInfrastructure_t* htp_perf_infra;
     uint32_t power_config_id;
     bool has_power_config;
+    bool burst_perf_enabled;
+    bool perf_is_burst;
+
+    bool has_bound_voice;
+    bool can_pingpong_h;
+    bool can_pingpong_c;
 } VoxLockQnnSession;
 
 static void qnn_log_callback(const char* fmt, QnnLog_Level_t level, uint64_t timestamp, va_list args) {
@@ -159,6 +165,54 @@ static size_t tensor_elems(const Qnn_Tensor_t* t) {
 
 static size_t dtype_bpe(Qnn_DataType_t dt) {
     return (dt == QNN_DATATYPE_FLOAT_16) ? sizeof(uint16_t) : sizeof(float);
+}
+
+static bool tensor_shape_equal(const Qnn_Tensor_t* a, const Qnn_Tensor_t* b) {
+    uint32_t ra = tensor_rank(a);
+    uint32_t rb = tensor_rank(b);
+    if (ra != rb) return false;
+    const uint32_t* da = tensor_dims(a);
+    const uint32_t* db = tensor_dims(b);
+    if (ra > 0 && (!da || !db)) return false;
+    for (uint32_t i = 0; i < ra; ++i) {
+        if (da[i] != db[i]) return false;
+    }
+    return true;
+}
+
+static void bind_exec_tensor_slot(VoxLockQnnSession* s, Qnn_Tensor_t* dst, uint32_t slot) {
+    if (dst->version == QNN_TENSOR_VERSION_2) {
+        if (s->use_shared) {
+            dst->v2.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+            dst->v2.memHandle = s->mem_handles[slot];
+        } else {
+            dst->v2.memType = QNN_TENSORMEMTYPE_RAW;
+            dst->v2.clientBuf.data = s->host_bufs[slot];
+            dst->v2.clientBuf.dataSize = (uint32_t)s->buf_bytes[slot];
+        }
+    } else {
+        if (s->use_shared) {
+            dst->v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+            dst->v1.memHandle = s->mem_handles[slot];
+        } else {
+            dst->v1.memType = QNN_TENSORMEMTYPE_RAW;
+            dst->v1.clientBuf.data = s->host_bufs[slot];
+            dst->v1.clientBuf.dataSize = (uint32_t)s->buf_bytes[slot];
+        }
+    }
+}
+
+static void swap_state_slots(VoxLockQnnSession* s, uint32_t in_idx, uint32_t out_slot) {
+    void* tmp_buf = s->host_bufs[in_idx];
+    s->host_bufs[in_idx] = s->host_bufs[out_slot];
+    s->host_bufs[out_slot] = tmp_buf;
+
+    Qnn_MemHandle_t tmp_mem = s->mem_handles[in_idx];
+    s->mem_handles[in_idx] = s->mem_handles[out_slot];
+    s->mem_handles[out_slot] = tmp_mem;
+
+    bind_exec_tensor_slot(s, &s->exec_in[in_idx], in_idx);
+    bind_exec_tensor_slot(s, &s->exec_out[out_slot - s->num_in], out_slot);
 }
 
 static bool deep_copy_tensor(const Qnn_Tensor_t* src, Qnn_Tensor_t* dst) {
@@ -376,61 +430,97 @@ static bool fallback_shared_to_raw(VoxLockQnnSession* s) {
 static void prepare_exec_tensors(VoxLockQnnSession* s) {
     for (uint32_t i = 0; i < s->num_in; ++i) {
         s->exec_in[i] = s->in_tensors[i];
-        uint32_t slot = i;
-        if (s->exec_in[i].version == QNN_TENSOR_VERSION_2) {
-            if (s->use_shared) {
-                s->exec_in[i].v2.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
-                s->exec_in[i].v2.memHandle = s->mem_handles[slot];
-            } else {
-                s->exec_in[i].v2.memType = QNN_TENSORMEMTYPE_RAW;
-                s->exec_in[i].v2.clientBuf.data = s->host_bufs[slot];
-                s->exec_in[i].v2.clientBuf.dataSize = (uint32_t)s->buf_bytes[slot];
-            }
-        } else {
-            if (s->use_shared) {
-                s->exec_in[i].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
-                s->exec_in[i].v1.memHandle = s->mem_handles[slot];
-            } else {
-                s->exec_in[i].v1.memType = QNN_TENSORMEMTYPE_RAW;
-                s->exec_in[i].v1.clientBuf.data = s->host_bufs[slot];
-                s->exec_in[i].v1.clientBuf.dataSize = (uint32_t)s->buf_bytes[slot];
-            }
-        }
+        bind_exec_tensor_slot(s, &s->exec_in[i], i);
     }
     for (uint32_t i = 0; i < s->num_out; ++i) {
         s->exec_out[i] = s->out_tensors[i];
-        uint32_t slot = s->num_in + i;
-        if (s->exec_out[i].version == QNN_TENSOR_VERSION_2) {
-            if (s->use_shared) {
-                s->exec_out[i].v2.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
-                s->exec_out[i].v2.memHandle = s->mem_handles[slot];
-            } else {
-                s->exec_out[i].v2.memType = QNN_TENSORMEMTYPE_RAW;
-                s->exec_out[i].v2.clientBuf.data = s->host_bufs[slot];
-                s->exec_out[i].v2.clientBuf.dataSize = (uint32_t)s->buf_bytes[slot];
-            }
-        } else {
-            if (s->use_shared) {
-                s->exec_out[i].v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
-                s->exec_out[i].v1.memHandle = s->mem_handles[slot];
-            } else {
-                s->exec_out[i].v1.memType = QNN_TENSORMEMTYPE_RAW;
-                s->exec_out[i].v1.clientBuf.data = s->host_bufs[slot];
-                s->exec_out[i].v1.clientBuf.dataSize = (uint32_t)s->buf_bytes[slot];
-            }
-        }
+        bind_exec_tensor_slot(s, &s->exec_out[i], s->num_in + i);
     }
 }
 
+// burst=true: graphExecute 실행 직전에만 고성능·저지연 모드 적용
+// burst=false: 청크 간 유휴 대기(~170ms) 동안 DCVS·절전 복구 및 RPC 비지폴링 해제
+static bool apply_perf_mode_locked(VoxLockQnnSession* s, bool burst) {
+    if (!s->has_power_config || !s->htp_perf_infra || !s->htp_perf_infra->setPowerConfig) return false;
+
+    QnnHtpPerfInfrastructure_PowerConfig_t dcvs;
+    memset(&dcvs, 0, sizeof(dcvs));
+    dcvs.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+    dcvs.dcvsV3Config.contextId = s->power_config_id;
+    dcvs.dcvsV3Config.setDcvsEnable = 1;
+    dcvs.dcvsV3Config.setSleepLatency = 1;
+    dcvs.dcvsV3Config.setBusParams = 1;
+    dcvs.dcvsV3Config.setCoreParams = 1;
+
+    QnnHtpPerfInfrastructure_PowerConfig_t rpc_poll;
+    memset(&rpc_poll, 0, sizeof(rpc_poll));
+    rpc_poll.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+
+    QnnHtpPerfInfrastructure_PowerConfig_t rpc_lat;
+    memset(&rpc_lat, 0, sizeof(rpc_lat));
+    rpc_lat.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+
+    if (burst) {
+        dcvs.dcvsV3Config.dcvsEnable = 0;
+        dcvs.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
+        dcvs.dcvsV3Config.sleepLatency = 40;
+        dcvs.dcvsV3Config.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        rpc_poll.rpcPollingTimeConfig = 1000;
+        rpc_lat.rpcControlLatencyConfig = 100;
+    } else {
+        dcvs.dcvsV3Config.dcvsEnable = 1;
+        dcvs.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_AGGRESSIVE_MODE;
+        dcvs.dcvsV3Config.sleepLatency = 1000;
+        dcvs.dcvsV3Config.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_SVS;
+        dcvs.dcvsV3Config.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_SVS;
+        dcvs.dcvsV3Config.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        rpc_poll.rpcPollingTimeConfig = 0;
+        rpc_lat.rpcControlLatencyConfig = 1000;
+    }
+
+    const QnnHtpPerfInfrastructure_PowerConfig_t* configs[] = {&dcvs, &rpc_poll, &rpc_lat, NULL};
+    if (s->htp_perf_infra->setPowerConfig(s->power_config_id, configs) != QNN_SUCCESS) {
+        return false;
+    }
+    s->perf_is_burst = burst;
+
+    // 유휴 구간 복구 시 HMX가 10ms 뒤 자동 꺼지도록 best-effort 힌트를 전달한다.
+    if (!burst) {
+        QnnHtpPerfInfrastructure_PowerConfig_t hmx_to;
+        memset(&hmx_to, 0, sizeof(hmx_to));
+        hmx_to.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US;
+        hmx_to.hmxTimeoutIntervalUsConfig = 10000;
+        const QnnHtpPerfInfrastructure_PowerConfig_t* hmx_cfg[] = {&hmx_to, NULL};
+        s->htp_perf_infra->setPowerConfig(s->power_config_id, hmx_cfg);
+    }
+    return true;
+}
+
 static void end_perf_locked(VoxLockQnnSession* s) {
-    if (s->has_power_config && s->htp_perf_infra && s->htp_perf_infra->destroyPowerConfigId) {
-        s->htp_perf_infra->destroyPowerConfigId(s->power_config_id);
+    if (s->has_power_config) {
+        if (s->perf_is_burst) {
+            apply_perf_mode_locked(s, false);
+        }
+        if (s->htp_perf_infra && s->htp_perf_infra->destroyPowerConfigId) {
+            s->htp_perf_infra->destroyPowerConfigId(s->power_config_id);
+        }
     }
     s->has_power_config = false;
+    s->burst_perf_enabled = false;
+    s->perf_is_burst = false;
     s->power_config_id = 0;
 }
 
 static void start_perf_locked(VoxLockQnnSession* s) {
+    s->burst_perf_enabled = true;
     if (s->has_power_config || !s->has_qnn || !s->qnn.deviceGetInfrastructure) return;
     QnnDevice_Infrastructure_t device_infra = NULL;
     if (s->qnn.deviceGetInfrastructure(&device_infra) != QNN_SUCCESS || !device_infra) return;
@@ -440,41 +530,11 @@ static void start_perf_locked(VoxLockQnnSession* s) {
 
     uint32_t pid = 0;
     if (s->htp_perf_infra->createPowerConfigId(0, 0, &pid) != QNN_SUCCESS) return;
-
-    QnnHtpPerfInfrastructure_PowerConfig_t dcvs;
-    memset(&dcvs, 0, sizeof(dcvs));
-    dcvs.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-    dcvs.dcvsV3Config.contextId = pid;
-    dcvs.dcvsV3Config.setDcvsEnable = 1;
-    dcvs.dcvsV3Config.dcvsEnable = 0;
-    dcvs.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
-    dcvs.dcvsV3Config.setSleepLatency = 1;
-    dcvs.dcvsV3Config.sleepLatency = 40;
-    dcvs.dcvsV3Config.setBusParams = 1;
-    dcvs.dcvsV3Config.setCoreParams = 1;
-    dcvs.dcvsV3Config.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-    dcvs.dcvsV3Config.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-    dcvs.dcvsV3Config.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-    dcvs.dcvsV3Config.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-    dcvs.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-    dcvs.dcvsV3Config.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-
-    QnnHtpPerfInfrastructure_PowerConfig_t rpc_poll;
-    memset(&rpc_poll, 0, sizeof(rpc_poll));
-    rpc_poll.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
-    rpc_poll.rpcPollingTimeConfig = 9999;
-
-    QnnHtpPerfInfrastructure_PowerConfig_t rpc_lat;
-    memset(&rpc_lat, 0, sizeof(rpc_lat));
-    rpc_lat.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
-    rpc_lat.rpcControlLatencyConfig = 100;
-
-    const QnnHtpPerfInfrastructure_PowerConfig_t* configs[] = {&dcvs, &rpc_poll, &rpc_lat, NULL};
-    if (s->htp_perf_infra->setPowerConfig(pid, configs) == QNN_SUCCESS) {
-        s->power_config_id = pid;
-        s->has_power_config = true;
-    } else if (s->htp_perf_infra->destroyPowerConfigId) {
-        s->htp_perf_infra->destroyPowerConfigId(pid);
+    s->power_config_id = pid;
+    s->has_power_config = true;
+    // 스트림 바인딩 직후에는 DCVS 절전 상태로 두고, 실제 nativeStep 실행 구간에만 버스트한다.
+    if (!apply_perf_mode_locked(s, false)) {
+        end_perf_locked(s);
     }
 }
 
@@ -796,6 +856,17 @@ Java_com_voicerewriter_VoxLockQnn_nativeOpen(JNIEnv* env, jclass cls, jstring jb
         LOGI("QNN copy buffer mode ready");
     }
 
+    // h/h_out, c/c_out의 shape·dtype·바이트 크기가 동일하면 핑퐁 스왑으로 매 스텝 memcpy를 제거한다.
+    s->can_pingpong_h =
+        s->dtypes[s->idx_h] == s->dtypes[s->idx_h_out] &&
+        s->buf_bytes[s->idx_h] == s->buf_bytes[s->idx_h_out] &&
+        tensor_shape_equal(&s->in_tensors[s->idx_h], &s->out_tensors[s->idx_h_out - (int)s->num_in]);
+    s->can_pingpong_c =
+        s->dtypes[s->idx_c] == s->dtypes[s->idx_c_out] &&
+        s->buf_bytes[s->idx_c] == s->buf_bytes[s->idx_c_out] &&
+        tensor_shape_equal(&s->in_tensors[s->idx_c], &s->out_tensors[s->idx_c_out - (int)s->num_in]);
+    prepare_exec_tensors(s);
+
     return (jlong)(intptr_t)s;
 
 fail:
@@ -810,17 +881,30 @@ Java_com_voicerewriter_VoxLockQnn_nativeBindStream(
     jfloatArray jenrollN, jfloatArray jk, jfloatArray jv, jboolean burstPerf) {
     (void)cls;
     VoxLockQnnSession* s = (VoxLockQnnSession*)(intptr_t)handle;
-    if (!s || !jenrollN || !jk || !jv) return JNI_FALSE;
-    if ((*env)->GetArrayLength(env, jenrollN) != (jsize)EXPECTED_ENROLL_N_ELEMS ||
-        (*env)->GetArrayLength(env, jk) != (jsize)EXPECTED_KV_ELEMS ||
-        (*env)->GetArrayLength(env, jv) != (jsize)EXPECTED_KV_ELEMS) {
-        return JNI_FALSE;
+    if (!s) return JNI_FALSE;
+
+    bool reuse_voice = (!jenrollN && !jk && !jv);
+    if (!reuse_voice) {
+        if (!jenrollN || !jk || !jv) return JNI_FALSE;
+        if ((*env)->GetArrayLength(env, jenrollN) != (jsize)EXPECTED_ENROLL_N_ELEMS ||
+            (*env)->GetArrayLength(env, jk) != (jsize)EXPECTED_KV_ELEMS ||
+            (*env)->GetArrayLength(env, jv) != (jsize)EXPECTED_KV_ELEMS) {
+            return JNI_FALSE;
+        }
     }
 
     pthread_mutex_lock(&s->lock);
-    write_f32_to_slot(s, (uint32_t)s->idx_enroll_n, env, jenrollN, EXPECTED_ENROLL_N_ELEMS);
-    write_f32_to_slot(s, (uint32_t)s->idx_k, env, jk, EXPECTED_KV_ELEMS);
-    write_f32_to_slot(s, (uint32_t)s->idx_v, env, jv, EXPECTED_KV_ELEMS);
+    if (reuse_voice) {
+        if (!s->has_bound_voice) {
+            pthread_mutex_unlock(&s->lock);
+            return JNI_FALSE;
+        }
+    } else {
+        write_f32_to_slot(s, (uint32_t)s->idx_enroll_n, env, jenrollN, EXPECTED_ENROLL_N_ELEMS);
+        write_f32_to_slot(s, (uint32_t)s->idx_k, env, jk, EXPECTED_KV_ELEMS);
+        write_f32_to_slot(s, (uint32_t)s->idx_v, env, jv, EXPECTED_KV_ELEMS);
+        s->has_bound_voice = true;
+    }
     memset(s->host_bufs[s->idx_h], 0, s->buf_bytes[s->idx_h]);
     memset(s->host_bufs[s->idx_c], 0, s->buf_bytes[s->idx_c]);
     if (burstPerf == JNI_TRUE) start_perf_locked(s);
@@ -842,7 +926,9 @@ Java_com_voicerewriter_VoxLockQnn_nativeStep(
 
     pthread_mutex_lock(&s->lock);
     write_f32_to_slot(s, (uint32_t)s->idx_wav, env, jseg, EXPECTED_WAV_ELEMS);
-    prepare_exec_tensors(s);
+    if (s->burst_perf_enabled && s->has_power_config) {
+        apply_perf_mode_locked(s, true);
+    }
     Qnn_ErrorHandle_t rc = s->qnn.graphExecute(
         s->graph, s->exec_in, s->num_in, s->exec_out, s->num_out, NULL, NULL);
     if (rc != QNN_SUCCESS && s->use_shared) {
@@ -852,6 +938,9 @@ Java_com_voicerewriter_VoxLockQnn_nativeStep(
                 s->graph, s->exec_in, s->num_in, s->exec_out, s->num_out, NULL, NULL);
         }
     }
+    if (s->perf_is_burst) {
+        apply_perf_mode_locked(s, false);
+    }
     if (rc != QNN_SUCCESS) {
         LOGE("graphExecute failed: %lu", (unsigned long)rc);
         pthread_mutex_unlock(&s->lock);
@@ -859,8 +948,16 @@ Java_com_voicerewriter_VoxLockQnn_nativeStep(
     }
 
     read_slot_to_f32(s, (uint32_t)s->idx_frames, env, joutFrames, EXPECTED_FRAMES_ELEMS);
-    copy_slot_elements(s, (uint32_t)s->idx_h_out, (uint32_t)s->idx_h, EXPECTED_STATE_ELEMS);
-    copy_slot_elements(s, (uint32_t)s->idx_c_out, (uint32_t)s->idx_c, EXPECTED_STATE_ELEMS);
+    if (s->can_pingpong_h) {
+        swap_state_slots(s, (uint32_t)s->idx_h, (uint32_t)s->idx_h_out);
+    } else {
+        copy_slot_elements(s, (uint32_t)s->idx_h_out, (uint32_t)s->idx_h, EXPECTED_STATE_ELEMS);
+    }
+    if (s->can_pingpong_c) {
+        swap_state_slots(s, (uint32_t)s->idx_c, (uint32_t)s->idx_c_out);
+    } else {
+        copy_slot_elements(s, (uint32_t)s->idx_c_out, (uint32_t)s->idx_c, EXPECTED_STATE_ELEMS);
+    }
     pthread_mutex_unlock(&s->lock);
     return 0;
 }

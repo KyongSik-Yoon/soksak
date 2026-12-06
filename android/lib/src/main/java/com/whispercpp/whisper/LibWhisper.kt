@@ -7,17 +7,18 @@ import kotlinx.coroutines.*
 import java.io.File
 import java.io.InputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val LOG_TAG = "LibWhisper"
 
-class WhisperContext private constructor(private var ptr: Long) {
+class WhisperContext private constructor(@Volatile private var ptr: Long) {
     // Meet Whisper C++ constraint: Don't access from more than one thread at a time.
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "WhisperContext").apply { isDaemon = true }
     }
     private val dispatcher = executor.asCoroutineDispatcher()
     private val scope: CoroutineScope = CoroutineScope(dispatcher)
-    @Volatile private var released = false
+    private val released = AtomicBoolean(false)
 
     /**
      * [beamSize] > 1 selects beam search over greedy decoding; [singleSegment] forces the whole
@@ -64,28 +65,41 @@ class WhisperContext private constructor(private var ptr: Long) {
     }
 
     suspend fun release() {
-        if (released) return
+        if (!released.compareAndSet(false, true)) return
         try {
-            withContext(scope.coroutineContext) {
+            // 호출 코루틴이 이미 취소된 상태에서도 네이티브 whisper_context(264~450MB)가
+            // 반드시 해제되도록 NonCancellable로 단일 워커 스레드에서 freeContext를 실행한다.
+            withContext(NonCancellable + scope.coroutineContext) {
                 if (ptr != 0L) {
                     WhisperLib.freeContext(ptr)
                     ptr = 0L
                 }
             }
+        } catch (t: Throwable) {
+            // 디스패처 실행에 실패한 예외 상황에서도 네이티브 포인터 누수를 방어한다.
+            val remaining = ptr
+            if (remaining != 0L) {
+                ptr = 0L
+                runCatching { WhisperLib.freeContext(remaining) }
+            }
+            throw t
         } finally {
-            released = true
             dispatcher.close()
             executor.shutdown()
         }
     }
 
     protected fun finalize() {
-        if (!released && ptr != 0L) {
-            runCatching {
-                runBlocking {
-                    release()
-                }
+        // GC 도달 시점에는 다른 스레드 참조가 없으므로 runBlocking 없이 직접 해제해
+        // FinalizerWatchdogDaemon 타임아웃 위험과 네이티브 누수를 함께 막는다.
+        if (released.compareAndSet(false, true)) {
+            val remaining = ptr
+            if (remaining != 0L) {
+                ptr = 0L
+                runCatching { WhisperLib.freeContext(remaining) }
             }
+            runCatching { dispatcher.close() }
+            runCatching { executor.shutdown() }
         }
     }
 

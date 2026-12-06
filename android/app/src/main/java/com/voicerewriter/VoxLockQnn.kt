@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import java.io.File
+import java.lang.ref.WeakReference
 
 /**
  * VoxLock v2 고정 청크(K=25, 200ms) 모델을 Qualcomm QNN HTP (`libQnnHtp.so`, QAIRT 2.40)에서
@@ -92,12 +93,31 @@ object VoxLockQnn {
     class Model internal constructor(handle: Long) {
         private val lock = Any()
         @Volatile private var nativeHandle = handle
+        // 동일 불변 VoiceTensors 인스턴스 재사용 시 10MB 등록 텐서 재전송·FP16 재변환을 건너뛴다.
+        private var boundVoiceRef: WeakReference<VoxLockEngine.VoiceTensors>? = null
 
         fun createRunner(voice: VoxLockEngine.VoiceTensors): VoxLockEngine.ChunkRunner? {
             val bound = synchronized(lock) {
                 val hdl = nativeHandle
-                if (hdl == 0L) false
-                else nativeBindStream(hdl, voice.enrollN, voice.k, voice.v, true)
+                if (hdl == 0L) {
+                    false
+                } else {
+                    val reuse = boundVoiceRef?.get() === voice
+                    val ok = if (reuse) {
+                        nativeBindStream(hdl, null, null, null, true)
+                    } else {
+                        nativeBindStream(hdl, voice.enrollN, voice.k, voice.v, true)
+                    }
+                    if (ok && !reuse) boundVoiceRef = WeakReference(voice)
+                    if (!ok && reuse) {
+                        // 예외적으로 네이티브 바인딩 캐시가 무효화됐으면 전체 업로드로 재시도한다.
+                        val retry = nativeBindStream(hdl, voice.enrollN, voice.k, voice.v, true)
+                        if (retry) boundVoiceRef = WeakReference(voice)
+                        retry
+                    } else {
+                        ok
+                    }
+                }
             }
             if (!bound) return null
 
@@ -146,6 +166,7 @@ object VoxLockQnn {
                 val hdl = nativeHandle
                 if (hdl != 0L) {
                     nativeHandle = 0L
+                    boundVoiceRef = null
                     nativeClose(hdl)
                 }
             }
@@ -168,9 +189,9 @@ object VoxLockQnn {
     @JvmStatic private external fun nativeOpen(binPath: String): Long
     @JvmStatic private external fun nativeBindStream(
         handle: Long,
-        enrollN: FloatArray,
-        k: FloatArray,
-        v: FloatArray,
+        enrollN: FloatArray?,
+        k: FloatArray?,
+        v: FloatArray?,
         burstPerf: Boolean,
     ): Boolean
     @JvmStatic private external fun nativeStep(handle: Long, seg: FloatArray, outFrames: FloatArray): Int
