@@ -14,6 +14,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,11 +27,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.focus.FocusRequester
@@ -185,6 +188,11 @@ class HomeActivity : ComponentActivity() {
         val unfinished: List<PendingRecording>,
         val settings: Settings,
         val readyModels: List<WhisperModelManager.WhisperModel>,
+        val activeModelLabel: String?,
+        val todayCount: Int,
+        val vocabCount: Int,
+        val micGranted: Boolean,
+        val bubbleOn: Boolean,
     )
 
     private data class DayGroup(val label: String, val items: List<DictationEntry>)
@@ -202,6 +210,7 @@ class HomeActivity : ComponentActivity() {
         var editOpen by remember { mutableStateOf<String?>(null) }
         var toast by remember { mutableStateOf<String?>(null) }
         var searchQuery by rememberSaveable { mutableStateOf("") }
+        var searchOpen by rememberSaveable { mutableStateOf(false) }
         var selectedApp by rememberSaveable { mutableStateOf<String?>(null) }
         var playingId by remember { mutableStateOf<String?>(null) }
         var stopPlayback by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -283,6 +292,10 @@ class HomeActivity : ComponentActivity() {
 
         // A settings change (history on/off) can change what Home shows.
         fun goHome() { tab = AppTab.HOME; reload() }
+        fun openSettings(page: SettingsPage? = null) {
+            if (page != null) pendingSettingsPage = page
+            tab = AppTab.SETTINGS
+        }
         BackHandler(enabled = tab == AppTab.SETTINGS) { goHome() }
 
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -317,9 +330,9 @@ class HomeActivity : ComponentActivity() {
                     // Scroll area (LazyColumn for smooth scrolling up to 500 history entries)
                     val d = data
                     val appFilters = remember(d?.entries) {
-                        d?.entries?.map { it.appLabel.trim() }?.filter { it.isNotEmpty() }?.distinct().orEmpty()
+                        buildHomeAppFilters(d?.entries.orEmpty())
                     }
-                    val activeApp = selectedApp?.takeIf { it in appFilters }
+                    val activeApp = selectedApp?.takeIf { sel -> appFilters.any { it.raw == sel } }
                     val filteredGroups = remember(d?.entries, searchQuery, activeApp, korean) {
                         val all = d?.entries.orEmpty()
                         val q = searchQuery.trim().lowercase()
@@ -337,22 +350,43 @@ class HomeActivity : ComponentActivity() {
                         map.map { DayGroup(it.key, it.value) }
                     }
                     val pcConfigured = d?.settings?.let { PcLink.configured(it) } == true
+                    val homeStatus = if (d == null) HomeStatusKind.READY else resolveHomeStatus(
+                        micGranted = d.micGranted,
+                        a11yStuck = a11yStuck,
+                        hasReadyModel = d.readyModels.isNotEmpty(),
+                        bubbleOn = d.bubbleOn,
+                    )
 
                     LazyColumn(
                         modifier = Modifier.fillMaxSize()
                             .graphicsLayer { translationX = -shift.value * size.width }
                             .statusBarsPadding()
                             .padding(bottom = listImePad), // shrink for the keyboard instead of panning the window
-                        contentPadding = PaddingValues(start = 18.dp, top = 14.dp, end = 18.dp, bottom = 28.dp),
+                        contentPadding = PaddingValues(start = 18.dp, top = 12.dp, end = 18.dp, bottom = 28.dp),
                     ) {
                         item(key = "header") {
-                            TopLockup()
-                            UpdateBanner(Modifier.padding(top = 14.dp))
-                            if (a11yStuck) AccessibilityStuckBanner(Modifier.padding(top = 14.dp)) {
+                            TopLockup(
+                                status = homeStatus,
+                                onStatusClick = when (homeStatus) {
+                                    HomeStatusKind.SETUP_NEEDED -> ({ openSettings() })
+                                    HomeStatusKind.MODEL_MISSING -> ({ openSettings(SettingsPage.MODELS) })
+                                    HomeStatusKind.BUBBLE_OFF -> ({ openSettings(SettingsPage.BUBBLE) })
+                                    HomeStatusKind.READY -> null
+                                },
+                            )
+                            UpdateBanner(Modifier.padding(top = 12.dp))
+                            if (a11yStuck) AccessibilityStuckBanner(Modifier.padding(top = 12.dp)) {
                                 runCatching { startActivity(SetupUtils.accessibilitySettingsIntent()) }
                             }
-                            Spacer(Modifier.height(18.dp))
-                            StatBand(d?.stats)
+                            Spacer(Modifier.height(14.dp))
+                            StatBand(
+                                data = d,
+                                onOpenModels = { openSettings(SettingsPage.MODELS) },
+                                onOpenDictation = { openSettings(SettingsPage.DICTATION) },
+                                onOpenVoiceLock = { openSettings(SettingsPage.VOICE_LOCK) },
+                                onOpenPc = { openSettings(SettingsPage.PC) },
+                                onOpenVocab = { startActivity(Intent(ctx, VocabActivity::class.java)) },
+                            )
                         }
 
                         // Unfinished recordings sit above "Recent": they're the only thing on
@@ -417,22 +451,58 @@ class HomeActivity : ComponentActivity() {
                         }
 
                         item(key = "recent_header") {
-                            Text(
-                                tr("Recent"),
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                modifier = Modifier.padding(top = 26.dp, bottom = 12.dp),
-                            )
-                            if (d != null && d.keepHistory && d.entries.isNotEmpty()) {
-                                SearchBar(
-                                    query = searchQuery,
-                                    onQueryChange = { searchQuery = it },
-                                    modifier = Modifier.padding(bottom = 10.dp),
+                            val hasEntries = d != null && d.keepHistory && d.entries.isNotEmpty()
+                            val searchVisible = hasEntries && (searchOpen || searchQuery.isNotEmpty())
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    tr("Recent"),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.onBackground,
                                 )
+                                if (hasEntries) {
+                                    val cs = MaterialTheme.colorScheme
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(if (searchVisible) cs.primaryContainer else Color.Transparent)
+                                            .clickable {
+                                                if (searchVisible) {
+                                                    searchQuery = ""
+                                                    searchOpen = false
+                                                } else {
+                                                    searchOpen = true
+                                                }
+                                            },
+                                    ) {
+                                        Icon(
+                                            if (searchVisible) Icons.Default.Close else Icons.Default.Search,
+                                            contentDescription = if (searchVisible) tr("Close") else tr("Search"),
+                                            tint = if (searchVisible) cs.primary else cs.onSurfaceVariant,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            if (hasEntries) {
+                                Column(Modifier.fillMaxWidth()) {
+                                    AnimatedVisibility(visible = searchVisible) {
+                                        SearchBar(
+                                            query = searchQuery,
+                                            onQueryChange = { searchQuery = it },
+                                            autoFocus = searchOpen && searchQuery.isEmpty(),
+                                            modifier = Modifier.padding(bottom = 10.dp),
+                                        )
+                                    }
+                                }
                                 if (appFilters.size > 1) {
                                     LazyRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                                     ) {
                                         item(key = "filter:all") {
                                             FilterChipPill(
@@ -441,11 +511,11 @@ class HomeActivity : ComponentActivity() {
                                                 onClick = { selectedApp = null },
                                             )
                                         }
-                                        items(appFilters, key = { "filter:$it" }) { app ->
+                                        items(appFilters, key = { "filter:${it.raw}" }) { app ->
                                             FilterChipPill(
-                                                label = app,
-                                                selected = activeApp == app,
-                                                onClick = { selectedApp = if (activeApp == app) null else app },
+                                                label = app.display,
+                                                selected = activeApp == app.raw,
+                                                onClick = { selectedApp = if (activeApp == app.raw) null else app.raw },
                                             )
                                         }
                                     }
@@ -593,7 +663,16 @@ class HomeActivity : ComponentActivity() {
     // ---------------- pieces ----------------
 
     @Composable
-    private fun TopLockup() {
+    private fun TopLockup(status: HomeStatusKind, onStatusClick: (() -> Unit)?) {
+        val cs = MaterialTheme.colorScheme
+        val warn = status == HomeStatusKind.SETUP_NEEDED || status == HomeStatusKind.MODEL_MISSING
+        val warnColor = Color(0xFFD98A3C)
+        val statusLabel = when (status) {
+            HomeStatusKind.READY -> tr("Ready")
+            HomeStatusKind.BUBBLE_OFF -> tr("Bubble off")
+            HomeStatusKind.MODEL_MISSING -> tr("No model")
+            HomeStatusKind.SETUP_NEEDED -> tr("Setup needed")
+        }
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -603,7 +682,7 @@ class HomeActivity : ComponentActivity() {
                 Icon(
                     painterResource(R.drawable.ic_mark),
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = cs.primary,
                     modifier = Modifier.size(28.dp),
                 )
                 Text(
@@ -612,25 +691,67 @@ class HomeActivity : ComponentActivity() {
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 19.sp,
                     letterSpacing = (-0.02).em,
-                    color = MaterialTheme.colorScheme.onBackground,
+                    color = cs.onBackground,
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                Box(Modifier.size(11.dp).clip(CircleShape).background(DuskBrush))
-                Eyebrow(tr("Ready"))
+            val pillMod = Modifier
+                .clip(RoundedCornerShape(16.dp))
+                .then(
+                    if (warn) Modifier.background(warnColor.copy(alpha = 0.16f))
+                    else if (status == HomeStatusKind.BUBBLE_OFF) Modifier.background(cs.surfaceVariant)
+                    else Modifier
+                )
+                .then(if (onStatusClick != null) Modifier.clickable(onClick = onStatusClick) else Modifier)
+                .padding(horizontal = if (onStatusClick != null) 10.dp else 4.dp, vertical = 5.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = pillMod,
+            ) {
+                Box(
+                    Modifier.size(9.dp).clip(CircleShape).then(
+                        when (status) {
+                            HomeStatusKind.READY -> Modifier.background(DuskBrush)
+                            HomeStatusKind.BUBBLE_OFF -> Modifier.background(cs.onSurfaceVariant.copy(alpha = 0.55f))
+                            HomeStatusKind.MODEL_MISSING, HomeStatusKind.SETUP_NEEDED -> Modifier.background(warnColor)
+                        }
+                    ),
+                )
+                Text(
+                    statusLabel.uppercase(),
+                    style = TextStyle(fontFamily = PlexMono, fontSize = 10.5.sp, letterSpacing = 0.08.em).trackedFor(statusLabel),
+                    color = if (warn) warnColor else cs.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
     }
 
     @Composable
-    private fun StatBand(stats: DictationStats?) {
+    private fun StatBand(
+        data: HomeData?,
+        onOpenModels: () -> Unit,
+        onOpenDictation: () -> Unit,
+        onOpenVoiceLock: () -> Unit,
+        onOpenPc: () -> Unit,
+        onOpenVocab: () -> Unit,
+    ) {
+        val cs = MaterialTheme.colorScheme
+        val stats = data?.stats
+        val settings = data?.settings
+        val dark = androidx.compose.foundation.isSystemInDarkTheme()
+        val quietDot = if (dark) Color(0xFFE8A3C6) else Color(0xFFB4608E)
+        val voiceDot = if (dark) Color(0xFF88CFAF) else Color(0xFF2E7D5B)
+        val warnDot = Color(0xFFD98A3C)
+
         Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(18.dp),
-            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            color = cs.surface,
+            shape = RoundedCornerShape(16.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, cs.outline),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Column(Modifier.padding(20.dp, 22.dp)) {
+            Column(Modifier.padding(16.dp, 15.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                     StatCell(tr("Words"), formatWordCount(stats?.totalWords ?: 0L), Modifier.weight(1f))
                     StatDivider()
@@ -638,12 +759,62 @@ class HomeActivity : ComponentActivity() {
                     StatDivider()
                     StatCell(tr("Streak"), (stats?.streakDays ?: 0).toString(), Modifier.weight(1f))
                 }
-                Spacer(Modifier.height(16.dp))
-                Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)))
-                Spacer(Modifier.height(15.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                    StatChip(tr("Accept"), rateLabel(stats?.acceptRate ?: -1))
-                    StatChip(tr("On-device"), rateLabel(stats?.onDeviceRate ?: -1))
+                Spacer(Modifier.height(12.dp))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(cs.outline.copy(alpha = 0.55f)))
+                Spacer(Modifier.height(11.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                ) {
+                    val modelLabel = data?.activeModelLabel
+                    StatusChip(
+                        label = modelLabel ?: tr("Download model"),
+                        dotColor = if (modelLabel != null) cs.primary else warnDot,
+                        highlighted = modelLabel == null,
+                        onClick = onOpenModels,
+                    )
+                    if (settings != null && settings.quietMode) {
+                        StatusChip(
+                            label = tr("Quiet mode"),
+                            dotColor = quietDot,
+                            highlighted = true,
+                            onClick = onOpenDictation,
+                        )
+                    }
+                    if (settings != null && settings.voiceIsolation) {
+                        StatusChip(
+                            label = tr("Isolate my voice"),
+                            dotColor = voiceDot,
+                            highlighted = true,
+                            onClick = onOpenVoiceLock,
+                        )
+                    }
+                    if (settings != null && PcLink.configured(settings) && PcLink.mode(settings) != PcLink.OFF) {
+                        val pcName = PcLink.activeProfile(settings)?.name?.takeIf { it.isNotBlank() }
+                        val pcLabel = if (pcName != null) "${tr("PC")} · $pcName" else tr(PcLink.label(PcLink.mode(settings)))
+                        StatusChip(
+                            label = pcLabel,
+                            dotColor = cs.primary,
+                            highlighted = true,
+                            onClick = onOpenPc,
+                        )
+                    }
+                    if (data != null && data.todayCount > 0) {
+                        StatusChip(
+                            label = trf("Today %s", data.todayCount),
+                            dotColor = null,
+                            highlighted = false,
+                            onClick = null,
+                        )
+                    }
+                    if (data != null && data.vocabCount > 0) {
+                        StatusChip(
+                            label = trf("Dict %s", data.vocabCount),
+                            dotColor = null,
+                            highlighted = false,
+                            onClick = onOpenVocab,
+                        )
+                    }
                 }
             }
         }
@@ -652,41 +823,65 @@ class HomeActivity : ComponentActivity() {
     @Composable
     private fun StatCell(label: String, value: String, modifier: Modifier = Modifier) {
         Column(modifier) {
-            Box(Modifier.width(22.dp).height(3.dp).clip(RoundedCornerShape(3.dp)).background(MaterialTheme.colorScheme.primary))
-            Spacer(Modifier.height(11.dp))
+            Box(Modifier.width(18.dp).height(2.5.dp).clip(RoundedCornerShape(3.dp)).background(MaterialTheme.colorScheme.primary))
+            Spacer(Modifier.height(7.dp))
             Text(
                 value,
                 fontFamily = Mulish,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 28.sp,
+                fontSize = 24.sp,
                 letterSpacing = (-0.02).em,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 softWrap = false,
             )
-            Spacer(Modifier.height(9.dp))
+            Spacer(Modifier.height(4.dp))
             Eyebrow(label, size = 9.5f)
         }
     }
 
     @Composable
     private fun StatDivider() {
-        Box(Modifier.padding(horizontal = 10.dp).width(1.dp).height(60.dp).background(MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)))
+        Box(Modifier.padding(horizontal = 10.dp).width(1.dp).height(48.dp).background(MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)))
     }
 
     @Composable
-    private fun StatChip(label: String, value: String) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.clip(RoundedCornerShape(20.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(12.dp, 7.dp),
+    private fun StatusChip(
+        label: String,
+        dotColor: Color?,
+        highlighted: Boolean,
+        onClick: (() -> Unit)?,
+    ) {
+        val cs = MaterialTheme.colorScheme
+        val tint = dotColor ?: cs.primary
+        val bg = if (highlighted) tint.copy(alpha = 0.14f) else cs.surfaceVariant
+        val border = if (highlighted) androidx.compose.foundation.BorderStroke(1.dp, tint.copy(alpha = 0.45f)) else null
+        Surface(
+            color = bg,
+            shape = RoundedCornerShape(18.dp),
+            border = border,
+            modifier = Modifier
+                .clip(RoundedCornerShape(18.dp))
+                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
         ) {
-            Box(Modifier.size(6.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary))
-            Eyebrow(label, size = 10f)
-            Text(value, fontFamily = Mulish, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp,
-                color = MaterialTheme.colorScheme.onSurface)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.5.dp),
+            ) {
+                if (dotColor != null) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                }
+                Text(
+                    label,
+                    fontFamily = Mulish,
+                    fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
+                    fontSize = 12.sp,
+                    color = if (highlighted) tint else cs.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     }
 
@@ -703,8 +898,17 @@ class HomeActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun SearchBar(query: String, onQueryChange: (String) -> Unit, modifier: Modifier = Modifier) {
+    private fun SearchBar(
+        query: String,
+        onQueryChange: (String) -> Unit,
+        autoFocus: Boolean = false,
+        modifier: Modifier = Modifier,
+    ) {
         val cs = MaterialTheme.colorScheme
+        val focusRequester = remember { FocusRequester() }
+        LaunchedEffect(autoFocus) {
+            if (autoFocus) runCatching { focusRequester.requestFocus() }
+        }
         Surface(
             color = cs.surface,
             shape = RoundedCornerShape(12.dp),
@@ -736,7 +940,7 @@ class HomeActivity : ComponentActivity() {
                             color = cs.onSurface,
                         ),
                         cursorBrush = SolidColor(cs.primary),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     )
                 }
                 if (query.isNotEmpty()) {
@@ -768,7 +972,8 @@ class HomeActivity : ComponentActivity() {
                 color = if (selected) cs.onPrimary else cs.onSurfaceVariant,
                 maxLines = 1,
                 softWrap = false,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 136.dp).padding(horizontal = 12.dp, vertical = 5.5.dp),
             )
         }
     }
@@ -796,34 +1001,48 @@ class HomeActivity : ComponentActivity() {
             border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                // header: app + time
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            Column(Modifier.padding(14.dp, 12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                // header: app + compact meta (duration · words · clock)
+                val appDisplay = compactAppLabel(entry.appLabel)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Box(
                             Modifier.size(22.dp).clip(RoundedCornerShape(7.dp))
                                 .background(MaterialTheme.colorScheme.surfaceVariant),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                entry.appLabel.take(1).uppercase(),
+                                appDisplay.take(1).uppercase(),
                                 fontFamily = PlexMono, fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Text(entry.appLabel, fontFamily = Mulish, fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.5.sp, color = MaterialTheme.colorScheme.onSurface)
+                        Text(
+                            appDisplay,
+                            fontFamily = Mulish,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.5.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    Text(clockTime(entry.timestamp), fontFamily = PlexMono, fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-
-                // meta chips
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MetaChip(durationLabel(entry.durationSec))
-                    MetaChip(trf("%s words", entry.words))
-                    if (entry.onDevice) MetaChip(tr("on-device"), dot = true)
+                    Text(
+                        "${durationLabel(entry.durationSec)} · ${trf("%s words", entry.words)} · ${clockTime(entry.timestamp)}",
+                        fontFamily = PlexMono,
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
 
                 // text (before / after) — or the inline editor when editing
@@ -1326,18 +1545,6 @@ class HomeActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun MetaChip(label: String, dot: Boolean = false) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surfaceVariant).padding(8.dp, 3.dp),
-        ) {
-            if (dot) Box(Modifier.size(4.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary))
-            Text(label, fontFamily = PlexMono, fontSize = 9.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-
-    @Composable
     private fun HistoryOffCard(onOpen: () -> Unit) {
         Surface(
             shape = RoundedCornerShape(14.dp),
@@ -1434,25 +1641,102 @@ class HomeActivity : ComponentActivity() {
 
     // ---------------- data + formatting ----------------
 
-    private fun loadHome(ctx: Context, settings: Settings): HomeData {
+    private suspend fun loadHome(ctx: Context, settings: Settings): HomeData {
         val keep = DictationHistory.keepHistory(ctx)
         val entries = if (keep) DictationHistory.all(ctx) else emptyList()
         // "Unfinished" is derived, never stored: a saved recording with no result that nothing
         // is currently transcribing. After a crash that set is exactly right with no repair.
         val unfinished = if (keep) PendingAudio.unfinished(ctx) else emptyList()
         val readyModels = WhisperModelManager.MODELS.filter { WhisperModelManager.isReady(ctx, it.id) }
-        return HomeData(keep, entries, DictationHistory.stats(ctx), unfinished, settings, readyModels)
+        val activeId = if (settings.quietMode) settings.quietModel else OnDeviceStt.resolveModel(ctx, settings.sttModel)
+        val activeModel = readyModels.firstOrNull { it.id == activeId } ?: readyModels.firstOrNull()
+        val activeModelLabel = activeModel?.let { ModelPicker.compactModelLabel(it.label) }
+        val todayCount = countTodayEntries(entries)
+        val vocabCount = runCatching { VocabRepository(ctx).get().size }.getOrDefault(0)
+        val micGranted = SetupUtils.micGranted(ctx)
+        val bubbleOn = BubbleService.isRunning || (BubblePrefs.enabled(ctx) && SetupUtils.canDrawOverlays(ctx))
+        return HomeData(
+            keepHistory = keep,
+            entries = entries,
+            stats = DictationHistory.stats(ctx),
+            unfinished = unfinished,
+            settings = settings,
+            readyModels = readyModels,
+            activeModelLabel = activeModelLabel,
+            todayCount = todayCount,
+            vocabCount = vocabCount,
+            micGranted = micGranted,
+            bubbleOn = bubbleOn,
+        )
     }
 
     private fun formatSaved(minutes: Double): String = formatHomeSavedTime(minutes)
-
-    private fun rateLabel(pct: Int): String = if (pct < 0) tr("n/a") else "$pct%"
 
     private fun durationLabel(sec: Int): String = "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
 
     private fun clockTime(ts: Long): String = formatHomeClockTime(ts)
 
     private fun dayLabel(ts: Long): String = formatHomeDayLabel(ts)
+}
+
+internal enum class HomeStatusKind { READY, BUBBLE_OFF, MODEL_MISSING, SETUP_NEEDED }
+
+internal data class HomeAppFilter(val raw: String, val display: String)
+
+/** 홈 우상단 실시간 런타임 상태 배지를 결정한다. */
+internal fun resolveHomeStatus(
+    micGranted: Boolean,
+    a11yStuck: Boolean,
+    hasReadyModel: Boolean,
+    bubbleOn: Boolean,
+): HomeStatusKind = when {
+    !micGranted || a11yStuck -> HomeStatusKind.SETUP_NEEDED
+    !hasReadyModel -> HomeStatusKind.MODEL_MISSING
+    !bubbleOn -> HomeStatusKind.BUBBLE_OFF
+    else -> HomeStatusKind.READY
+}
+
+/** 오늘(로컬 자정 이후) 기록된 받아쓰기 개수를 센다. */
+internal fun countTodayEntries(entries: List<DictationEntry>, nowMs: Long = System.currentTimeMillis()): Int {
+    val startOfDay = Calendar.getInstance().apply {
+        timeInMillis = nowMs
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    return entries.count { it.timestamp >= startOfDay }
+}
+
+/** 원시 Android 패키지/라벨을 읽기 좋은 짧은 앱 이름으로 정리한다. */
+internal fun compactAppLabel(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return trimmed
+    return when (trimmed.lowercase(Locale.US)) {
+        "googlequicksearchbox", "com.google.android.googlequicksearchbox" -> "Google"
+        "com.android.chrome" -> "Chrome"
+        "com.kakao.talk" -> "KakaoTalk"
+        else -> {
+            val base = if ('.' in trimmed && !trimmed.contains(' ')) {
+                trimmed.substringAfterLast('.').replaceFirstChar { it.uppercaseChar() }
+            } else trimmed
+            base
+        }
+    }
+}
+
+/** 기록 빈도 내림차순(동률이면 최근 사용순)으로 홈 앱 필터 목록을 만든다. */
+internal fun buildHomeAppFilters(entries: List<DictationEntry>): List<HomeAppFilter> {
+    if (entries.isEmpty()) return emptyList()
+    val counts = LinkedHashMap<String, Int>()
+    for (e in entries) {
+        val label = e.appLabel.trim()
+        if (label.isEmpty()) continue
+        counts[label] = (counts[label] ?: 0) + 1
+    }
+    return counts.entries
+        .sortedByDescending { it.value }
+        .map { HomeAppFilter(raw = it.key, display = compactAppLabel(it.key)) }
 }
 
 internal fun formatHomeSavedTime(minutes: Double): String {

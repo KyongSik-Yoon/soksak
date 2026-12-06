@@ -320,6 +320,13 @@ object I18n {
         // Home & bottom nav
         "Soksak" to "속삭",
         "Ready" to "준비됨",
+        "Setup needed" to "설정 필요",
+        "No model" to "모델 없음",
+        "Bubble off" to "버블 꺼짐",
+        "Download model" to "모델 받기",
+        "Today %s" to "오늘 %s회",
+        "Dict %s" to "사전 %s",
+        "Search" to "검색",
         "Home" to "홈",
         "Talk" to "말하기",
         "Words" to "단어",
