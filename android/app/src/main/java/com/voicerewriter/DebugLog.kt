@@ -4,6 +4,8 @@ import android.os.Process
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 
 /**
  * This app's recent logcat, so a problem on the phone can be pasted into a chat. An app reads only
@@ -33,7 +35,13 @@ object DebugLog {
     /** sherpa's field-by-field listing of every QNN tensor at load: thousands of lines, always the same. */
     private val TENSOR_DUMP = Regex("""PrintTensor:|Init(In|Out)putTensors:|^\s|^(input|output) \d+$""")
 
-    private fun stamp(ms: Long) = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date(ms))
+    private val STAMP_FMT = ThreadLocal.withInitial { SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US) }
+
+    private fun stamp(ms: Long): String {
+        val fmt = STAMP_FMT.get()!!
+        fmt.timeZone = TimeZone.getDefault()
+        return fmt.format(Date(ms))
+    }
 
     /**
      * The newest [max] of [lines] without drawing chatter, FastRPC's routine (non-error) messages,
@@ -60,14 +68,22 @@ object DebugLog {
             listOf("logcat", "-d", "-v", "threadtime"),
             listOf("logcat", "-d"),
         )
-        var out = ""
+        var lines: List<String> = emptyList()
         for (cmd in tries) {
             val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
-            out = p.inputStream.bufferedReader().readText()
-            p.waitFor()
-            if (p.exitValue() == 0 && out.lines().size > 3) break
+            try {
+                val readLines = p.inputStream.bufferedReader().use { it.readText().lines() }
+                if (!p.waitFor(10, TimeUnit.SECONDS)) {
+                    p.destroyForcibly()
+                    continue
+                }
+                lines = readLines
+                if (p.exitValue() == 0 && lines.size > 3) break
+            } finally {
+                if (p.isAlive) p.destroyForcibly()
+            }
         }
-        out = relevant(out.lines(), nowMs = System.currentTimeMillis()).joinToString("\n")
+        val out = relevant(lines, nowMs = System.currentTimeMillis()).joinToString("\n")
         "Soksak pid ${Process.myPid()} ${android.os.Build.MODEL} ${android.os.Build.SOC_MODEL.takeIf { android.os.Build.VERSION.SDK_INT >= 31 } ?: ""}\n$out"
     }.getOrElse { "logcat failed: $it" }
 }

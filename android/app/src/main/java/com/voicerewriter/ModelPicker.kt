@@ -520,7 +520,16 @@ class ModelPicker(
 
     private fun View.keepAliveOnTouch() {
         setOnTouchListener { _, e ->
-            if (e.action == MotionEvent.ACTION_DOWN) handler.removeCallbacks(autoClose)
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> handler.removeCallbacks(autoClose)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    // 클릭으로 dismiss()되면 즉시 취소되고, 취소·드래그 이탈 시 자동 닫힘 타이머를 복원한다.
+                    if (isShowing) {
+                        handler.removeCallbacks(autoClose)
+                        handler.postDelayed(autoClose, AUTO_CLOSE_MS)
+                    }
+                }
+            }
             false
         }
     }
@@ -542,6 +551,8 @@ class ModelPicker(
     internal companion object {
         const val AUTO_CLOSE_MS = 6000L
         const val CARD_WIDTH_DP = 268
+        private val FUTO_TAG_REGEX = Regex("\\s*\\(FUTO\\)\\s*", RegexOption.IGNORE_CASE)
+        private val PAREN_TAG_REGEX = Regex("\\s*\\(([^)]+)\\)\\s*")
 
         /**
          * 2열 칩 폭에 깔끔하게 들어가도록 긴 모델명을 핵심 이름만 남게 줄인다.
@@ -562,8 +573,8 @@ class ModelPicker(
                 trimmed.startsWith("Medium", ignoreCase = true) && trimmed.contains("NPU", ignoreCase = true) ->
                     "Medium NPU"
                 else -> trimmed
-                    .replace(Regex("\\s*\\(FUTO\\)\\s*", RegexOption.IGNORE_CASE), "")
-                    .replace(Regex("\\s*\\(([^)]+)\\)\\s*"), " $1")
+                    .replace(FUTO_TAG_REGEX, "")
+                    .replace(PAREN_TAG_REGEX, " $1")
                     .trim()
             }
         }

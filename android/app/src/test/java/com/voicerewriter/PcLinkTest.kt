@@ -247,6 +247,18 @@ class PcLinkTest {
         assertEquals(PcLink.Outcome(clipboardOnly = true), sent)
     }
 
+    @Test fun `readReplyLine enforces byte ceiling and handles CRLF and EOF`() {
+        assertEquals("OK", PcLink.readReplyLine("OK\n".byteInputStream()))
+        assertEquals("OK clipboard", PcLink.readReplyLine("OK clipboard\r\n".byteInputStream()))
+        assertEquals("OK typed", PcLink.readReplyLine("OK typed".byteInputStream()))
+        assertNull(PcLink.readReplyLine(ByteArray(0).inputStream()))
+        // 응답 길이 상한을 초과하는 개행 없는 스트림은 무제한 읽기 대신 null로 차단한다.
+        val oversized = ("A".repeat(PcLink.MAX_REPLY_BYTES + 16) + "\n").byteInputStream()
+        assertNull(PcLink.readReplyLine(oversized))
+        assertNull(PcLink.readReplyLine("123456789\n".byteInputStream(), maxBytes = 8))
+        assertEquals("12345678", PcLink.readReplyLine("12345678\n".byteInputStream(), maxBytes = 8))
+    }
+
     @Test fun `every message shown has a Korean translation`() {
         val shown = PcLink.MODES.map { PcLink.label(it) } + listOf(true, false).map { PcLink.actionLabel(it) } + listOf(
             "PC not reachable",

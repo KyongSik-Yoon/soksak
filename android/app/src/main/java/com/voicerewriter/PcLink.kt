@@ -71,6 +71,9 @@ object PcLink {
     private const val RETRY_DELAY_MS = 250L
     /** How long the phone's own "inserted" confirmation gets before the bubble says the PC failed. */
     private const val AFTER_INSERT_MS = 1700L
+    /** 데몬 단일 응답 줄 최대 바이트(무제한 readLine OOM 방어). */
+    internal const val MAX_REPLY_BYTES = 1024
+    private val BRACKETED_HOST_RE = Regex("""^\[([^\]]+)](?::(\d+))?$""")
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val main = Handler(Looper.getMainLooper())
@@ -106,7 +109,7 @@ object PcLink {
     fun address(input: String): Pair<String, Int>? {
         val t = input.trim()
         if (t.isEmpty() || t.any { it.isWhitespace() } || t.contains("://")) return null
-        val bracketed = Regex("""^\[([^\]]+)](?::(\d+))?$""").matchEntire(t)
+        val bracketed = BRACKETED_HOST_RE.matchEntire(t)
         val (host, port) = when {
             bracketed != null -> bracketed.groupValues[1] to bracketed.groupValues[2]
             t.count { it == ':' } == 1 -> t.substringBefore(':') to t.substringAfter(':')
@@ -426,7 +429,7 @@ object PcLink {
                     if (cancelled.get()) return@async UNREACHABLE
                     so.soTimeout = replyMs
                     so.getOutputStream().apply { write(payload); flush() }
-                    return@async outcome(so.getInputStream().bufferedReader().readLine())
+                    return@async outcome(readReplyLine(so.getInputStream()))
                 } catch (e: Exception) {
                     Log.w(TAG, "send failed (attempt ${tryIdx + 1}): ${e.javaClass.simpleName}: ${e.message}")
                     lastError = UNREACHABLE
@@ -451,6 +454,27 @@ object PcLink {
             attempt.cancel()
             throw e
         }
+    }
+
+    /**
+     * 데몬 응답의 첫 줄을 [maxBytes] 상한 내에서 읽는다.
+     * EOF 전에 바이트가 없거나 개행 없이 상한을 초과하면 null을 반환한다.
+     */
+    internal fun readReplyLine(input: java.io.InputStream, maxBytes: Int = MAX_REPLY_BYTES): String? {
+        val buf = ByteArray(maxBytes)
+        var count = 0
+        while (true) {
+            val b = input.read()
+            if (b < 0) {
+                if (count == 0) return null
+                break
+            }
+            if (b == '\n'.code) break
+            if (count >= maxBytes) return null
+            buf[count++] = b.toByte()
+        }
+        val len = if (count > 0 && buf[count - 1] == '\r'.code.toByte()) count - 1 else count
+        return String(buf, 0, len, Charsets.UTF_8)
     }
 
     /**

@@ -7,6 +7,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Append-only log of completed dictations plus cumulative stat counters, backing
@@ -71,9 +72,32 @@ object DictationHistory {
     /** JSONL 파일 읽기/쓰기 직렬화 락. */
     private val fileLock = Any()
 
+    private val WHITESPACE_RE = Regex("\\s+")
+    private val DAY_KEY_FMT = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+
+    /** 파일 경로별 인메모리 캐시(lastModified + length 검증으로 외부/테스트 파일 변경 시 자동 무효화). */
+    private data class CachedHistory(
+        val lastModified: Long,
+        val length: Long,
+        val entries: List<DictationEntry>,
+        val rawLines: List<String>,
+    )
+
+    private const val MAX_CACHE_FILES = 8
+    private val cache = object : LinkedHashMap<String, CachedHistory>(MAX_CACHE_FILES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedHistory>?): Boolean =
+            size > MAX_CACHE_FILES
+    }
+
+    private fun cacheKey(f: File): String = runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+
+    private fun dayFormat(): SimpleDateFormat = DAY_KEY_FMT.get()!!.apply {
+        timeZone = TimeZone.getDefault()
+    }
+
     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private fun file(c: Context) = File(c.applicationContext.filesDir, FILE)
-    private fun dayKey(ts: Long) = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ts))
+    private fun dayKey(ts: Long) = dayFormat().format(Date(ts))
 
     /** 임시 파일에 기록 후 renameTo로 원자적 교체한다. */
     private fun writeAtomically(target: File, content: String) {
@@ -119,58 +143,93 @@ object DictationHistory {
      */
     fun update(c: Context, id: String, newAfter: String) = updateInFile(file(c), id, newAfter)
 
+    /** 파일에서 캐시 또는 디스크로 (엔트리, 원시 JSONL 줄)을 로드한다. 호출부에서 [fileLock]을 보유해야 한다. */
+    private fun loadLocked(f: File): CachedHistory? {
+        val key = cacheKey(f)
+        if (!f.exists()) {
+            cache.remove(key)
+            return null
+        }
+        val lm = f.lastModified()
+        val len = f.length()
+        cache[key]?.let { hit ->
+            if (hit.lastModified == lm && hit.length == len) return hit
+        }
+        val rawLines = runCatching { f.readLines().filter { it.isNotBlank() } }.getOrDefault(emptyList())
+        // 한 줄이 손상돼도 나머지 기록을 잃지 않도록 줄별 파싱을 격리한다.
+        val entries = rawLines.mapNotNull { line ->
+            runCatching { DictationEntry.fromJson(JSONObject(line)) }.getOrNull()
+        }
+        return CachedHistory(lm, len, entries, rawLines).also { cache[key] = it }
+    }
+
     internal fun recordToFile(f: File, entry: DictationEntry, maxEntries: Int = MAX_ENTRIES) {
         synchronized(fileLock) {
             runCatching {
-                val existing = if (f.exists()) f.readLines().filter { it.isNotBlank() } else emptyList()
-                val trimmed = (listOf(entry.toJson().toString()) + existing).take(maxEntries)
-                writeAtomically(f, trimmed.joinToString("\n"))
+                val cur = loadLocked(f)
+                val existingLines = cur?.rawLines ?: emptyList()
+                val existingEntries = cur?.entries ?: emptyList()
+                val newLine = entry.toJson().toString()
+                val trimmedLines = (listOf(newLine) + existingLines).take(maxEntries)
+                writeAtomically(f, trimmedLines.joinToString("\n"))
+                val trimmedEntries = if (existingLines.size == existingEntries.size) {
+                    (listOf(entry) + existingEntries).take(maxEntries)
+                } else {
+                    trimmedLines.mapNotNull { line ->
+                        runCatching { DictationEntry.fromJson(JSONObject(line)) }.getOrNull()
+                    }
+                }
+                cache[cacheKey(f)] = CachedHistory(f.lastModified(), f.length(), trimmedEntries, trimmedLines)
             }
         }
     }
 
     internal fun readAllFromFile(f: File): List<DictationEntry> = synchronized(fileLock) {
-        if (!f.exists()) return emptyList()
-        runCatching {
-            // 한 줄이 손상돼도 나머지 기록을 잃지 않도록 줄별 파싱을 격리한다.
-            f.readLines()
-                .filter { it.isNotBlank() }
-                .mapNotNull { line -> runCatching { DictationEntry.fromJson(JSONObject(line)) }.getOrNull() }
-        }.getOrDefault(emptyList())
+        loadLocked(f)?.entries ?: emptyList()
     }
 
     internal fun deleteFromFile(f: File, id: String) {
         synchronized(fileLock) {
-            if (!f.exists()) return
+            val cur = loadLocked(f) ?: return
             runCatching {
-                val kept = f.readLines().filter { it.isNotBlank() }
-                    .filter { runCatching { JSONObject(it).optString("id") }.getOrNull() != id }
-                writeAtomically(f, kept.joinToString("\n"))
+                val keptLines = cur.rawLines.filter { runCatching { JSONObject(it).optString("id") }.getOrNull() != id }
+                writeAtomically(f, keptLines.joinToString("\n"))
+                val keptEntries = cur.entries.filterNot { it.id == id }
+                cache[cacheKey(f)] = CachedHistory(f.lastModified(), f.length(), keptEntries, keptLines)
             }
         }
     }
 
     internal fun updateInFile(f: File, id: String, newAfter: String) {
         synchronized(fileLock) {
-            if (!f.exists()) return
+            val cur = loadLocked(f) ?: return
             runCatching {
-                val lines = f.readLines().filter { it.isNotBlank() }.map { line ->
+                val newWords = newAfter.trim().split(WHITESPACE_RE).count { it.isNotBlank() }
+                val updatedLines = cur.rawLines.map { line ->
                     val o = runCatching { JSONObject(line) }.getOrNull() ?: return@map line
                     if (o.optString("id") != id) return@map line
                     DictationEntry.fromJson(o).copy(
                         after = newAfter,
-                        words = newAfter.trim().split(Regex("\\s+")).count { it.isNotBlank() },
+                        words = newWords,
                     ).toJson().toString()
                 }
-                writeAtomically(f, lines.joinToString("\n"))
+                writeAtomically(f, updatedLines.joinToString("\n"))
+                val updatedEntries = cur.entries.map { e ->
+                    if (e.id == id) e.copy(after = newAfter, words = newWords) else e
+                }
+                cache[cacheKey(f)] = CachedHistory(f.lastModified(), f.length(), updatedEntries, updatedLines)
             }
         }
     }
 
     /** Clear the feed (counters are left intact — all-time totals shouldn't reset on a feed clear). */
-    fun clearFeed(c: Context) = synchronized(fileLock) {
-        runCatching { file(c).delete() }
-        runCatching { File(c.applicationContext.filesDir, "$FILE.tmp").delete() }
+    fun clearFeed(c: Context) {
+        synchronized(fileLock) {
+            val f = file(c)
+            runCatching { f.delete() }
+            runCatching { File(c.applicationContext.filesDir, "$FILE.tmp").delete() }
+            cache.remove(cacheKey(f))
+        }
     }
 
     /** 기록 보관 설정(keep)은 유지하고 누적 통계 카운터만 초기화한다. */
@@ -218,7 +277,7 @@ object DictationHistory {
     }
 
     private fun isYesterday(prev: String, today: String): Boolean = runCatching {
-        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val fmt = dayFormat()
         val cal = Calendar.getInstance().apply { time = fmt.parse(today)!! }
         cal.add(Calendar.DAY_OF_YEAR, -1)
         fmt.format(cal.time) == prev

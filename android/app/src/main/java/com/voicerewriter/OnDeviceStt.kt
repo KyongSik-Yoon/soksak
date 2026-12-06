@@ -1,5 +1,6 @@
 package com.voicerewriter
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -174,29 +175,53 @@ object OnDeviceStt {
     }
 
     /**
-     * 메모리 압박 시 상주 STT 모델을 정리한다.
-     * - `aggressive = false`: 비활성 엔진과 [IDLE_UNLOAD_MS] 이상 유휴한 모델을 언로드한다.
-     * - `aggressive = true`: 현재 유휴 상태인 활성 엔진 모델까지 모두 언로드한다.
+     * 메모리 압박 수준이 활성 엔진·VAD·VoiceLock까지 즉시 회수할 단계인지 판별한다.
+     * - 실행 중 심각 압박([ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL])
+     * - 백그라운드 중간 이상 압박([ComponentCallbacks2.TRIM_MEMORY_MODERATE], COMPLETE)
+     */
+    @Suppress("DEPRECATION")
+    internal fun isAggressiveTrimLevel(level: Int): Boolean =
+        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+
+    /** 메모리 회수를 수행해야 하는 최소 수준([ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW] 이상)인지 판별한다. */
+    @Suppress("DEPRECATION")
+    internal fun shouldTrimMemory(level: Int): Boolean =
+        level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+
+    /** 시스템 [ComponentCallbacks2.onTrimMemory] 신호를 받아 수준에 맞게 유휴 네이티브 리소스를 회수한다. */
+    fun onTrimMemory(level: Int) {
+        if (!shouldTrimMemory(level)) return
+        trimMemory(aggressive = isAggressiveTrimLevel(level))
+    }
+
+    /**
+     * 메모리 압박 시 상주 STT 및 보조 네이티브 리소스를 정리한다.
+     * - `aggressive = false`: 비활성 엔진과 [IDLE_UNLOAD_MS] 이상 유휴한 STT 모델만 언로드한다(방금 로드한 활성 모델은 유지).
+     * - `aggressive = true`: 현재 유휴 상태인 활성 엔진과 VoiceLock/VAD 리소스까지 모두 정리한다.
      */
     fun trimMemory(aggressive: Boolean = false) {
         val active = activeEngine
         maintenanceScope.launch {
             if (aggressive) {
-                LocalWhisperStt.releaseIfIdle()
-                LocalSherpaStt.releaseIfIdle()
+                runCatching { LocalWhisperStt.releaseIfIdle() }
+                runCatching { LocalSherpaStt.releaseIfIdle() }
+                runCatching { VoiceLockManager.trimMemory() }
+                runCatching { SileroVad.trimMemory() }
+                runCatching { AudioRecorder.trimMemory() }
             } else {
                 when (active) {
                     SpeechEngine.WHISPER -> {
-                        LocalSherpaStt.releaseIfIdle()
-                        LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS)
+                        runCatching { LocalSherpaStt.releaseIfIdle() }
+                        runCatching { LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS) }
                     }
                     SpeechEngine.QNN_WHISPER -> {
-                        LocalWhisperStt.releaseIfIdle()
-                        LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS)
+                        runCatching { LocalWhisperStt.releaseIfIdle() }
+                        runCatching { LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS) }
                     }
                     null -> {
-                        LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS)
-                        LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS)
+                        runCatching { LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS) }
+                        runCatching { LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS) }
                     }
                 }
             }
@@ -226,8 +251,11 @@ object OnDeviceStt {
             idleUnloadJob?.cancel()
             idleUnloadJob = maintenanceScope.launch {
                 delay(IDLE_UNLOAD_MS)
-                LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS)
-                LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS)
+                runCatching { LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS) }
+                runCatching { LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS) }
+                runCatching { VoiceLockManager.trimMemory() }
+                runCatching { SileroVad.trimMemory() }
+                runCatching { AudioRecorder.trimMemory() }
             }
         }
     }

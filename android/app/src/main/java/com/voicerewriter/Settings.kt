@@ -142,7 +142,14 @@ data class Settings(
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
-class SettingsRepository(private val context: Context) {
+class SettingsRepository(context: Context) {
+
+    // Activity Context 참조 누수를 막기 위해 항상 applicationContext로 정규화한다.
+    private val appContext: Context = context.applicationContext
+
+    private companion object {
+        val DEFAULT_SETTINGS = Settings()
+    }
 
     private object Keys {
         val STT_MODEL = stringPreferencesKey("sttModel")
@@ -187,8 +194,8 @@ class SettingsRepository(private val context: Context) {
         val RETIRED_TEMPERATURE = doublePreferencesKey("temperature")
     }
 
-    val settings: Flow<Settings> = context.dataStore.data.map { p ->
-        val defaults = Settings()
+    val settings: Flow<Settings> = appContext.dataStore.data.map { p ->
+        val defaults = DEFAULT_SETTINGS
         Settings(
             sttModel = p[Keys.STT_MODEL] ?: defaults.sttModel,
             sttLanguage = DictationLanguage.normalize(p[Keys.STT_LANGUAGE] ?: defaults.sttLanguage),
@@ -224,7 +231,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun get(): Settings = settings.first()
 
     suspend fun save(s: Settings) {
-        context.dataStore.edit { p ->
+        appContext.dataStore.edit { p ->
             p[Keys.STT_MODEL] = s.sttModel
             p[Keys.STT_LANGUAGE] = DictationLanguage.normalize(s.sttLanguage)
             p[Keys.VAD_AUTO_STOP] = s.vadAutoStop
@@ -260,7 +267,7 @@ class SettingsRepository(private val context: Context) {
 
     /** Persist just the onboarding-complete flag without disturbing other prefs. */
     suspend fun setOnboardingComplete(complete: Boolean) {
-        context.dataStore.edit { it[Keys.HAS_COMPLETED_ONBOARDING] = complete }
+        appContext.dataStore.edit { it[Keys.HAS_COMPLETED_ONBOARDING] = complete }
     }
 }
 

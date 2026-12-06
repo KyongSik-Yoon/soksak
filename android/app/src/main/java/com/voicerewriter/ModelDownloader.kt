@@ -48,11 +48,14 @@ object ModelDownloader {
 
     private const val BUFFER = 1 shl 16
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    // 공용 OkHttp 커넥션 풀·디스패처 스레드풀을 공유한다.
+    private val client: OkHttpClient by lazy {
+        HttpClients.shared.newBuilder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     /**
      * Remove [target] and every sidecar a download leaves beside it — the `.part` body, the

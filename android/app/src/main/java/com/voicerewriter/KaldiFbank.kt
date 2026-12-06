@@ -49,13 +49,28 @@ object KaldiFbank {
     private val twiddleCos = FloatArray(FFT_SIZE / 2) { k -> cos(-2.0 * PI * k / FFT_SIZE).toFloat() }
     private val twiddleSin = FloatArray(FFT_SIZE / 2) { k -> sin(-2.0 * PI * k / FFT_SIZE).toFloat() }
 
-    // 80 x 256 Mel 필터뱅크 가중치 (bin 0..255, 나이퀴스트 256은 0)
-    private val melFilters: Array<FloatArray> = buildMelFilters()
+    /** Mel 필터별 비영(non-zero) 가중치 구간만 압축 저장한다. */
+    private class SparseMelFilter(val startBin: Int, val weights: FloatArray)
+
+    /** 동시 호출 시 스레드 간 간섭 없이 FFT·전력·CMN 스크래치 버퍼를 재사용한다. */
+    private class Scratch {
+        val re = FloatArray(FFT_SIZE)
+        val im = FloatArray(FFT_SIZE)
+        val power = FloatArray(FFT_SIZE / 2)
+        val mean = DoubleArray(NUM_BINS)
+    }
+
+    private val scratchLocal = object : ThreadLocal<Scratch>() {
+        override fun initialValue(): Scratch = Scratch()
+    }
+
+    // 80채널 Mel 필터뱅크 비영 구간 가중치 (bin 0..255, 나이퀴스트 256은 0)
+    private val melFilters: Array<SparseMelFilter> = buildMelFilters()
 
     private fun hzToMel(hz: Double): Double = 1127.0 * ln(1.0 + hz / 700.0)
     private fun melToHz(mel: Double): Double = 700.0 * (exp(mel / 1127.0) - 1.0)
 
-    private fun buildMelFilters(): Array<FloatArray> {
+    private fun buildMelFilters(): Array<SparseMelFilter> {
         val melLow = hzToMel(LOW_FREQ)
         val melHigh = hzToMel(HIGH_FREQ)
         val binFreq = SAMPLE_RATE.toDouble() / FFT_SIZE
@@ -68,11 +83,24 @@ object KaldiFbank {
             val left = centerFreqs[m]
             val center = centerFreqs[m + 1]
             val right = centerFreqs[m + 2]
-            FloatArray(half) { k ->
+            val dense = FloatArray(half) { k ->
                 val f = k * binFreq
                 val up = (f - left) / (center - left)
                 val down = (right - f) / (right - center)
                 max(0.0, min(up, down)).toFloat()
+            }
+            var first = -1
+            var last = -1
+            for (k in 0 until half) {
+                if (dense[k] > 0f) {
+                    if (first < 0) first = k
+                    last = k
+                }
+            }
+            if (first < 0) {
+                SparseMelFilter(0, FloatArray(0))
+            } else {
+                SparseMelFilter(first, dense.copyOfRange(first, last + 1))
             }
         }
     }
@@ -92,10 +120,12 @@ object KaldiFbank {
         if (numFrames <= 0) return FloatArray(0)
 
         val out = FloatArray(numFrames * NUM_BINS)
-        val re = FloatArray(FFT_SIZE)
-        val im = FloatArray(FFT_SIZE)
-        val power = FloatArray(FFT_SIZE / 2)
-        val mean = DoubleArray(NUM_BINS)
+        val scratch = scratchLocal.get()!!
+        val re = scratch.re
+        val im = scratch.im
+        val power = scratch.power
+        val mean = scratch.mean
+        mean.fill(0.0)
 
         for (t in 0 until numFrames) {
             val start = safeOff + t * FRAME_SHIFT
@@ -104,7 +134,7 @@ object KaldiFbank {
             val dc = (dcSum / FRAME_LEN).toFloat()
 
             // DC 제거 + pre-emphasis + Povey 창 한 번에 준비 (FFT 버퍼 뒷부분 400..511은 0)
-            re.fill(0f)
+            re.fill(0f, FRAME_LEN, FFT_SIZE)
             im.fill(0f)
             var prev = samples[start] - dc
             re[0] = prev * (1.0f - PREEMPH) * poveyWindow[0]
@@ -123,11 +153,12 @@ object KaldiFbank {
 
             val rowOff = t * NUM_BINS
             for (m in 0 until NUM_BINS) {
-                val w = melFilters[m]
+                val filter = melFilters[m]
+                val weights = filter.weights
+                val startBin = filter.startBin
                 var dot = 0f
-                for (k in 0 until half) {
-                    val wk = w[k]
-                    if (wk != 0f) dot += power[k] * wk
+                for (j in weights.indices) {
+                    dot += power[startBin + j] * weights[j]
                 }
                 val logE = ln(max(dot, ENERGY_FLOOR))
                 out[rowOff + m] = logE
@@ -147,7 +178,7 @@ object KaldiFbank {
     }
 
     /** 512-pt 제자리(in-place) 반복형 Cooley-Tukey FFT. */
-    private fun fft512(re: FloatArray, im: FloatArray) {
+    internal fun fft512(re: FloatArray, im: FloatArray) {
         for (i in 0 until FFT_SIZE) {
             val j = bitRev[i]
             if (i < j) {

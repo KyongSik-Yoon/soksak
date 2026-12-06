@@ -68,6 +68,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -110,6 +111,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * The app's home: a stat band over a day-grouped feed of recent dictations, with a
@@ -313,9 +315,7 @@ class HomeActivity : ComponentActivity() {
                     }
                     // The keyboard covers the bottom bar too, so only the part above the bar
                     // shrinks the list; padding by the whole keyboard left a bar-high gap.
-                    var barPx by remember { mutableStateOf(0) }
-                    val density = LocalDensity.current
-                    val listImePad = with(density) { (WindowInsets.ime.getBottom(density) - barPx).coerceAtLeast(0).toDp() }
+                    var barPx by remember { mutableIntStateOf(0) }
                     key(korean) {
                     Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                     if (settingsShown) {
@@ -343,9 +343,11 @@ class HomeActivity : ComponentActivity() {
                                     entry.before.lowercase().contains(q) ||
                                     entry.appLabel.lowercase().contains(q))
                         }
+                        // 목록 전체를 단일 기준 시각으로 그룹화해 Calendar 반복 할당을 제거한다.
+                        val dayBounds = HomeDayBounds(System.currentTimeMillis())
                         val map = LinkedHashMap<String, MutableList<DictationEntry>>()
                         for (e in filtered) {
-                            map.getOrPut(dayLabel(e.timestamp)) { mutableListOf() }.add(e)
+                            map.getOrPut(dayBounds.format(e.timestamp)) { mutableListOf() }.add(e)
                         }
                         map.map { DayGroup(it.key, it.value) }
                     }
@@ -357,11 +359,15 @@ class HomeActivity : ComponentActivity() {
                         bubbleOn = d.bubbleOn,
                     )
 
-                    LazyColumn(
+                    // WindowInsets.ime 읽기를 목록 래퍼에만 격리해 키보드 애니메이션 중 홈 전체 리컴포지션을 막는다.
+                    ImeShrinkBox(
+                        barPx = { barPx },
                         modifier = Modifier.fillMaxSize()
                             .graphicsLayer { translationX = -shift.value * size.width }
-                            .statusBarsPadding()
-                            .padding(bottom = listImePad), // shrink for the keyboard instead of panning the window
+                            .statusBarsPadding(),
+                    ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 18.dp, top = 12.dp, end = 18.dp, bottom = 28.dp),
                     ) {
                         item(key = "header") {
@@ -572,14 +578,16 @@ class HomeActivity : ComponentActivity() {
                                                         val repo = VocabRepository(ctx)
                                                         val manual = pairs.map { it.first.trim() to it.second.trim() }
                                                             .filter { it.first.isNotEmpty() && it.second.isNotEmpty() && !it.first.equals(it.second, ignoreCase = true) }
-                                                        manual.forEach { (from, to) -> runCatching { repo.learnAlias(from, to) } }
-                                                        val auto = runCatching { repo.learnFromEditDetailed(old, newText) }
+                                                        val auto = runCatching { VocabRepository.extractCorrections(old, newText) }
                                                             .getOrDefault(emptyList())
                                                         val combined = LinkedHashMap<String, Pair<String, String>>()
                                                         for (p in manual + auto) {
                                                             combined.putIfAbsent("${p.first.lowercase()}->${p.second.lowercase()}", p)
                                                         }
-                                                        combined.values.toList()
+                                                        val list = combined.values.toList()
+                                                        // 수동·자동 추출 쌍을 일괄 학습으로 묶어 단어장 파일을 1회만 저장한다.
+                                                        runCatching { repo.learnAliases(list) }
+                                                        list
                                                     }
                                                     editOpen = null
                                                     reload()
@@ -613,8 +621,7 @@ class HomeActivity : ComponentActivity() {
                                                     .filter { it.first.isNotBlank() && it.second.isNotBlank() }
                                                 if (valid.isNotEmpty()) {
                                                     withContext(Dispatchers.IO) {
-                                                        val repo = VocabRepository(ctx)
-                                                        valid.forEach { (from, to) -> runCatching { repo.learnAlias(from, to) } }
+                                                        VocabRepository(ctx).learnAliases(valid)
                                                     }
                                                     showToast(if (valid.size == 1) tr("Correction saved") else trf("%s corrections saved", valid.size))
                                                 }
@@ -629,6 +636,7 @@ class HomeActivity : ComponentActivity() {
                             }
                         }
                         item(key = "bottom_spacer") { Spacer(Modifier.height(8.dp)) }
+                    }
                     }
                     }
 
@@ -661,6 +669,20 @@ class HomeActivity : ComponentActivity() {
     }
 
     // ---------------- pieces ----------------
+
+    /** WindowInsets.ime 높이를 읽어 하단 패딩만 갱신하는 격리 래퍼. */
+    @Composable
+    private fun ImeShrinkBox(
+        barPx: () -> Int,
+        modifier: Modifier = Modifier,
+        content: @Composable () -> Unit,
+    ) {
+        val density = LocalDensity.current
+        val pad = with(density) { (WindowInsets.ime.getBottom(density) - barPx()).coerceAtLeast(0).toDp() }
+        Box(modifier.padding(bottom = pad)) {
+            content()
+        }
+    }
 
     @Composable
     private fun TopLockup(status: HomeStatusKind, onStatusClick: (() -> Unit)?) {
@@ -1373,14 +1395,13 @@ class HomeActivity : ComponentActivity() {
         onCancel: () -> Unit,
     ) {
         val cs = MaterialTheme.colorScheme
-        val wordRe = remember { Regex("[\\p{L}\\p{N}'’.@/-]+") }
         var working by remember(entry.id) { mutableStateOf(entry.after) }
         var fullText by remember(entry.id) { mutableStateOf(false) }
         var editIdx by remember(entry.id) { mutableStateOf<Int?>(null) }
         var draft by remember(entry.id) { mutableStateOf("") }
         val pairs = remember(entry.id) { mutableStateListOf<Pair<String, String>>() }
 
-        val tokens = remember(working) { wordRe.findAll(working).toList() }
+        val tokens = remember(working) { EDIT_WORD_RE.findAll(working).toList() }
 
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1675,8 +1696,55 @@ class HomeActivity : ComponentActivity() {
     private fun durationLabel(sec: Int): String = "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
 
     private fun clockTime(ts: Long): String = formatHomeClockTime(ts)
+}
 
-    private fun dayLabel(ts: Long): String = formatHomeDayLabel(ts)
+private val EDIT_WORD_RE = Regex("[\\p{L}\\p{N}'’.@/-]+")
+
+private val HOME_CLOCK_KO = ThreadLocal.withInitial { SimpleDateFormat("a h:mm", Locale.KOREAN) }
+private val HOME_CLOCK_EN = ThreadLocal.withInitial { SimpleDateFormat("h:mm a", Locale.US) }
+private val HOME_WEEKDAY_KO = ThreadLocal.withInitial { SimpleDateFormat("EEEE", Locale.KOREAN) }
+private val HOME_WEEKDAY_EN = ThreadLocal.withInitial { SimpleDateFormat("EEEE", Locale.US) }
+private val HOME_FULL_DAY_KO = ThreadLocal.withInitial { SimpleDateFormat("M월 d일 · EEEE", Locale.KOREAN) }
+private val HOME_FULL_DAY_EN = ThreadLocal.withInitial { SimpleDateFormat("EEEE · MMM d", Locale.US) }
+
+/** 단일 기준 시각(nowMs)의 날짜 경계를 1회 계산해 수백 건의 기록 그룹 라벨을 O(1) 비교로 생성한다. */
+private class HomeDayBounds(nowMs: Long) {
+    private val todayStart: Long
+    private val tomorrowStart: Long
+    private val yesterdayStart: Long
+    private val sixDaysAgoStart: Long
+
+    init {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        todayStart = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_YEAR, 1)
+        tomorrowStart = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_YEAR, -2)
+        yesterdayStart = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_YEAR, -5)
+        sixDaysAgoStart = cal.timeInMillis
+    }
+
+    fun format(ts: Long): String = when {
+        ts in todayStart until tomorrowStart -> tr("Today")
+        ts in yesterdayStart until todayStart -> tr("Yesterday")
+        ts in sixDaysAgoStart until yesterdayStart -> {
+            val fmt = (if (I18n.korean) HOME_WEEKDAY_KO else HOME_WEEKDAY_EN).get()!!
+            fmt.timeZone = TimeZone.getDefault()
+            fmt.format(Date(ts))
+        }
+        else -> {
+            val fmt = (if (I18n.korean) HOME_FULL_DAY_KO else HOME_FULL_DAY_EN).get()!!
+            fmt.timeZone = TimeZone.getDefault()
+            fmt.format(Date(ts))
+        }
+    }
 }
 
 internal enum class HomeStatusKind { READY, BUBBLE_OFF, MODEL_MISSING, SETUP_NEEDED }
@@ -1745,29 +1813,14 @@ internal fun formatHomeSavedTime(minutes: Double): String {
     else trf("%sm", minutes.toInt())
 }
 
-internal fun formatHomeClockTime(ts: Long): String =
-    if (I18n.korean) SimpleDateFormat("a h:mm", Locale.KOREAN).format(Date(ts))
-    else SimpleDateFormat("h:mm a", Locale.US).format(Date(ts))
-
-internal fun formatHomeDayLabel(ts: Long, nowMs: Long = System.currentTimeMillis()): String {
-    val now = Calendar.getInstance().apply { timeInMillis = nowMs }
-    val then = Calendar.getInstance().apply { timeInMillis = ts }
-    fun sameDay(a: Calendar, b: Calendar) =
-        a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
-            a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
-    if (sameDay(now, then)) return tr("Today")
-    // 연도 경계(12/31 → 1/1)와 윤년을 정확히 처리하기 위해 Calendar에서 하루씩 빼며 비교한다.
-    val cursor = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
-    if (sameDay(cursor, then)) return tr("Yesterday")
-    for (daysAgo in 2..6) {
-        cursor.add(Calendar.DAY_OF_YEAR, -1)
-        if (sameDay(cursor, then)) {
-            return SimpleDateFormat("EEEE", if (I18n.korean) Locale.KOREAN else Locale.US).format(Date(ts))
-        }
-    }
-    return if (I18n.korean) SimpleDateFormat("M월 d일 · EEEE", Locale.KOREAN).format(Date(ts))
-    else SimpleDateFormat("EEEE · MMM d", Locale.US).format(Date(ts))
+internal fun formatHomeClockTime(ts: Long): String {
+    val fmt = (if (I18n.korean) HOME_CLOCK_KO else HOME_CLOCK_EN).get()!!
+    fmt.timeZone = TimeZone.getDefault()
+    return fmt.format(Date(ts))
 }
+
+internal fun formatHomeDayLabel(ts: Long, nowMs: Long = System.currentTimeMillis()): String =
+    HomeDayBounds(nowMs).format(ts)
 
 /** The stat band's word count: exact while it fits the cell, then at most six characters. */
 internal fun formatWordCount(n: Long): String = when {

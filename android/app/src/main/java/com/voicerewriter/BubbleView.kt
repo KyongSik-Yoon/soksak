@@ -130,6 +130,10 @@ class BubbleView(context: Context) : View(context) {
         /** Shortest a waveform bar may draw, as a fraction of its full height. See [pushAmplitude]. */
         private const val QUIET_BAR = 0.20f
 
+        /** Listening 그라디언트 방향 벡터(CSS 140deg). */
+        private val LISTEN_DX = sin(Math.toRadians(140.0)).toFloat()
+        private val LISTEN_DY = -cos(Math.toRadians(140.0)).toFloat()
+
 
 
         // --- Palette, converted from the design's OKLCH values ---
@@ -200,11 +204,25 @@ class BubbleView(context: Context) : View(context) {
     private val mark: Drawable? = ContextCompat.getDrawable(context, R.drawable.ic_mark)
     private val clipboard: Drawable? = ContextCompat.getDrawable(context, R.drawable.ic_clipboard)
 
+    /** 60~120fps 프레임마다 새 SkShader 객체가 생성되지 않도록 크기·테마별 그라디언트를 캐싱한다. */
+    private var cachedListenShader: LinearGradient? = null
+    private var listenShaderL = Float.NaN
+    private var listenShaderT = Float.NaN
+    private var listenShaderR = Float.NaN
+    private var listenShaderB = Float.NaN
+
+    private var cachedGlowShader: RadialGradient? = null
+    private var glowShaderCx = Float.NaN
+    private var glowShaderCy = Float.NaN
+    private var glowShaderRadius = Float.NaN
+    private var glowShaderDark = false
+
     /** Current state. Setting it restarts the motion clock; see the class docs. */
     var state: State = State.IDLE
         set(value) {
             if (field == value) return
             field = value
+            if (value != State.TUCKED) removeCallbacks(minuteTick)
             enteredAt = SystemClock.uptimeMillis()
             if (value == State.LISTENING) resetBars()
             if (value == State.PROCESSING) shownProgress = 0f
@@ -255,7 +273,34 @@ class BubbleView(context: Context) : View(context) {
     var badgeVoiceLock: Boolean = false
         set(value) { if (field != value) { field = value; invalidate() } }
 
-    /** Which screen edge the bubble is docked to; the [State.TUCKED] tab hugs that side. */
+    /**
+     * TUCKED 상태에서 OLED 번인 방지 1분 타이머([minuteTick]) 자동 예약 여부.
+     * [LockHandle]처럼 별도 시스템 분 틱으로 갱신하는 용도에서는 중복 타이머를 막기 위해 `false`로 끌 수 있다.
+     */
+    var autoMinuteTick: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) {
+                removeCallbacks(minuteTick)
+            } else if (state == State.TUCKED && screenOn && isAttachedToWindow) {
+                invalidate()
+            }
+        }
+
+    /** 화면 켜짐 상태. 꺼짐 시 TUCKED 1분 타이머를 중단하고 켜짐 시 재개한다. */
+    private var screenOn: Boolean = true
+
+    fun setScreenOn(on: Boolean) {
+        if (screenOn == on) return
+        screenOn = on
+        if (!on) {
+            removeCallbacks(minuteTick)
+        } else if (state == State.TUCKED && autoMinuteTick && isAttachedToWindow) {
+            invalidate()
+        }
+    }
+
     /** Redraws the tucked tab on the minute ([tabGrowDp]); re-armed only by [drawTucked]. */
     private val minuteTick = Runnable { invalidate() }
 
@@ -372,7 +417,9 @@ class BubbleView(context: Context) : View(context) {
         val now = System.currentTimeMillis()
         val tab = dp(TUCKED_TAB_DP + tabGrowDp(now / 60_000L))
         removeCallbacks(minuteTick)
-        postDelayed(minuteTick, 60_000L - now % 60_000L)
+        if (autoMinuteTick && screenOn && isAttachedToWindow) {
+            postDelayed(minuteTick, 60_000L - now % 60_000L)
+        }
         // Nearly the window's full height (taller than the disc, an easier target), and run past
         // the docked edge so only the inner corners are rounded. The margins leave the shadow room.
         val top = dp(4f)
@@ -473,17 +520,24 @@ class BubbleView(context: Context) : View(context) {
 
         // Dusk fill. CSS `linear-gradient(140deg, ...)`: the gradient line points 140deg
         // clockwise from straight up, i.e. (sin a, -cos a).
-        val a = Math.toRadians(140.0)
-        val dx = sin(a).toFloat()
-        val dy = -cos(a).toFloat()
-        val len = abs(content.width() * dx) + abs(content.height() * dy)
         val cx = content.centerX()
         val cy = content.centerY()
-        fillPaint.shader = LinearGradient(
-            cx - dx * len / 2f, cy - dy * len / 2f,
-            cx + dx * len / 2f, cy + dy * len / 2f,
-            LISTEN_FROM, LISTEN_TO, Shader.TileMode.CLAMP,
-        )
+        if (cachedListenShader == null ||
+            content.left != listenShaderL || content.top != listenShaderT ||
+            content.right != listenShaderR || content.bottom != listenShaderB
+        ) {
+            val len = abs(content.width() * LISTEN_DX) + abs(content.height() * LISTEN_DY)
+            cachedListenShader = LinearGradient(
+                cx - LISTEN_DX * len / 2f, cy - LISTEN_DY * len / 2f,
+                cx + LISTEN_DX * len / 2f, cy + LISTEN_DY * len / 2f,
+                LISTEN_FROM, LISTEN_TO, Shader.TileMode.CLAMP,
+            )
+            listenShaderL = content.left
+            listenShaderT = content.top
+            listenShaderR = content.right
+            listenShaderB = content.bottom
+        }
+        fillPaint.shader = cachedListenShader
         fillPaint.color = Color.WHITE
         shadow(11f, 5f, 0x995A44A0.toInt())
         roundRect(canvas, content, fillPaint)
@@ -547,18 +601,33 @@ class BubbleView(context: Context) : View(context) {
         val cy = content.centerY()
 
         // Glow: a warm disc that swells and fades on its own 2.4s cycle, slower than the dots,
-        // so the two never line up into a pulse.
+        // so the two never line up into a pulse. 기본 반지름의 RadialGradient를 캐싱하고
+        // 프레임별 크기·투명도는 캔버스 스케일과 Paint alpha로 적용해 매 프레임 SkShader 할당을 없앤다.
         val gT = 0.5f - 0.5f * cos(t / 2.4f * 2f * Math.PI.toFloat())
-        val radius = (content.height() / 2f - dp(4f)) * (0.78f + 0.22f * gT)
+        val baseRadius = max(1f, content.height() / 2f - dp(4f))
+        val glowScale = 0.78f + 0.22f * gT
         val glowAlpha = (0.35f + 0.50f * gT) * (if (dark) 0.55f else 0.9f)
-        glowPaint.shader = RadialGradient(
-            cx, cy, max(1f, radius),
-            Color.argb((glowAlpha * 255).toInt(), Color.red(if (dark) GLOW_DK else GLOW_LIGHT),
-                Color.green(if (dark) GLOW_DK else GLOW_LIGHT),
-                Color.blue(if (dark) GLOW_DK else GLOW_LIGHT)),
-            Color.TRANSPARENT, Shader.TileMode.CLAMP,
-        )
-        canvas.drawCircle(cx, cy, radius, glowPaint)
+        if (cachedGlowShader == null ||
+            cx != glowShaderCx || cy != glowShaderCy ||
+            baseRadius != glowShaderRadius || dark != glowShaderDark
+        ) {
+            cachedGlowShader = RadialGradient(
+                cx, cy, baseRadius,
+                if (dark) GLOW_DK else GLOW_LIGHT,
+                Color.TRANSPARENT, Shader.TileMode.CLAMP,
+            )
+            glowShaderCx = cx
+            glowShaderCy = cy
+            glowShaderRadius = baseRadius
+            glowShaderDark = dark
+        }
+        glowPaint.shader = cachedGlowShader
+        glowPaint.alpha = (glowAlpha * 255).toInt()
+        val glowSave = canvas.save()
+        canvas.scale(glowScale, glowScale, cx, cy)
+        canvas.drawCircle(cx, cy, baseRadius, glowPaint)
+        canvas.restoreToCount(glowSave)
+        glowPaint.alpha = 255
         glowPaint.shader = null
 
         // Three dots, each a fifth of a second behind the last.

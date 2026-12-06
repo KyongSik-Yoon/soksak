@@ -6,6 +6,7 @@ import com.voicerewriter.textproc.HallucinationFilter
 import com.whispercpp.whisper.WhisperContext
 import com.whispercpp.whisper.WhisperCpuConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -61,17 +62,11 @@ object LocalWhisperStt {
         // 모델 로드와 전사 전체를 loadLock으로 직렬화해 release()/모델 전환과 동시 실행되는 UAF를 방지한다.
         val raw = loadLock.withLock {
             val t0 = System.nanoTime()
-            if (ctx == null || loadedId != id) {
-                val old = ctx
-                ctx = null
-                loadedId = null
-                old?.let { runCatching { it.release() } }
-                ctx = withContext(Dispatchers.IO) {
-                    WhisperContext.createContextFromFile(WhisperModelManager.modelFile(context, id).absolutePath)
-                }
-                loadedId = id
+            val whisper = if (ctx == null || loadedId != id) {
+                loadModelLocked(context, id)
+            } else {
+                ctx!!
             }
-            val whisper = ctx!!
             val tLoaded = System.nanoTime()
             try {
                 // transcribeData runs on whisper's own single-thread dispatcher internally.
@@ -122,16 +117,43 @@ object LocalWhisperStt {
                 return  // already warm
             }
             val t0 = System.nanoTime()
-            val old = ctx
-            ctx = null
-            loadedId = null
-            old?.let { runCatching { it.release() } }
-            ctx = withContext(Dispatchers.IO) {
-                WhisperContext.createContextFromFile(WhisperModelManager.modelFile(context, id).absolutePath)
-            }
-            loadedId = id
+            loadModelLocked(context, id)
             lastUsedAtMs = clockMs()
             Log.i("LocalWhisperStt", "warm model=$id load=${(System.nanoTime() - t0) / 1_000_000}ms")
+        }
+    }
+
+    /**
+     * `loadLock` 보호 하에 기존 컨텍스트를 해제하고 새 [WhisperContext]를 생성한다.
+     * 블로킹 JNI 로드 도중 코루틴이 취소되어도 생성된 네이티브 컨텍스트가 유실되지 않도록
+     * [NonCancellable] 블록에서 즉시 `release()`한다.
+     */
+    private suspend fun loadModelLocked(context: Context, id: String): WhisperContext {
+        val old = ctx
+        ctx = null
+        loadedId = null
+        if (old != null) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { old.release() }
+            }
+        }
+        val path = WhisperModelManager.modelFile(context, id).absolutePath
+        var created: WhisperContext? = null
+        try {
+            val loaded = withContext(Dispatchers.IO) {
+                WhisperContext.createContextFromFile(path).also { created = it }
+            }
+            ctx = loaded
+            loadedId = id
+            return loaded
+        } catch (e: Throwable) {
+            val leaked = created
+            if (leaked != null && ctx !== leaked) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { leaked.release() }
+                }
+            }
+            throw e
         }
     }
 
@@ -143,7 +165,7 @@ object LocalWhisperStt {
             loadedId = null
             lastUsedAtMs = 0L
             if (old != null) {
-                withContext(Dispatchers.IO) { runCatching { old.release() } }
+                withContext(NonCancellable + Dispatchers.IO) { runCatching { old.release() } }
                 Log.i("LocalWhisperStt", "released cached whisper context")
             }
         }
@@ -164,7 +186,7 @@ object LocalWhisperStt {
             ctx = null
             loadedId = null
             lastUsedAtMs = 0L
-            withContext(Dispatchers.IO) { runCatching { old.release() } }
+            withContext(NonCancellable + Dispatchers.IO) { runCatching { old.release() } }
             Log.i("LocalWhisperStt", "released idle whisper context")
             true
         } finally {
@@ -200,8 +222,9 @@ object LocalWhisperStt {
             .ifBlank { null }
 
     private const val PREVIOUS_MAX = 200
+    private val NON_SPEECH_BRACKET_REGEX = Regex("\\[[^\\]]*]")
 
     /** Strip whisper's bracketed non-speech markers (e.g. [BLANK_AUDIO], [Music]). */
     private fun cleanTranscript(s: String): String =
-        s.replace(Regex("\\[[^\\]]*]"), "").trim()
+        s.replace(NON_SPEECH_BRACKET_REGEX, "").trim()
 }

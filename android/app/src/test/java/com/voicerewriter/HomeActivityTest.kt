@@ -99,4 +99,35 @@ class HomeActivityTest {
             filters,
         )
     }
+
+    @Test
+    fun `날짜 그룹 라벨은 연도 경계에서도 오늘·어제·요일·날짜를 정확히 분류한다`() {
+        val prevMode = I18n.mode
+        I18n.mode = "en"
+        try {
+            val jan1Noon = Calendar.getInstance().apply {
+                set(2027, Calendar.JANUARY, 1, 12, 0, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            val dec31Late = Calendar.getInstance().apply {
+                set(2026, Calendar.DECEMBER, 31, 23, 55, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            val dec29Noon = Calendar.getInstance().apply {
+                set(2026, Calendar.DECEMBER, 29, 12, 0, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            val dec20Noon = Calendar.getInstance().apply {
+                set(2026, Calendar.DECEMBER, 20, 12, 0, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+
+            assertEquals("Today", formatHomeDayLabel(jan1Noon, nowMs = jan1Noon))
+            assertEquals("Yesterday", formatHomeDayLabel(dec31Late, nowMs = jan1Noon))
+            assertEquals("Tuesday", formatHomeDayLabel(dec29Noon, nowMs = jan1Noon))
+            assertEquals("Sunday · Dec 20", formatHomeDayLabel(dec20Noon, nowMs = jan1Noon))
+        } finally {
+            I18n.mode = prevMode
+        }
+    }
 }

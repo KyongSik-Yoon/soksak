@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -81,10 +82,29 @@ class AudioRecorder(private val context: Context) {
 
         // A second Silero for the microphone's speaker gate under voice isolation; one take at a time.
         @Volatile private var secondVadInstance: SileroVad? = null
-        private fun secondVad(context: Context): SileroVad? =
-            secondVadInstance ?: synchronized(this) {
-                secondVadInstance ?: SileroVad.create(context)?.also { secondVadInstance = it }
+        private val activeSecondVadUsers = AtomicInteger(0)
+
+        private fun retainSecondVad(context: Context): SileroVad? = synchronized(this) {
+            val inst = secondVadInstance?.takeUnless { it.isClosed }
+                ?: SileroVad.create(context)?.also { secondVadInstance = it }
+            if (inst != null) activeSecondVadUsers.incrementAndGet()
+            inst
+        }
+
+        private fun releaseSecondVad() {
+            activeSecondVadUsers.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
+        }
+
+        /** 메모리 압박 시 녹음에 사용 중이 아닌 보조 Silero VAD 인스턴스를 안전하게 닫고 해제한다. */
+        fun trimMemory() {
+            val toClose = synchronized(this) {
+                if (activeSecondVadUsers.get() > 0) return
+                val cur = secondVadInstance
+                secondVadInstance = null
+                cur
             }
+            toClose?.close()
+        }
     }
 
     private val lifecycleLock = Any()
@@ -114,15 +134,17 @@ class AudioRecorder(private val context: Context) {
     @Volatile private var activeSessionId = 0
     @Volatile private var silencedCallbackFired = false
 
-    // The raw take as one growing array, for [StreamingWhisper] and [stop] alike (single buffer,
-    // no duplicate chunks copy). Kept after stop() until the next start()/cancel().
+    // 단일 성장 버퍼(유휴 시에는 빈 배열로 축소해 대형 배열이 메모리에 상주하지 않게 한다).
     private val pcmLock = Any()
-    private var pcm = ShortArray(SAMPLE_RATE * 30)
+    private var pcm = ShortArray(0)
     @Volatile private var pcmLen = 0
     // One flag per Silero chunk of a spoken take (see [speechFlags]); guarded by pcmLock.
-    private var speechFlagBuf = BooleanArray(2048)
+    private var speechFlagBuf = BooleanArray(0)
     private var speechFlagLen = 0
     @Volatile private var keepSpeechFlags = false
+    @Volatile private var streamingAttached = false
+    private var holdsSharedVad = false
+    private var holdsSecondVad = false
     /**
      * 녹음 도중 VoxLock이 목소리를 잃어 원음+화자 게이트로 전환되면 증가한다.
      * [StreamingWhisper]가 이 값의 변화를 감지해 기존 분리 출력 조각을 비우고 원음 0번 샘플부터 재스캔한다.
@@ -177,7 +199,7 @@ class AudioRecorder(private val context: Context) {
     // 2차 마스킹·자동 중지·원음 폴백을 모두 원음 기준 [micGate] 하나로 처리한다. Guarded by pcmLock.
     private var micPcm = ShortArray(0)
     private var micPcmLen = 0
-    private var micSpeechFlagBuf = BooleanArray(2048)
+    private var micSpeechFlagBuf = BooleanArray(0)
     private var micSpeechFlagLen = 0
     private var micGate: SpeakerGateSession? = null
     private var micVad: SileroVad? = null
@@ -315,7 +337,9 @@ class AudioRecorder(private val context: Context) {
                 val prob = try { v.process(micVadTail) } catch (_: Exception) { 0f }
                 micSpeech = prob >= SPEECH_START_PROB
                 synchronized(pcmLock) {
-                    if (micSpeechFlagLen == micSpeechFlagBuf.size) micSpeechFlagBuf = micSpeechFlagBuf.copyOf(micSpeechFlagLen * 2)
+                    if (micSpeechFlagLen == micSpeechFlagBuf.size) {
+                        micSpeechFlagBuf = micSpeechFlagBuf.copyOf(max(2048, micSpeechFlagLen * 2))
+                    }
                     micSpeechFlagBuf[micSpeechFlagLen++] = prob >= SPEECH_END_PROB
                 }
                 // VoxLock이 정상 음성을 통과시키는 동안에는 분리 출력 VAD가 hangover 기준으로 자동 중지한다.
@@ -351,12 +375,71 @@ class AudioRecorder(private val context: Context) {
             raw = pcm.copyOfRange(actualFrom, actualTo)
             gate = speakerGateSession ?: micGate
         }
-        val masked = gate?.maskStreamingChunk(actualFrom, actualTo, raw) ?: raw
+        val masked = gate?.maskStreamingChunkInPlace(actualFrom, actualTo, raw) ?: raw
         return GatedSlice(masked, gen)
     }
 
     /** [StreamingWhisper]용: 화자 게이트가 켜져 있으면 확정된 비타겟 세그먼트를 0으로 마스킹해 반환한다. */
     fun gatedCopy(from: Int, to: Int): ShortArray = gatedCopySnapshot(from, to).samples
+
+    /** [StreamingWhisper]가 [stop] 이후에도 잔여 조각을 읽고 정리할 수 있도록 스트리밍 소비자 연결을 표시한다. */
+    internal fun attachStreaming() {
+        streamingAttached = true
+    }
+
+    /** [StreamingWhisper] 종료/취소 후 녹음 중이 아니면 잔여 PCM·플래그 버퍼를 즉시 해제한다. */
+    internal fun releaseStreamingBuffers() {
+        streamingAttached = false
+        synchronized(pcmLock) {
+            if (recording) return
+            releaseBuffersLocked(keepPcm = false)
+        }
+    }
+
+    /** [pcmLock] 보호 하에 대형 오디오·플래그 버퍼를 빈 배열로 축소한다. */
+    private fun releaseBuffersLocked(keepPcm: Boolean) {
+        micPcm = ShortArray(0)
+        micPcmLen = 0
+        micSpeechFlagBuf = BooleanArray(0)
+        micSpeechFlagLen = 0
+        if (!keepPcm) {
+            pcm = ShortArray(0)
+            pcmLen = 0
+            speechFlagBuf = BooleanArray(0)
+            speechFlagLen = 0
+        }
+    }
+
+    /** [StreamingWhisper]가 VAD 플래그를 쓸 수 있는지 복사 없이 확인한다. */
+    internal fun hasSpeechFlags(): Boolean = keepSpeechFlags
+
+    internal class SpeechFlagDelta(
+        val baseChunk: Int,
+        val totalChunks: Int,
+        val flags: BooleanArray,
+        val generation: Int,
+    )
+
+    /** [StreamingWhisper] 증분 스캔용: [fromChunk] 이후의 Silero 청크 판정만 잘라 반환한다. */
+    internal fun speechFlagsSince(fromChunk: Int): SpeechFlagDelta? = synchronized(pcmLock) {
+        if (!keepSpeechFlags) return null
+        val start = fromChunk.coerceIn(0, speechFlagLen)
+        val slice = if (start >= speechFlagLen) BooleanArray(0) else speechFlagBuf.copyOfRange(start, speechFlagLen)
+        SpeechFlagDelta(start, speechFlagLen, slice, streamGeneration)
+    }
+
+    /** [fromSample, toSample) 구간 내 Silero 말소리 청크 수를 배열 복사 없이 바로 센다. */
+    internal fun countSpeechChunksInRange(fromSample: Int, toSample: Int): Int? = synchronized(pcmLock) {
+        if (!keepSpeechFlags) return null
+        if (toSample <= fromSample || toSample <= 0) return 0
+        val a = (fromSample / SileroVad.CHUNK).coerceIn(0, speechFlagLen)
+        val b = min(speechFlagLen, (toSample - 1) / SileroVad.CHUNK + 1)
+        var count = 0
+        for (i in a until b) {
+            if (speechFlagBuf[i]) count++
+        }
+        count
+    }
 
     /**
      * Silero's verdict on each 512-sample chunk of a spoken take, in order from sample 0 (of the
@@ -371,7 +454,9 @@ class AudioRecorder(private val context: Context) {
     private fun noteSpeechFlag(prob: Float) {
         if (!keepSpeechFlags) return
         synchronized(pcmLock) {
-            if (speechFlagLen == speechFlagBuf.size) speechFlagBuf = speechFlagBuf.copyOf(speechFlagLen * 2)
+            if (speechFlagLen == speechFlagBuf.size) {
+                speechFlagBuf = speechFlagBuf.copyOf(max(2048, speechFlagLen * 2))
+            }
             speechFlagBuf[speechFlagLen++] = prob >= SPEECH_END_PROB
         }
     }
@@ -408,12 +493,14 @@ class AudioRecorder(private val context: Context) {
         onSilenced: (() -> Unit)? = null,
     ) {
         if (recording) return
+        streamingAttached = false
         hangoverSamples = (hangoverSeconds.coerceIn(0.5, 10.0) * SAMPLE_RATE).toInt()
         synchronized(pcmLock) {
             pcmLen = 0
             speechFlagLen = 0
             micPcm = ShortArray(0)
             micPcmLen = 0
+            micSpeechFlagBuf = BooleanArray(0)
             micSpeechFlagLen = 0
             switchedToMic = false
             streamGeneration = 0
@@ -448,7 +535,10 @@ class AudioRecorder(private val context: Context) {
         val isolating = voiceIsolation && !quiet && !rawCaptureOnly
         // A spoken take runs Silero even with auto-stop off, for [speechFlags].
         vad = if (useVad || (!quiet && !rawCaptureOnly)) {
-            SileroVad.shared(context)?.also { it.reset() }
+            SileroVad.retainShared(context)?.also {
+                synchronized(lifecycleLock) { holdsSharedVad = true }
+                it.reset()
+            }
         } else null
         quietDetector = if (vadAutoStop && quiet && !rawCaptureOnly) {
             QuietSpeechDetector(hangoverSamples, MIN_SPEECH_SAMPLES)
@@ -470,7 +560,12 @@ class AudioRecorder(private val context: Context) {
         speakerGateSession = if (speakerGate && voxLockStream == null && !quiet && !rawCaptureOnly && vad != null) {
             openGate(vadAutoStop, "mic") { start, end -> rawCopy(start, end) }
         } else null
-        micVad = if (watching) secondVad(context)?.also { it.reset() } else null
+        micVad = if (watching) {
+            retainSecondVad(context)?.also {
+                synchronized(lifecycleLock) { holdsSecondVad = true }
+                it.reset()
+            }
+        } else null
         micGate = if (speakerGate && micVad != null) {
             openGate(vadAutoStop = vadAutoStop, label = "mic-gate") { start, end ->
                 micOrRawCopy(start, end)
@@ -547,6 +642,7 @@ class AudioRecorder(private val context: Context) {
 
             worker = Thread {
                 val buf = ShortArray(frame)
+                val voxFloatBuf = FloatArray(frame)
                 var vadInst = vad
                 val quietInst = quietDetector
                 var vox = voxLockStream
@@ -560,22 +656,22 @@ class AudioRecorder(private val context: Context) {
                         Log.i("AudioRecorder", "routedDevice=$lastRoutedDevice preferExternal=$preferExternalMic focus=$audioFocusMode")
                     }
 
-                    if (!micDeliveredNonZero) {
-                        for (i in 0 until n) {
-                            if (buf[i].toInt() != 0) {
-                                micDeliveredNonZero = true
-                                break
-                            }
-                        }
-                    }
-
+                    // 512샘플을 단일 순회로 훑어 무음 감지·제곱합·피크·클리핑을 한 번에 계산한다.
+                    var framePeak = 0
+                    var frameSq = 0.0
+                    var nonZero = micDeliveredNonZero
                     for (i in 0 until n) {
                         val v = buf[i].toInt()
+                        if (!nonZero && v != 0) nonZero = true
                         val av = abs(v)
-                        micSq += v.toDouble() * v
-                        if (av > micPeak) micPeak = av
+                        if (av > framePeak) framePeak = av
                         if (av >= 32700) micClipped++
+                        val vd = v.toDouble()
+                        frameSq += vd * vd
                     }
+                    if (nonZero && !micDeliveredNonZero) micDeliveredNonZero = true
+                    micSq += frameSq
+                    if (framePeak > micPeak) micPeak = framePeak
                     micN += n
                     lastClippedRatio = if (micN > 0) (micClipped.toDouble() / micN).toFloat() else 0f
 
@@ -608,11 +704,16 @@ class AudioRecorder(private val context: Context) {
                                 pcmLen = micPcmLen
                                 speechFlagBuf = micSpeechFlagBuf.copyOf(max(micSpeechFlagLen, 2048))
                                 speechFlagLen = micSpeechFlagLen
+                                // 원음으로 전환된 뒤에는 별도 micPcm 이중 버퍼를 즉시 해제한다.
+                                micPcm = ShortArray(0)
+                                micPcmLen = 0
+                                micSpeechFlagBuf = BooleanArray(0)
+                                micSpeechFlagLen = 0
                                 speakerGateSession = mGate
                                 micGate = null
                                 switchedToMic = true
                                 streamGeneration++
-                                switchedLen = micPcmLen
+                                switchedLen = pcmLen
                             }
                             totalSamples = switchedLen
                             vadInst = micVad
@@ -621,37 +722,62 @@ class AudioRecorder(private val context: Context) {
                             micVadTail.copyInto(vadTail)
                             vadTailLen = micVadTailLen
                             gate = mGate
-                            var peak = 0
-                            for (i in 0 until n) { val a = abs(buf[i].toInt()); if (a > peak) peak = a }
-                            lastPeak = peak
+                            lastPeak = framePeak
                             Log.i("AudioRecorder", "isolation switched to microphone + speaker gate at %.1fs (%s)".format(
                                 switchedLen / SAMPLE_RATE.toDouble(), watch.summary()))
                             continue
                         }
-                        for (i in 0 until n) { val v = buf[i].toDouble(); stepMicSq += v * v }
+                        stepMicSq += frameSq
                         stepMicN += n
-                        val floats = FloatArray(n) { buf[it] / 32768f }
+                        for (i in 0 until n) voxFloatBuf[i] = buf[i] / 32768f
                         val t0 = android.os.SystemClock.elapsedRealtime()
-                        val isolated = vox.push(floats)
+                        val isolated = vox.pushSlice(voxFloatBuf, n)
                         voxMaxMs = max(voxMaxMs, android.os.SystemClock.elapsedRealtime() - t0)
                         if (isolated.isNotEmpty()) {
-                            val isoPcm = floatsToPcm16(isolated)
-                            for (v in isoPcm) {
-                                isoSq += v.toDouble() * v
-                                if (abs(v.toInt()) > isoPeak) isoPeak = abs(v.toInt())
+                            val isoPcm = ShortArray(isolated.size)
+                            var chunkSq = 0.0
+                            var chunkPeak = 0
+                            for (i in isolated.indices) {
+                                val s = (isolated[i].coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
+                                isoPcm[i] = s
+                                val sv = s.toInt()
+                                val av = abs(sv)
+                                if (av > chunkPeak) chunkPeak = av
+                                val sd = sv.toDouble()
+                                chunkSq += sd * sd
                             }
+                            isoSq += chunkSq
+                            if (chunkPeak > isoPeak) isoPeak = chunkPeak
                             isoN += isoPcm.size
-                            for (v in isoPcm) stepIsoSq += v.toDouble() * v
+                            stepIsoSq += chunkSq
                             stepIsoN += isoPcm.size
                             if (stepMicN >= 5 * SAMPLE_RATE && levelSteps.size < 60) {
                                 fun db(sq: Double, n: Int) = if (n == 0) -99 else (10 * kotlin.math.log10(maxOf(sq / n, 1e-3) / (32768.0 * 32768.0))).toInt()
                                 levelSteps.add("${db(stepMicSq, stepMicN)}/${db(stepIsoSq, stepIsoN)}")
                                 stepMicSq = 0.0; stepMicN = 0; stepIsoSq = 0.0; stepIsoN = 0
                             }
-                            emitProcessedChunk(isoPcm, isoPcm.size, vadInst, quietInst = null, gate = null, vadAutoStop = vadAutoStop, onAutoStop = onAutoStop)
+                            emitProcessedChunk(
+                                isoPcm,
+                                isoPcm.size,
+                                vadInst,
+                                quietInst = null,
+                                gate = null,
+                                vadAutoStop = vadAutoStop,
+                                onAutoStop = onAutoStop,
+                                precomputedPeak = chunkPeak,
+                            )
                         }
                     } else {
-                        emitProcessedChunk(buf, n, vadInst, quietInst, gate, vadAutoStop, onAutoStop)
+                        emitProcessedChunk(
+                            buf,
+                            n,
+                            vadInst,
+                            quietInst,
+                            gate,
+                            vadAutoStop,
+                            onAutoStop,
+                            precomputedPeak = framePeak,
+                        )
                     }
                 }
             }.also { it.start() }
@@ -662,6 +788,26 @@ class AudioRecorder(private val context: Context) {
         }
     }
 
+    /** [start]에서 획득한 공용/보조 Silero VAD 참조를 중복 없이 반납한다. */
+    private fun releaseVadHandles() {
+        var releaseShared = false
+        var releaseSecond = false
+        synchronized(lifecycleLock) {
+            if (holdsSharedVad) {
+                holdsSharedVad = false
+                releaseShared = true
+            }
+            if (holdsSecondVad) {
+                holdsSecondVad = false
+                releaseSecond = true
+            }
+        }
+        vad = null
+        micVad = null
+        if (releaseShared) SileroVad.releaseShared()
+        if (releaseSecond) releaseSecondVad()
+    }
+
     private fun cleanupStartFailure(rec: AudioRecord? = null) {
         synchronized(lifecycleLock) {
             recording = false
@@ -669,6 +815,7 @@ class AudioRecorder(private val context: Context) {
             worker = null
         }
         vadActive = false
+        streamingAttached = false
         if (rec != null) runCatching { rec.release() }
         cleanupAudioPlatform()
         voxLockStream?.let { runCatching { it.close() } }
@@ -680,15 +827,11 @@ class AudioRecorder(private val context: Context) {
             speakerGateSession = null
             mGate = micGate
             micGate = null
-            pcmLen = 0
-            micPcmLen = 0
-            speechFlagLen = 0
-            micSpeechFlagLen = 0
+            releaseBuffersLocked(keepPcm = false)
         }
         sGate?.discard()
         mGate?.discard()
-        micVad = null
-        vad = null
+        releaseVadHandles()
         quietDetector = null
         isolationWatch = null
         micSound = null
@@ -702,13 +845,18 @@ class AudioRecorder(private val context: Context) {
         gate: SpeakerGateSession?,
         vadAutoStop: Boolean,
         onAutoStop: (() -> Unit)?,
+        precomputedPeak: Int = -1,
     ) {
-        var peak = 0
-        for (i in 0 until n) {
-            val a = abs(buf[i].toInt())
-            if (a > peak) peak = a
+        lastPeak = if (precomputedPeak >= 0) {
+            precomputedPeak
+        } else {
+            var peak = 0
+            for (i in 0 until n) {
+                val a = abs(buf[i].toInt())
+                if (a > peak) peak = a
+            }
+            peak
         }
-        lastPeak = peak
         var capped = false
         val appended = synchronized(pcmLock) {
             val added = appendPcmLocked(buf, n)
@@ -737,8 +885,11 @@ class AudioRecorder(private val context: Context) {
         if (vadInst != null) {
             var off = 0
             if (vadTailLen == 0 && appended == SileroVad.CHUNK) {
-                val f = FloatArray(SileroVad.CHUNK) { buf[it] / 32768f }
-                val prob = try { vadInst.process(f) } catch (_: Exception) { 0f }
+                // 일반 경로에서도 매 프레임 FloatArray(512)를 할당하지 않고 vadTail을 재사용한다.
+                for (i in 0 until SileroVad.CHUNK) {
+                    vadTail[i] = buf[i] / 32768f
+                }
+                val prob = try { vadInst.process(vadTail) } catch (_: Exception) { 0f }
                 handleVadProb(prob, totalSamples, gate, vadAutoStop, onAutoStop)
             } else {
                 while (off < appended) {
@@ -908,26 +1059,34 @@ class AudioRecorder(private val context: Context) {
             }
         }
 
+        releaseVadHandles()
+
         val full: ShortArray
         val gate: SpeakerGateSession?
         val mGate: SpeakerGateSession?
+        val lostVoice = !switchedToMic && isolationWatch?.lostVoice() == true
+        val micFallback: ShortArray?
         synchronized(pcmLock) {
             full = pcm.copyOf(pcmLen)
             gate = speakerGateSession
             speakerGateSession = null
             mGate = micGate
             micGate = null
+            micFallback = if (lostVoice) micPcm.copyOf(micPcmLen) else null
+            // micPcm은 종료 이후 다시 읽지 않으므로 즉시 해제하고, 스트리밍 소비자가 없으면 pcm도 바로 비운다.
+            releaseBuffersLocked(keepPcm = streamingAttached && !rawCaptureOnlyMode)
         }
         val total = full.size
 
         // 녹음 중 원음 전환이 안 일어났더라도 종료 시점에 목소리를 잃은 것으로 판정되면 원음+게이트로 폴백한다.
-        if (!switchedToMic && isolationWatch?.lostVoice() == true) {
-            val mic = synchronized(pcmLock) { micPcm.copyOf(micPcmLen) }
+        if (lostVoice) {
+            val mic = micFallback ?: ShortArray(0)
             if (mGate == null) {
                 Log.i("AudioRecorder", "isolation lost the voice; no speaker gate, so the isolated audio stays")
             } else if (mic.size >= SAMPLE_RATE / 4) {
                 gate?.discard()
                 isolationFellBack = true
+                synchronized(pcmLock) { releaseBuffersLocked(keepPcm = false) }
                 Log.i("AudioRecorder", "isolation lost the voice: transcribing the microphone through the speaker gate")
                 return gated(mGate, mic, updateStreamingPcm = false)
             }
@@ -936,6 +1095,7 @@ class AudioRecorder(private val context: Context) {
         if (total < SAMPLE_RATE / 4) {
             gate?.discard()
             mGate?.discard()
+            synchronized(pcmLock) { releaseBuffersLocked(keepPcm = false) }
             return null // < ~0.25s: nothing meaningful
         }
 
@@ -950,7 +1110,21 @@ class AudioRecorder(private val context: Context) {
         // 2차 차단하고(trimTails=false), 확인된 본인 세그먼트 앞뒤를 원음 CAM++로 자르지 않는다.
         val activeGate = gate ?: mGate
         if (gate != null) mGate?.discard()
-        if (activeGate != null) return gated(activeGate, full, updateStreamingPcm = true, trimTails = gate != null)
+        if (activeGate != null) {
+            val res = gated(activeGate, full, updateStreamingPcm = streamingAttached, trimTails = gate != null)
+            if (res == null) synchronized(pcmLock) { releaseBuffersLocked(keepPcm = false) }
+            return res
+        }
+
+        // 스트리밍 후처리가 남아 있으면 2배 성장으로 남은 잉여 용량만 즉시 줄인다(finish에서 최종 해제).
+        if (streamingAttached) {
+            synchronized(pcmLock) {
+                if (pcm.size > full.size) {
+                    pcm = full
+                    pcmLen = full.size
+                }
+            }
+        }
 
         // VAD trim: keep just the speech region (with a little padding) — avoids
         // whisper hallucinating on trailing silence.
@@ -969,14 +1143,14 @@ class AudioRecorder(private val context: Context) {
         updateStreamingPcm: Boolean,
         trimTails: Boolean = true,
     ): ShortArray? {
-        val res = gate.finishAndApply(full, trimTails = trimTails)
+        val res = gate.finishAndApplyInPlace(full, trimTails = trimTails)
         if (res.samples.size >= SAMPLE_RATE / 4) {
             if (updateStreamingPcm) {
                 // stop() 직후 StreamingWhisper.finish()가 남은 조각을 gatedCopy()로 읽을 때
-                // 최종 확정된 비타겟 마스킹 결과를 보게 한다(speakerGateSession은 이미 null).
+                // 최종 확정된 비타겟 마스킹 결과를 보게 한다(잉여 용량 없이 정확한 길이로 교체).
                 synchronized(pcmLock) {
-                    val n = min(res.maskedFull.size, pcmLen)
-                    if (n > 0) res.maskedFull.copyInto(pcm, 0, 0, n)
+                    pcm = res.maskedFull
+                    pcmLen = res.maskedFull.size
                 }
             }
             return res.samples
@@ -1002,6 +1176,7 @@ class AudioRecorder(private val context: Context) {
             w = worker
             worker = null
         }
+        streamingAttached = false
         if (r != null) {
             try { r.stop() } catch (_: Exception) {}
         }
@@ -1014,6 +1189,7 @@ class AudioRecorder(private val context: Context) {
         cleanupAudioPlatform()
         voxLockStream?.let { runCatching { it.close() } }
         voxLockStream = null
+        releaseVadHandles()
         val gate: SpeakerGateSession?
         val mGate: SpeakerGateSession?
         synchronized(pcmLock) {
@@ -1021,10 +1197,7 @@ class AudioRecorder(private val context: Context) {
             speakerGateSession = null
             mGate = micGate
             micGate = null
-            pcmLen = 0
-            micPcmLen = 0
-            speechFlagLen = 0
-            micSpeechFlagLen = 0
+            releaseBuffersLocked(keepPcm = false)
         }
         gate?.discard()
         mGate?.discard()

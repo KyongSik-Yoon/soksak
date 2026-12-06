@@ -15,6 +15,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import kotlin.math.ceil
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -139,7 +140,10 @@ object LocalSherpaStt {
 
     @Volatile private var adspPathSet = false
 
-    private var echoVad: SileroVad? = null
+    @Volatile private var echoVad: SileroVad? = null
+
+    private val SPECIAL_TOKEN_REGEX = Regex("<\\|[^|>]*\\|>")
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     private fun build(context: Context, dir: File, m: WhisperModelManager.WhisperModel, language: String, diagnostics: Boolean): OfflineRecognizer {
         val model = when (m.engine) {
@@ -290,7 +294,7 @@ object LocalSherpaStt {
     }
 
     /** 로드된 Sherpa 인식기와 보조 VAD를 락 보호 하에 해제한다. */
-    suspend fun release() = withContext(Dispatchers.Default) {
+    suspend fun release() = withContext(NonCancellable + Dispatchers.Default) {
         lock.withLock {
             releaseLocked()
         }
@@ -300,7 +304,7 @@ object LocalSherpaStt {
      * 전사 중이 아니고 마지막 사용 후 [minIdleMs] 이상 지났을 때만 안전하게 해제한다.
      * 전사 중이라 락을 즉시 잡지 못하면 대기하지 않고 false를 반환한다.
      */
-    suspend fun releaseIfIdle(minIdleMs: Long = 0L): Boolean = withContext(Dispatchers.Default) {
+    suspend fun releaseIfIdle(minIdleMs: Long = 0L): Boolean = withContext(NonCancellable + Dispatchers.Default) {
         if (recognizer == null && echoVad == null) return@withContext false
         if (!lock.tryLock()) return@withContext false
         try {
@@ -434,7 +438,7 @@ object LocalSherpaStt {
      */
     internal fun clean(raw: String): String =
         raw.replace('▁', ' ')
-            .replace(Regex("<\\|[^|>]*\\|>"), "")
-            .replace(Regex("\\s+"), " ")
+            .replace(SPECIAL_TOKEN_REGEX, "")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
 }

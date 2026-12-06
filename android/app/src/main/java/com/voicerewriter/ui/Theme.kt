@@ -24,8 +24,7 @@ val BrandPlum = Color(0xFF3B2F4A)
 val MarkLight = Color(0xFFF7F5FB)
 
 /** The signature dusk gradient (≈140°): lavender → violet → dusk. */
-val DuskBrush: Brush
-    get() = Brush.linearGradient(0f to BrandLavender, 0.52f to BrandViolet, 1f to BrandDusk)
+val DuskBrush: Brush = Brush.linearGradient(0f to BrandLavender, 0.52f to BrandViolet, 1f to BrandDusk)
 
 private val LightColors = lightColorScheme(
     primary = BrandViolet,

@@ -6,15 +6,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
-import android.content.ComponentCallbacks2
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -137,7 +139,19 @@ class BubbleService : Service() {
     private var overlayType = 0
     private var dismissSize = 0
     private var overDismiss = false
+    /** 드래그 중 중복 drawable/색상 갱신 방지용 상태 캐시(null=숨김). */
+    private var dismissShownState: Boolean? = null
+    private var railsShownNearLeft: Boolean? = null
     private var morph: ValueAnimator? = null
+    private var screenReceiverRegistered = false
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> bubble?.setScreenOn(false)
+                Intent.ACTION_SCREEN_ON -> bubble?.setScreenOn(true)
+            }
+        }
+    }
 
     /** Lives as long as the service; cancelled in [onDestroy]. */
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -174,6 +188,7 @@ class BubbleService : Service() {
         gateSetting = true // if the read fails
         readGateSettings() // its lock-tab refresh is posted, so it runs once instance is set
         addBubble()
+        registerScreenReceiver()
         watchModelBadge()
         isRunning = true
         instance = this
@@ -200,17 +215,30 @@ class BubbleService : Service() {
         }
     }
 
-    /** 메모리 압박 신호 시 유휴 STT/VoiceLock 네이티브 컨텍스트를 해제한다. */
-    @Suppress("DEPRECATION")
+    /** 화면 켜짐/꺼짐을 감지해 TUCKED 1분 타이머를 중단·재개한다. */
+    private fun registerScreenReceiver() {
+        val interactive = getSystemService(PowerManager::class.java)?.isInteractive != false
+        bubble?.setScreenOn(interactive)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        if (!screenReceiverRegistered) return
+        screenReceiverRegistered = false
+        runCatching { unregisterReceiver(screenReceiver) }
+    }
+
+    /** 메모리 압박 신호를 중앙 정책([OnDeviceStt.onTrimMemory])으로 위임한다. */
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-            val aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
-            serviceScope.launch(Dispatchers.IO) {
-                runCatching { OnDeviceStt.trimMemory(aggressive = aggressive) }
-                runCatching { VoiceLockManager.trimMemory() }
-            }
-        }
+        OnDeviceStt.onTrimMemory(level)
     }
 
     /** 부팅·백그라운드 재기동 시 포그라운드 알림과 버블 알약이 저장된 UI 언어를 따르도록 동기화한다. */
@@ -1120,6 +1148,8 @@ class BubbleService : Service() {
 
     private fun showDismiss(over: Boolean) {
         val v = dismissView ?: return
+        if (dismissShownState == over) return
+        dismissShownState = over
         v.visibility = View.VISIBLE
         v.background = ContextCompat.getDrawable(
             this,
@@ -1131,6 +1161,8 @@ class BubbleService : Service() {
 
     private fun hideDismiss() {
         val v = dismissView ?: return
+        if (dismissShownState == null && v.visibility == View.GONE) return
+        dismissShownState = null
         v.visibility = View.GONE
         v.scaleX = 1f; v.scaleY = 1f
     }
@@ -1168,13 +1200,16 @@ class BubbleService : Service() {
     }
 
     private fun showRails(nearLeft: Boolean) {
+        if (railsShownNearLeft == nearLeft) return
         val l = railView(left = true)
         val r = railView(left = false)
+        railsShownNearLeft = nearLeft
         l?.apply { visibility = View.VISIBLE; setBackgroundColor(if (nearLeft) RAIL_ON else RAIL_OFF) }
         r?.apply { visibility = View.VISIBLE; setBackgroundColor(if (nearLeft) RAIL_OFF else RAIL_ON) }
     }
 
     private fun hideRails() {
+        railsShownNearLeft = null
         railLeft?.visibility = View.GONE
         railRight?.visibility = View.GONE
     }
@@ -1555,6 +1590,9 @@ class BubbleService : Service() {
     /** Whether visibility should track focused text fields (needs accessibility on). */
     private fun gateActive(): Boolean = gateSetting && OpenWisprAccessibilityService.isEnabled
 
+    /** 접근성 서비스가 유휴 콘텐츠 변경 이벤트 필터링 여부를 판단할 때 조회한다. */
+    internal fun isGateActive(): Boolean = gateActive()
+
     private fun shouldShow(): Boolean = recording || fieldFocused || !gateActive()
 
     /**
@@ -1728,9 +1766,19 @@ class BubbleService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        unregisterScreenReceiver()
+        isRunning = false
+        if (instance === this) instance = null
+        HeadlessDictation.cancel()
+        if (enterEndsAt != 0L || bubble?.state == BubbleView.State.ENTER_PENDING) {
+            enterEndsAt = 0L
+            OpenWisprAccessibilityService.cancelEnter()
+        }
         morph?.cancel()
-        slideIn?.cancel()
         morph = null
+        slideIn?.cancel()
+        slideIn = null
+        bubble?.animate()?.cancel()
         picker?.dismiss()
         picker = null
         serviceScope.cancel()
@@ -1743,8 +1791,8 @@ class BubbleService : Service() {
         dismissView = null
         railLeft = null
         railRight = null
-        isRunning = false
-        if (instance === this) instance = null
+        dismissShownState = null
+        railsShownNearLeft = null
         BubbleTileService.requestRefresh(this)
         OpenWisprAccessibilityService.refreshLockHandle() // no bubble, no lock-screen tab
     }

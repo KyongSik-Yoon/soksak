@@ -93,4 +93,27 @@ class VocabRepositoryTest {
         val chatPrompt = repo.biasPromptForPackage("com.kakao.talk", maxChars = 20)
         assertEquals("Glossary: 김민준.", chatPrompt)
     }
+
+    @Test
+    fun `인메모리 캐시가 write-through로 갱신되고 외부 파일 변경·삭제 시 자동 무효화된다`() = runBlocking {
+        val file = File(tempFolder.root, "vocab-cache.json")
+        val repoA = VocabRepository(file)
+        val repoB = VocabRepository(file)
+
+        // 일괄 학습 1회 저장 후 다른 인스턴스에서도 최신 캐시를 즉시 읽는다.
+        val added = repoA.learnAliases(listOf("클로드코드" to "Claude Code", "깃랩" to "GitLab"))
+        assertEquals(2, added)
+        assertEquals(setOf("Claude Code", "GitLab"), repoB.get().map { it.canonical }.toSet())
+
+        // 외부에서 파일을 직접 덮어쓰면 length/lastModified 변경으로 캐시가 무효화된다.
+        file.writeText("""[{"canonical":"Kubernetes","aliases":["쿠버네티스"],"source":"manual"}]""")
+        file.setLastModified(file.lastModified() + 5_000L)
+        val reloaded = repoA.get()
+        assertEquals(1, reloaded.size)
+        assertEquals("Kubernetes", reloaded.single().canonical)
+
+        // 파일 삭제 시 빈 목록을 반환한다.
+        repoB.clear()
+        assertTrue(repoA.get().isEmpty())
+    }
 }

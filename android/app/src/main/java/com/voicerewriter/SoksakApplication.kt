@@ -16,12 +16,14 @@ import kotlinx.coroutines.launch
 class SoksakApplication : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private fun isAuxProcess(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            CodePatchRuntime.isAuxiliaryProcess(getProcessName())
+
     override fun onCreate() {
         super.onCreate()
         // 보조 프로세스(:restart)에서는 DataStore 다중 프로세스 충돌을 피하기 위해 열지 않는다.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-            CodePatchRuntime.isAuxiliaryProcess(getProcessName())
-        ) {
+        if (isAuxProcess()) {
             return
         }
         appScope.launch {
@@ -34,5 +36,12 @@ class SoksakApplication : Application() {
                 }
             }
         }
+    }
+
+    /** 프로세스 메모리 압박 시 보조 프로세스를 제외하고 중앙 회수 정책으로 위임한다. */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (isAuxProcess()) return
+        OnDeviceStt.onTrimMemory(level)
     }
 }

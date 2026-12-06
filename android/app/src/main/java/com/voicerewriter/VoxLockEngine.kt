@@ -4,14 +4,13 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.util.Log
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
-import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.nio.channels.FileChannel
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -36,6 +35,8 @@ object VoxLockEngine {
     private const val STATE_SIZE = 6 * 32 * 256 // 49,152 floats each
     private const val VOICE_MAGIC = 0x564C5632 // "VLV2"
     private const val TAG = "VoxLockEngine"
+    private const val IO_BUF_BYTES = 65536
+    private val EMPTY_FLOATS = FloatArray(0)
 
     /** Periodic Hann^2 합성 창 (voxlock `WIN2`). */
     val WIN2: FloatArray = FloatArray(NFFT) { i ->
@@ -58,33 +59,89 @@ object VoxLockEngine {
         fun writeTo(file: File) {
             file.parentFile?.mkdirs()
             val tmp = File(file.parentFile, "${file.name}.tmp")
-            DataOutputStream(BufferedOutputStream(FileOutputStream(tmp), 65536)).use { out ->
-                out.writeInt(VOICE_MAGIC)
-                out.writeInt(enrollN.size)
-                out.writeInt(k.size)
-                out.writeInt(v.size)
-                for (f in enrollN) out.writeInt(java.lang.Float.floatToRawIntBits(f))
-                for (f in k) out.writeInt(java.lang.Float.floatToRawIntBits(f))
-                for (f in v) out.writeInt(java.lang.Float.floatToRawIntBits(f))
-                out.flush()
+            FileOutputStream(tmp).channel.use { ch ->
+                val bb = ByteBuffer.allocate(IO_BUF_BYTES).order(ByteOrder.BIG_ENDIAN)
+                val fb = bb.asFloatBuffer()
+                bb.putInt(VOICE_MAGIC)
+                bb.putInt(enrollN.size)
+                bb.putInt(k.size)
+                bb.putInt(v.size)
+                bb.flip()
+                writeFully(ch, bb)
+                writeFloatsBulk(ch, bb, fb, enrollN)
+                writeFloatsBulk(ch, bb, fb, k)
+                writeFloatsBulk(ch, bb, fb, v)
             }
             if (file.exists()) file.delete()
             check(tmp.renameTo(file)) { "failed to finalize ${file.name}" }
         }
 
         companion object {
+            private fun writeFully(ch: FileChannel, bb: ByteBuffer) {
+                while (bb.hasRemaining()) {
+                    ch.write(bb)
+                }
+            }
+
+            private fun writeFloatsBulk(ch: FileChannel, bb: ByteBuffer, fb: FloatBuffer, src: FloatArray) {
+                val capFloats = bb.capacity() / 4
+                var off = 0
+                while (off < src.size) {
+                    val n = min(src.size - off, capFloats)
+                    fb.clear()
+                    fb.put(src, off, n)
+                    bb.clear()
+                    bb.limit(n * 4)
+                    writeFully(ch, bb)
+                    off += n
+                }
+            }
+
+            private fun readFully(ch: FileChannel, bb: ByteBuffer): Boolean {
+                while (bb.hasRemaining()) {
+                    val n = ch.read(bb)
+                    if (n < 0) return false
+                }
+                return true
+            }
+
+            private fun readFloatsBulk(ch: FileChannel, bb: ByteBuffer, fb: FloatBuffer, dst: FloatArray): Boolean {
+                val capFloats = bb.capacity() / 4
+                var off = 0
+                while (off < dst.size) {
+                    val n = min(dst.size - off, capFloats)
+                    bb.clear()
+                    bb.limit(n * 4)
+                    if (!readFully(ch, bb)) return false
+                    fb.clear()
+                    fb.limit(n)
+                    fb.get(dst, off, n)
+                    off += n
+                }
+                return true
+            }
+
             fun readFrom(file: File): VoiceTensors? {
                 if (!file.isFile || file.length() < 16L + (ENROLL_N_SIZE + KV_SIZE * 2L) * 4L) return null
                 return runCatching {
-                    DataInputStream(BufferedInputStream(FileInputStream(file), 65536)).use { inp ->
-                        if (inp.readInt() != VOICE_MAGIC) return@runCatching null
-                        val nLen = inp.readInt()
-                        val kLen = inp.readInt()
-                        val vLen = inp.readInt()
+                    FileInputStream(file).channel.use { ch ->
+                        // 기존 DataOutputStream 포맷과 동일한 BIG_ENDIAN 64KB 청크 벌크 읽기로 254만 회 readInt 오버헤드를 제거한다.
+                        val bb = ByteBuffer.allocate(IO_BUF_BYTES).order(ByteOrder.BIG_ENDIAN)
+                        val fb = bb.asFloatBuffer()
+                        bb.limit(16)
+                        if (!readFully(ch, bb)) return@runCatching null
+                        bb.flip()
+                        if (bb.int != VOICE_MAGIC) return@runCatching null
+                        val nLen = bb.int
+                        val kLen = bb.int
+                        val vLen = bb.int
                         if (nLen != ENROLL_N_SIZE || kLen != KV_SIZE || vLen != KV_SIZE) return@runCatching null
-                        val en = FloatArray(nLen) { java.lang.Float.intBitsToFloat(inp.readInt()) }
-                        val kk = FloatArray(kLen) { java.lang.Float.intBitsToFloat(inp.readInt()) }
-                        val vv = FloatArray(vLen) { java.lang.Float.intBitsToFloat(inp.readInt()) }
+                        val en = FloatArray(nLen)
+                        val kk = FloatArray(kLen)
+                        val vv = FloatArray(vLen)
+                        if (!readFloatsBulk(ch, bb, fb, en)) return@runCatching null
+                        if (!readFloatsBulk(ch, bb, fb, kk)) return@runCatching null
+                        if (!readFloatsBulk(ch, bb, fb, vv)) return@runCatching null
                         VoiceTensors(en, kk, vv)
                     }
                 }.getOrNull()
@@ -296,27 +353,51 @@ object VoxLockEngine {
     class Stream(private val runner: ChunkRunner) {
         private val h = FloatArray(STATE_SIZE)
         private val c = FloatArray(STATE_SIZE)
-        private var head = FloatArray(0)
-        private var buf: FloatArray? = null
-        private var ola = FloatArray(NFFT)
-        private var env = FloatArray(NFFT)
+        private var head = FloatArray(PAD + 512)
+        private var headLen = 0
+        private var bufInitialized = false
+        private var buf = EMPTY_FLOATS
+        private var bufRead = 0
+        private var bufWrite = 0
+        private val ola = FloatArray(NFFT)
+        private val env = FloatArray(NFFT)
+        private var olaWork = FloatArray(NFFT + HOP * 4)
+        private var envWork = FloatArray(NFFT + HOP * 4)
+        private var segScratch = EMPTY_FLOATS
+        private var framesOutScratch = EMPTY_FLOATS
         private var dropped = 0
         private var nIn = 0
         private var nOut = 0
 
-        fun push(chunk: FloatArray, framesPerRun: Int = 100): FloatArray {
-            if (chunk.isEmpty()) return FloatArray(0)
-            nIn += chunk.size
-            if (buf == null) {
-                head = concat(head, chunk)
-                if (head.size <= PAD) return FloatArray(0)
+        fun push(chunk: FloatArray, framesPerRun: Int = 100): FloatArray =
+            pushSlice(chunk, chunk.size, framesPerRun)
+
+        /** 재사용 버퍼의 앞 [length] 샘플만 복사 없이 바로 스트림에 밀어 넣는다. */
+        internal fun pushSlice(chunk: FloatArray, length: Int, framesPerRun: Int = 100): FloatArray {
+            val safeLen = length.coerceIn(0, chunk.size)
+            if (safeLen == 0) return EMPTY_FLOATS
+            nIn += safeLen
+            if (!bufInitialized) {
+                if (headLen + safeLen > head.size) {
+                    head = head.copyOf(max(head.size * 2, headLen + safeLen))
+                }
+                chunk.copyInto(head, headLen, 0, safeLen)
+                headLen += safeLen
+                if (headLen <= PAD) return EMPTY_FLOATS
                 // torch.stft 중심 반사 패딩: head[PAD downTo 1] + head
-                val reflect = FloatArray(PAD) { i -> head[PAD - i] }
-                buf = concat(reflect, head)
-                head = FloatArray(0)
+                bufInitialized = true
+                ensureBufSpace(PAD + headLen)
+                for (i in 0 until PAD) buf[i] = head[PAD - i]
+                head.copyInto(buf, PAD, 0, headLen)
+                bufRead = 0
+                bufWrite = PAD + headLen
+                head = EMPTY_FLOATS
+                headLen = 0
                 dropped = PAD
             } else {
-                buf = concat(buf!!, chunk)
+                ensureBufSpace(safeLen)
+                chunk.copyInto(buf, bufWrite, 0, safeLen)
+                bufWrite += safeLen
             }
             val y = runReady(framesPerRun)
             nOut += y.size
@@ -324,88 +405,168 @@ object VoxLockEngine {
         }
 
         fun flush(): FloatArray {
-            val cur = buf
-            if (cur == null) {
+            if (!bufInitialized) {
                 // 전체 입력이 PAD(256 샘플 = 16ms) 이하일 때
-                val remaining = head
-                head = FloatArray(0)
+                val remaining = if (headLen == 0) EMPTY_FLOATS else head.copyOf(headLen)
+                head = EMPTY_FLOATS
+                headLen = 0
                 nOut += remaining.size
                 runner.close()
                 return remaining
             }
-            val refLen = min(PAD, max(0, cur.size - 1))
-            val endPad = FloatArray(refLen) { i -> cur[cur.size - 2 - i] }
-            var x = concat(cur, endPad)
-            if (x.size < NFFT) x = x.copyOf(NFFT)
-            val nfr = 1 + (x.size - NFFT) / HOP
+            val curLen = bufWrite - bufRead
+            val refLen = min(PAD, max(0, curLen - 1))
+            ensureBufSpace(refLen + NFFT)
+            val srcEnd = bufWrite
+            for (i in 0 until refLen) {
+                buf[bufWrite++] = buf[srcEnd - 2 - i]
+            }
+            var xLen = bufWrite - bufRead
+            if (xLen < NFFT) {
+                val padZeros = NFFT - xLen
+                ensureBufSpace(padZeros)
+                buf.fill(0f, bufWrite, bufWrite + padZeros)
+                bufWrite += padZeros
+                xLen = NFFT
+            }
+            val nfr = 1 + (xLen - NFFT) / HOP
             val needLen = (nfr - 1) * HOP + NFFT
-            if (x.size < needLen) {
-                x = x.copyOf(needLen)
+            if (xLen < needLen) {
+                val padZeros = needLen - xLen
+                ensureBufSpace(padZeros)
+                buf.fill(0f, bufWrite, bufWrite + padZeros)
+                bufWrite += padZeros
             }
-            buf = x
             val yReady = runReady(100)
-            val remBuf = buf
+            val remLen = bufWrite - bufRead
             val fixed = runner.fixedFrames
-            val yRem = if (fixed != null && remBuf != null && remBuf.size >= NFFT) {
-                val rem = 1 + (remBuf.size - NFFT) / HOP
+            val yRem = if (fixed != null && remLen >= NFFT) {
+                val rem = 1 + (remLen - NFFT) / HOP
                 val segLen = (fixed - 1) * HOP + NFFT
-                val paddedSeg = remBuf.copyOf(segLen)
-                val framesOut = FloatArray(fixed * NFFT)
-                runner.run(paddedSeg, fixed, h, c, framesOut)
-                olaStep(framesOut, rem, remBuf)
+                val seg = obtainSegScratch(segLen)
+                val copyN = min(remLen, segLen)
+                buf.copyInto(seg, 0, bufRead, bufRead + copyN)
+                if (copyN < segLen) seg.fill(0f, copyN, segLen)
+                val framesOut = obtainFramesOutScratch(fixed * NFFT)
+                runner.run(seg, fixed, h, c, framesOut)
+                olaStep(framesOut, rem)
             } else {
-                FloatArray(0)
+                EMPTY_FLOATS
             }
-            val y1 = if (yRem.isEmpty()) yReady else concat(yReady, yRem)
-            val tail = FloatArray(NFFT) { i ->
-                val e = if (env[i] > 1e-11f) env[i] else 1.0f
-                (ola[i] / e) * GAIN
-            }
-            val combined = concat(y1, tail)
             val needOut = max(0, nIn - nOut)
-            val cutTail = if (combined.size > needOut) combined.copyOf(needOut) else combined
-            nOut += cutTail.size
-            buf = null
+            val outLen = min(yReady.size + yRem.size + NFFT, needOut)
+            val out = FloatArray(outLen)
+            var pos = 0
+            if (pos < outLen && yReady.isNotEmpty()) {
+                val n = min(yReady.size, outLen - pos)
+                yReady.copyInto(out, pos, 0, n)
+                pos += n
+            }
+            if (pos < outLen && yRem.isNotEmpty()) {
+                val n = min(yRem.size, outLen - pos)
+                yRem.copyInto(out, pos, 0, n)
+                pos += n
+            }
+            if (pos < outLen) {
+                val n = outLen - pos
+                for (i in 0 until n) {
+                    val e = if (env[i] > 1e-11f) env[i] else 1.0f
+                    out[pos + i] = (ola[i] / e) * GAIN
+                }
+            }
+            nOut += out.size
+            bufInitialized = false
+            buf = EMPTY_FLOATS
+            bufRead = 0
+            bufWrite = 0
             runner.close()
-            return cutTail
+            return out
         }
 
         fun close() {
             runner.close()
         }
 
+        private fun ensureBufSpace(add: Int) {
+            val rem = bufWrite - bufRead
+            if (buf.size - bufWrite >= add) return
+            if (bufRead > 0 && buf.size - rem >= add) {
+                buf.copyInto(buf, 0, bufRead, bufWrite)
+                bufRead = 0
+                bufWrite = rem
+                return
+            }
+            var newCap = max(buf.size, 4096)
+            while (newCap < rem + add) newCap *= 2
+            val next = FloatArray(newCap)
+            if (rem > 0) buf.copyInto(next, 0, bufRead, bufWrite)
+            buf = next
+            bufRead = 0
+            bufWrite = rem
+        }
+
+        private fun obtainSegScratch(size: Int): FloatArray {
+            if (segScratch.size != size) segScratch = FloatArray(size)
+            return segScratch
+        }
+
+        private fun obtainFramesOutScratch(size: Int): FloatArray {
+            if (framesOutScratch.size != size) framesOutScratch = FloatArray(size)
+            return framesOutScratch
+        }
+
         private fun runReady(framesPerRun: Int): FloatArray {
-            val chunksOut = ArrayList<FloatArray>()
+            var firstOut: FloatArray? = null
+            var chunksOut: ArrayList<FloatArray>? = null
             val fixed = runner.fixedFrames
-            while (true) {
-                val cur = buf ?: break
-                if (cur.size < NFFT) break
-                val avail = 1 + (cur.size - NFFT) / HOP
+            while (bufInitialized) {
+                val rem = bufWrite - bufRead
+                if (rem < NFFT) break
+                val avail = 1 + (rem - NFFT) / HOP
                 if (fixed != null && avail < fixed) break
                 val k = fixed ?: min(framesPerRun, avail)
                 val segLen = (k - 1) * HOP + NFFT
-                val seg = cur.copyOfRange(0, segLen)
-                val framesOut = FloatArray(k * NFFT)
+                val seg = obtainSegScratch(segLen)
+                buf.copyInto(seg, 0, bufRead, bufRead + segLen)
+                val framesOut = obtainFramesOutScratch(k * NFFT)
                 runner.run(seg, k, h, c, framesOut)
-                val emit = olaStep(framesOut, k, cur)
-                if (emit.isNotEmpty()) chunksOut.add(emit)
+                val emit = olaStep(framesOut, k)
+                if (emit.isNotEmpty()) {
+                    if (firstOut == null) {
+                        firstOut = emit
+                    } else {
+                        val list = chunksOut ?: ArrayList<FloatArray>(4).also {
+                            it.add(firstOut)
+                            chunksOut = it
+                        }
+                        list.add(emit)
+                    }
+                }
             }
-            if (chunksOut.isEmpty()) return FloatArray(0)
-            if (chunksOut.size == 1) return chunksOut[0]
-            val total = chunksOut.sumOf { it.size }
+            val list = chunksOut ?: return firstOut ?: EMPTY_FLOATS
+            var total = 0
+            for (cOut in list) total += cOut.size
             val merged = FloatArray(total)
             var off = 0
-            for (chunkOut in chunksOut) {
-                chunkOut.copyInto(merged, off)
-                off += chunkOut.size
+            for (cOut in list) {
+                cOut.copyInto(merged, off)
+                off += cOut.size
             }
             return merged
         }
 
-        private fun olaStep(framesOut: FloatArray, emitFrames: Int, cur: FloatArray): FloatArray {
+        private fun olaStep(framesOut: FloatArray, emitFrames: Int): FloatArray {
             val done = emitFrames * HOP
-            val olaWork = ola.copyOf(ola.size + done)
-            val envWork = env.copyOf(env.size + done)
+            val workLen = NFFT + done
+            if (olaWork.size < workLen) {
+                olaWork = FloatArray(workLen)
+                envWork = FloatArray(workLen)
+            }
+            ola.copyInto(olaWork, 0, 0, NFFT)
+            olaWork.fill(0f, NFFT, workLen)
+            env.copyInto(envWork, 0, 0, NFFT)
+            envWork.fill(0f, NFFT, workLen)
+
             for (j in 0 until emitFrames) {
                 val baseOut = j * HOP
                 val baseFr = j * NFFT
@@ -414,26 +575,23 @@ object VoxLockEngine {
                     envWork[baseOut + idx] += WIN2[idx]
                 }
             }
-            val yDone = FloatArray(done) { i ->
-                val e = if (envWork[i] > 1e-11f) envWork[i] else 1.0f
-                olaWork[i] / e
+            olaWork.copyInto(ola, 0, done, workLen)
+            envWork.copyInto(env, 0, done, workLen)
+            bufRead += done
+            if (bufRead == bufWrite) {
+                bufRead = 0
+                bufWrite = 0
             }
-            ola = olaWork.copyOfRange(done, olaWork.size)
-            env = envWork.copyOfRange(done, envWork.size)
-            buf = cur.copyOfRange(done, cur.size)
 
-            val cut = min(dropped, yDone.size)
+            val cut = min(dropped, done)
             dropped -= cut
-            return FloatArray(yDone.size - cut) { i -> yDone[cut + i] * GAIN }
-        }
-
-        private fun concat(a: FloatArray, b: FloatArray): FloatArray {
-            if (a.isEmpty()) return b.copyOf()
-            if (b.isEmpty()) return a.copyOf()
-            val out = FloatArray(a.size + b.size)
-            a.copyInto(out, 0)
-            b.copyInto(out, a.size)
-            return out
+            val emitLen = done - cut
+            if (emitLen <= 0) return EMPTY_FLOATS
+            return FloatArray(emitLen) { i ->
+                val idx = cut + i
+                val e = if (envWork[idx] > 1e-11f) envWork[idx] else 1.0f
+                (olaWork[idx] / e) * GAIN
+            }
         }
     }
 }

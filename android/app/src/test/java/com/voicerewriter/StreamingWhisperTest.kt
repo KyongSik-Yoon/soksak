@@ -191,4 +191,52 @@ class StreamingWhisperTest {
         assertTrue(buf.appendText(1, "원음 둘째 조각"))
         assertEquals("원음 첫 조각 원음 둘째 조각", buf.snapshotResult())
     }
+
+    @Test fun `EnergyHistogram의 p95와 임계치 초과 카운트가 정렬 기반 level과 일치한다`() {
+        // 1) 균일 분포 0.00..0.99
+        val uniform = List(100) { it / 100f }
+        val h1 = StreamingWhisper.EnergyHistogram()
+        for (v in uniform) h1.add(v)
+        assertEquals(StreamingWhisper.level(uniform), h1.percentile95(), 1e-3f)
+
+        // 2) 고정 음량 + 무음 혼합(15,000프레임 = 5분 분량)
+        val longTake = ArrayList<Float>(15_000)
+        val h2 = StreamingWhisper.EnergyHistogram()
+        for (i in 0 until 15_000) {
+            val v = when {
+                i % 10 < 3 -> 0.0002f + (i % 7) * 1e-5f
+                i % 10 < 9 -> 0.04f + (i % 50) * 0.002f
+                else -> 0.18f + (i % 20) * 0.005f
+            }
+            longTake.add(v)
+            h2.add(v)
+        }
+        val exactLvl = StreamingWhisper.level(longTake)
+        val histLvl = h2.percentile95()
+        assertEquals("대용량 분포 p95 오차가 1% 이내여야 함", exactLvl, histLvl, exactLvl * 0.01f)
+
+        val thr = maxOf(exactLvl * 0.1f, 1e-4f)
+        val exactVoiced = longTake.count { it > thr }
+        val histVoiced = h2.countGreaterThan(thr)
+        assertTrue(
+            "임계치 초과 프레임 수 차이가 1% 이내여야 함: exact=$exactVoiced hist=$histVoiced",
+            kotlin.math.abs(exactVoiced - histVoiced) <= exactVoiced * 0.01 + 2,
+        )
+
+        // 3) clear() 후 재사용 시 이전 값이 남지 않음
+        h2.clear()
+        assertEquals(0f, h2.percentile95(), 1e-6f)
+        assertEquals(0, h2.countGreaterThan(1e-4f))
+        repeat(20) { h2.add(0.12f) }
+        assertEquals(0.12f, h2.percentile95(), 1e-6f)
+    }
+
+    @Test fun `skipReasonForSpeechChunks는 전체 배열 복사 없는 청크 수 판정과 동일하게 동작한다`() {
+        val sr = 16000
+        assertNotNull(StreamingWhisper.skipReasonForSpeechChunks(sr / 10, 10, trusted = true))
+        assertNull(StreamingWhisper.skipReasonForSpeechChunks(sr, null, trusted = true))
+        assertNull(StreamingWhisper.skipReasonForSpeechChunks(sr, 0, trusted = false))
+        assertNotNull(StreamingWhisper.skipReasonForSpeechChunks(sr, 2, trusted = true))
+        assertNull(StreamingWhisper.skipReasonForSpeechChunks(sr, 4, trusted = true))
+    }
 }

@@ -87,11 +87,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -119,12 +123,16 @@ class RewriteActivity : ComponentActivity() {
                 .putExtra(EXTRA_RETRY_ID, id)
                 .apply { if (!modelId.isNullOrBlank()) putExtra(EXTRA_RETRY_MODEL, modelId) }
 
+        private val WHITESPACE_RE = Regex("\\s+")
+        /** Activity 종료 직후에도 완료되어야 하는 디스크 기록(정산·이력·학습·폐기)용 공용 IO 스코프. */
+        private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         /**
          * How long the corrected text is shown before it auto-inserts — scaled to the
          * text length so there's always time to read it. Min 2s, up to 6s.
          */
         private fun editWindowMs(text: String): Long {
-            val words = text.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+            val words = text.trim().split(WHITESPACE_RE).count { it.isNotEmpty() }
             return (2000L + words * 110L).coerceIn(2000L, 6000L)
         }
     }
@@ -210,7 +218,7 @@ class RewriteActivity : ComponentActivity() {
         pendingId?.let { id ->
             val ctx = applicationContext
             pendingId = null
-            Thread { runCatching { PendingAudio.settle(ctx, id, result) } }.start()
+            ioScope.launch { runCatching { PendingAudio.settle(ctx, id, result) } }
         }
         postFixNotification()
         setResult(Activity.RESULT_CANCELED)
@@ -230,7 +238,7 @@ class RewriteActivity : ComponentActivity() {
         if (after.isBlank()) return
         val pkg = (dictationHostPkg ?: OpenWisprAccessibilityService.lastHostPackage).orEmpty()
         val label = appLabel(pkg)
-        val words = after.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+        val words = after.trim().split(WHITESPACE_RE).count { it.isNotBlank() }
         val entry = DictationEntry(
             id = "${System.currentTimeMillis()}-${after.hashCode() and 0xffff}",
             timestamp = System.currentTimeMillis(),
@@ -244,7 +252,7 @@ class RewriteActivity : ComponentActivity() {
             after = after,
         )
         val ctx = applicationContext
-        Thread { runCatching { DictationHistory.record(ctx, entry) } }.start()
+        ioScope.launch { runCatching { DictationHistory.record(ctx, entry) } }
     }
 
     private fun appLabel(pkg: String): String {
@@ -299,9 +307,9 @@ class RewriteActivity : ComponentActivity() {
     private fun learnFromEditAsync(original: String, edited: String) {
         if (original == edited) return
         val ctx = applicationContext
-        Thread {
-            runCatching { kotlinx.coroutines.runBlocking { VocabRepository(ctx).learnFromEdit(original, edited) } }
-        }.start()
+        ioScope.launch {
+            runCatching { VocabRepository(ctx).learnFromEdit(original, edited) }
+        }
     }
 
     /** Map a raw exception to plain, actionable copy for the sheet. */
@@ -389,10 +397,9 @@ class RewriteActivity : ComponentActivity() {
                 }
                 try {
                     val host = (dictationHostPkg ?: OpenWisprAccessibilityService.lastHostPackage).orEmpty()
-                    val vocabRepo = VocabRepository(applicationContext)
-                    val vocab = vocabRepo.get()
-                    // 앱 컨텍스트에 맞춘 바이어스 프롬프트를 생성하고, 전사 후 단어장 교정을 적용한다.
-                    val bias = vocabRepo.biasPromptForPackage(host.ifBlank { null }).ifBlank { null }
+                    val vocab = VocabRepository(applicationContext).get()
+                    // 앱 컨텍스트에 맞춘 바이어스 프롬프트를 1회 로드된 단어장으로 생성하고, 전사 후 교정을 적용한다.
+                    val bias = if (vocab.isEmpty()) null else VocabCorrector.biasPrompt(vocab, packageName = host.ifBlank { null }).ifBlank { null }
                     val raw = try {
                         val streamed = stream?.finish()
                         if (stream == null || HeadlessDictation.shouldFallbackWholeTake(streamed, samples.size)) {
@@ -522,7 +529,7 @@ class RewriteActivity : ComponentActivity() {
             // session left behind (e.g. a crash mid-dictation) before this one writes its own.
             if (!DictationHistory.keepHistory(this@RewriteActivity)) {
                 val ctx = applicationContext
-                Thread { runCatching { PendingAudio.purgeAll(ctx) } }.start()
+                lifecycleScope.launch(Dispatchers.IO) { runCatching { PendingAudio.purgeAll(ctx) } }
             }
             // A previous take in this sheet (they hit "Record again") is no longer live. It
             // keeps its audio and stays retryable from Home; this take gets its own row.
@@ -569,8 +576,11 @@ class RewriteActivity : ComponentActivity() {
                     val raw = audioRecorder.amplitude()
                     BubbleService.instance?.showAmplitude(raw)
                     DictationStatus.silence.value = audioRecorder.silenceProgress()
-                    amps.add(AudioRecorder.level(raw))
-                    if (amps.size > 56) amps.removeAt(0)
+                    // 시트가 숨겨진 chromeless 경로에서는 미사용 amps 리스트 갱신을 생략한다.
+                    if (!chromeless) {
+                        amps.add(AudioRecorder.level(raw))
+                        if (amps.size > 56) amps.removeAt(0)
+                    }
                     delay(55)
                 }
             }
@@ -637,7 +647,7 @@ class RewriteActivity : ComponentActivity() {
             pendingId?.let { id ->
                 val ctx = applicationContext
                 pendingId = null
-                if (discardAudio) Thread { runCatching { PendingAudio.discard(ctx, id) } }.start()
+                if (discardAudio) ioScope.launch { runCatching { PendingAudio.discard(ctx, id) } }
                 else PendingAudio.release(id)
             }
             setResult(Activity.RESULT_CANCELED)
@@ -905,21 +915,22 @@ class RewriteActivity : ComponentActivity() {
     /** Transcribing/Polishing: a rotating dusk ring around the mark, or determinate progress when known. */
     @Composable
     private fun TranscribingRing(label: String, progress: Float = 0f) {
-        val t = rememberInfiniteTransition(label = "ring")
-        val angle by t.animateFloat(
-            initialValue = 0f, targetValue = 360f,
-            animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
-            label = "spin",
-        )
         val clamped = progress.coerceIn(0f, 1f)
+        val determinate = clamped > 0.01f
         val trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+        val density = LocalDensity.current
+        val strokeWidthPx = remember(density) { with(density) { 4.dp.toPx() } }
+        val ringStroke = remember(strokeWidthPx) { Stroke(width = strokeWidthPx, cap = StrokeCap.Round) }
+        val detBrush = remember { Brush.sweepGradient(listOf(BrandLavender, BrandViolet, BrandDusk, BrandLavender)) }
+        val indetBrush = remember {
+            Brush.sweepGradient(listOf(BrandLavender.copy(alpha = 0f), BrandLavender, BrandViolet, BrandDusk))
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                Canvas(Modifier.fillMaxSize()) {
-                    val w = 4.dp.toPx()
-                    val arcTopLeft = Offset(w / 2f, w / 2f)
-                    val arcSize = Size(size.width - w, size.height - w)
-                    if (clamped > 0.01f) {
+                if (determinate) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        val arcTopLeft = Offset(strokeWidthPx / 2f, strokeWidthPx / 2f)
+                        val arcSize = Size(size.width - strokeWidthPx, size.height - strokeWidthPx)
                         drawArc(
                             color = trackColor,
                             startAngle = 0f,
@@ -927,32 +938,21 @@ class RewriteActivity : ComponentActivity() {
                             useCenter = false,
                             topLeft = arcTopLeft,
                             size = arcSize,
-                            style = Stroke(width = w, cap = StrokeCap.Round),
+                            style = ringStroke,
                         )
                         drawArc(
-                            brush = Brush.sweepGradient(listOf(BrandLavender, BrandViolet, BrandDusk, BrandLavender)),
+                            brush = detBrush,
                             startAngle = -90f,
                             sweepAngle = 360f * clamped,
                             useCenter = false,
                             topLeft = arcTopLeft,
                             size = arcSize,
-                            style = Stroke(width = w, cap = StrokeCap.Round),
+                            style = ringStroke,
                         )
-                    } else {
-                        rotate(angle) {
-                            drawArc(
-                                brush = Brush.sweepGradient(
-                                    listOf(BrandLavender.copy(alpha = 0f), BrandLavender, BrandViolet, BrandDusk),
-                                ),
-                                startAngle = 0f,
-                                sweepAngle = 300f,
-                                useCenter = false,
-                                topLeft = arcTopLeft,
-                                size = arcSize,
-                                style = Stroke(width = w, cap = StrokeCap.Round),
-                            )
-                        }
                     }
+                } else {
+                    // 확정 진행률이 없을 때만 무한 회전 트랜지션을 실행한다.
+                    IndeterminateRingArc(strokeWidthPx, ringStroke, indetBrush)
                 }
                 Icon(
                     painter = painterResource(R.drawable.ic_mark),
@@ -962,10 +962,35 @@ class RewriteActivity : ComponentActivity() {
                 )
             }
             Text(
-                if (clamped > 0.01f) "${label.uppercase()} ${(clamped * 100).toInt()}%" else label.uppercase(),
+                if (determinate) "${label.uppercase()} ${(clamped * 100).toInt()}%" else label.uppercase(),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+
+    @Composable
+    private fun IndeterminateRingArc(strokeWidthPx: Float, ringStroke: Stroke, brush: Brush) {
+        val t = rememberInfiniteTransition(label = "ring")
+        val angleState = t.animateFloat(
+            initialValue = 0f, targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
+            label = "spin",
+        )
+        Canvas(Modifier.fillMaxSize()) {
+            val arcTopLeft = Offset(strokeWidthPx / 2f, strokeWidthPx / 2f)
+            val arcSize = Size(size.width - strokeWidthPx, size.height - strokeWidthPx)
+            rotate(angleState.value) {
+                drawArc(
+                    brush = brush,
+                    startAngle = 0f,
+                    sweepAngle = 300f,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = ringStroke,
+                )
+            }
         }
     }
 
@@ -973,16 +998,27 @@ class RewriteActivity : ComponentActivity() {
     @Composable
     private fun ListeningOrb(amps: List<Float>, modifier: Modifier = Modifier) {
         val t = rememberInfiniteTransition(label = "orb")
-        val ripple by t.animateFloat(
+        val rippleState = t.animateFloat(
             initialValue = 0f, targetValue = 1f,
             animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing)),
             label = "ripple",
         )
-        val level = amps.takeLast(8).maxOrNull() ?: 0f
+        val density = LocalDensity.current
+        val rippleStroke = remember(density) { Stroke(width = with(density) { 2.dp.toPx() }) }
         Box(modifier, contentAlignment = Alignment.Center) {
             Canvas(Modifier.fillMaxSize()) {
                 val center = Offset(size.width / 2f, size.height / 2f)
                 val baseR = size.minDimension * 0.30f
+                val ripple = rippleState.value
+
+                // 프레임마다 takeLast 리스트를 새로 할당하지 않고 인덱스로 직접 순회한다.
+                val n = amps.size
+                var level = 0f
+                val levelStart = (n - 8).coerceAtLeast(0)
+                for (idx in levelStart until n) {
+                    val v = amps[idx]
+                    if (v > level) level = v
+                }
 
                 // Outward ripples — "the breath becomes a sound."
                 for (k in 0..1) {
@@ -992,7 +1028,7 @@ class RewriteActivity : ComponentActivity() {
                         color = BrandViolet.copy(alpha = (1f - p) * 0.35f),
                         radius = r,
                         center = center,
-                        style = Stroke(width = 2.dp.toPx()),
+                        style = rippleStroke,
                     )
                 }
 
@@ -1001,19 +1037,22 @@ class RewriteActivity : ComponentActivity() {
                 drawCircle(brush = DuskBrush, radius = discR, center = center)
 
                 // Light equalizer bars over the disc.
-                val bars = amps.takeLast(9)
-                if (bars.isNotEmpty()) {
+                val barStart = (n - 9).coerceAtLeast(0)
+                val barCount = n - barStart
+                if (barCount > 0) {
                     val span = discR * 1.25f
-                    val slot = (span * 2f) / bars.size
+                    val slot = (span * 2f) / barCount
                     val barW = (slot * 0.5f).coerceAtLeast(2f)
-                    bars.forEachIndexed { i, a ->
+                    val corner = CornerRadius(barW / 2f, barW / 2f)
+                    for (i in 0 until barCount) {
+                        val a = amps[barStart + i]
                         val h = (a * discR * 1.6f).coerceIn(barW, discR * 1.7f)
                         val x = center.x - span + i * slot + slot / 2f
                         drawRoundRect(
                             color = MarkLight,
                             topLeft = Offset(x - barW / 2f, center.y - h / 2f),
                             size = Size(barW, h),
-                            cornerRadius = CornerRadius(barW / 2f, barW / 2f),
+                            cornerRadius = corner,
                         )
                     }
                 }

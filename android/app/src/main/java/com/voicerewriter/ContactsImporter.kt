@@ -17,6 +17,7 @@ object ContactsImporter {
     data class Candidate(val token: String, val count: Int)
 
     // Org/role/title noise we don't propose as names.
+    private val WHITESPACE_RE = Regex("\\s+")
     private val stop = setOf(
         "mr", "mrs", "ms", "dr", "prof", "sir", "the", "and", "for",
         "llc", "inc", "ltd", "pvt", "llp", "co", "corp", "team", "office", "home", "work",
@@ -36,7 +37,7 @@ object ContactsImporter {
                 if (col < 0) return emptyList()
                 while (c.moveToNext()) {
                     val name = c.getString(col) ?: continue
-                    for (raw in name.split(Regex("\\s+"))) {
+                    for (raw in name.split(WHITESPACE_RE)) {
                         val tok = raw.trim().trim('.', ',', '(', ')', '-', '_', '"', '\'')
                         if (!isCandidate(tok)) continue
                         val key = tok.lowercase()

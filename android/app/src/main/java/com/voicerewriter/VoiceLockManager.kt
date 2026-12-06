@@ -481,16 +481,19 @@ object VoiceLockManager {
 
     /** 말소리 프레임만 모은다(Silero 별도 인스턴스, 로드 실패 시 20ms 에너지 기준). */
     private fun voicedOf(context: Context, floats: FloatArray): FloatArray {
-        val voicedList = ArrayList<Float>(floats.size)
+        val out = FloatArray(floats.size)
+        var outLen = 0
         val vad = SileroVad.create(context)
         if (vad != null) {
             try {
+                val frame = FloatArray(SileroVad.CHUNK)
                 var off = 0
                 while (off + SileroVad.CHUNK <= floats.size) {
-                    val frame = floats.copyOfRange(off, off + SileroVad.CHUNK)
+                    floats.copyInto(frame, 0, off, off + SileroVad.CHUNK)
                     val prob = runCatching { vad.process(frame) }.getOrDefault(0f)
                     if (prob >= SpeakerGate.SPEECH_END_PROB) {
-                        for (x in frame) voicedList.add(x)
+                        frame.copyInto(out, outLen)
+                        outLen += SileroVad.CHUNK
                     }
                     off += SileroVad.CHUNK
                 }
@@ -506,12 +509,13 @@ object VoiceLockManager {
                     s += v * v
                 }
                 if (sqrt(s / 320.0) >= 0.005) {
-                    for (i in 0 until 320) voicedList.add(floats[off + i])
+                    floats.copyInto(out, outLen, off, off + 320)
+                    outLen += 320
                 }
                 off += 320
             }
         }
-        return voicedList.toFloatArray()
+        return if (outLen == out.size) out else out.copyOf(outLen)
     }
 
     fun getEnrolledEmbedding(context: Context): FloatArray? {

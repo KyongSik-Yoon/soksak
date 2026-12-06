@@ -409,4 +409,83 @@ class SpeakerGateTest {
         assertEquals(2000.toShort(), res.maskedFull[(6.7 * sr).toInt()])
         assertTrue("동일 창은 1회만 채점되어야 함: $counts", counts.values.all { it == 1 })
     }
+
+    @Test fun `applyGateMaskInPlace는 비파괴 applyGateMask와 비트 단위로 동일한 결과를 낸다`() {
+        val total = 6 * sr
+        val src = ShortArray(total) { ((it * 131) % 5000 - 2500).toShort() }
+        val seg1 = (0.2 * sr).toInt() to (2.4 * sr).toInt()
+        val seg2 = (3.4 * sr).toInt() to (5.2 * sr).toInt()
+        val probs = probsForIntervals(total, seg1, seg2)
+        val segs = SpeakerGate.activeSegments(probs, total)
+        val scored = ArrayList<SpeakerGate.ScoredWindow>()
+        for (seg in segs) {
+            scored += SpeakerGate.scoreSegment(seg.start, seg.end) { start, _ ->
+                val sec = start.toFloat() / sr
+                when {
+                    sec < 0.7f -> 0.10f
+                    sec < 2.2f -> 0.66f
+                    else -> 0.08f
+                }
+            }
+        }
+
+        val copyRes = SpeakerGate.applyGateMask(src, probs, scored, trimTails = true)
+        val inPlaceBuf = src.copyOf()
+        val inPlaceRes = SpeakerGate.applyGateMaskInPlace(inPlaceBuf, probs, scored, trimTails = true)
+
+        assertEquals(copyRes.keepRanges, inPlaceRes.keepRanges)
+        assertEquals(copyRes.trimStart, inPlaceRes.trimStart)
+        assertEquals(copyRes.trimEnd, inPlaceRes.trimEnd)
+        assertTrue("제자리 마스킹 결과 배열이 원본과 동일해야 함", copyRes.samples.contentEquals(inPlaceRes.samples))
+    }
+
+    @Test fun `discard는 백그라운드 채점이 끝난 뒤에만 onClose를 1회 호출한다`() {
+        val scorerEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseScorer = java.util.concurrent.CountDownLatch(1)
+        val closedLatch = java.util.concurrent.CountDownLatch(1)
+        val closedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val closedWhileScoring = java.util.concurrent.atomic.AtomicBoolean(false)
+        val inScorer = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val session = SpeakerGateSession(
+            scorer = { _, _ ->
+                inScorer.set(true)
+                scorerEntered.countDown()
+                try {
+                    // shutdownNow 인터럽트를 무시하고 느린 JNI 추론처럼 일정 시간 머문다.
+                    val deadline = System.nanoTime() + 180_000_000L
+                    while (System.nanoTime() < deadline && releaseScorer.count > 0) {
+                        try {
+                            releaseScorer.await(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        } catch (_: InterruptedException) {
+                            // 네이티브 JNI 호출 중 인터럽트가 바로 풀리지 않는 상황 모사
+                        }
+                    }
+                    0.5f
+                } finally {
+                    inScorer.set(false)
+                }
+            },
+            vadAutoStop = false,
+            hangoverSamples = 2 * sr,
+            onClose = {
+                if (inScorer.get()) closedWhileScoring.set(true)
+                closedCount.incrementAndGet()
+                closedLatch.countDown()
+            },
+        )
+
+        var end = 0
+        while (end < (1.2 * sr).toInt()) {
+            end += chunk
+            session.onVadFrame(0.9f, end)
+        }
+        assertTrue("백그라운드 채점이 시작되어야 함", scorerEntered.await(1, java.util.concurrent.TimeUnit.SECONDS))
+
+        session.discard()
+        releaseScorer.countDown()
+        assertTrue("채점 종료 후 onClose가 호출되어야 함", closedLatch.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse("scorer 실행 도중 onClose가 먼저 호출되면 안 됨", closedWhileScoring.get())
+        assertEquals(1, closedCount.get())
+    }
 }

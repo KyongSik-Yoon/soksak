@@ -24,6 +24,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -83,7 +85,9 @@ class LearnedVocabActivity : ComponentActivity() {
             scope.launch { repo.save(entries.toList()) }
         }
 
-        val rows = entries.flatMap { e -> learnedAliasesOf(e).map { e to it } }
+        val rows by remember(entries) {
+            derivedStateOf { entries.flatMap { e -> learnedAliasesOf(e).map { e to it } } }
+        }
 
         // systemBarsPadding() matches the other list screens (VocabActivity, StyleMemoryActivity):
         // edge-to-edge is enforced with no opt-out from targetSdk 36, so the title would otherwise

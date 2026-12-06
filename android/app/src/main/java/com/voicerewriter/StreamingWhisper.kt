@@ -10,6 +10,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.ln
 import kotlin.math.sqrt
 
 /**
@@ -192,7 +193,18 @@ class StreamingWhisper(
             if (flags == null || !trusted) return null
             val a = from / SileroVad.CHUNK
             val b = minOf(flags.size, (to - 1) / SileroVad.CHUNK + 1)
-            val speech = (a until b).count { flags[it] } * SileroVad.CHUNK
+            var count = 0
+            for (i in a until b) {
+                if (flags[i]) count++
+            }
+            return skipReasonForSpeechChunks(voiced, count, trusted)
+        }
+
+        /** 전체 `BooleanArray` 복사 없이 사전 집계된 말소리 청크 수로 조각 스킵 여부를 판정한다. */
+        internal fun skipReasonForSpeechChunks(voiced: Int, speechChunks: Int?, trusted: Boolean): String? {
+            if (voiced < MIN_VOICED_S * SR) return "sound %.2fs".format(voiced / SR.toFloat())
+            if (speechChunks == null || !trusted) return null
+            val speech = speechChunks * SileroVad.CHUNK
             return if (speech < MIN_VAD_VOICED_S * SR) "no speech by the VAD (%.2fs)".format(speech / SR.toFloat()) else null
         }
 
@@ -245,6 +257,108 @@ class StreamingWhisper(
     }
 
     /**
+     * 250ms 스캔 틱마다 `energies.sorted()` O(N log N) 정렬과 `energies.count { it > thr }` O(N) 스캔을
+     * 없애기 위한 로그 스케일 히스토그램(2048버킷, 약 0.05dB 해상도).
+     * 버킷 내 min/max 보간으로 단일·군집 값에서는 정확히 일치하고 연속 분포에서도 p95를 정밀하게 근사한다.
+     */
+    internal class EnergyHistogram {
+            companion object {
+                private const val NUM_BUCKETS = 2048
+                private const val MIN_POS = 1e-5f
+                private val LOG_MIN = ln(MIN_POS.toDouble()).toFloat()
+                private val INV_LOG_SPAN = (NUM_BUCKETS - 2).toFloat() / -LOG_MIN
+            }
+
+            private val counts = IntArray(NUM_BUCKETS)
+            private val minVal = FloatArray(NUM_BUCKETS)
+            private val maxVal = FloatArray(NUM_BUCKETS)
+            private var totalCount = 0
+            private var maxBucket = -1
+
+            private fun bucketOf(v: Float): Int {
+                if (v <= 0f) return 0
+                if (v <= MIN_POS) return 1
+                val idx = 2 + ((ln(v.toDouble()).toFloat() - LOG_MIN) * INV_LOG_SPAN).toInt()
+                return idx.coerceIn(2, NUM_BUCKETS - 1)
+            }
+
+            fun add(v: Float) {
+                val b = bucketOf(v)
+                val prev = counts[b]
+                if (prev == 0) {
+                    minVal[b] = v
+                    maxVal[b] = v
+                } else {
+                    if (v < minVal[b]) minVal[b] = v
+                    if (v > maxVal[b]) maxVal[b] = v
+                }
+                counts[b] = prev + 1
+                totalCount++
+                if (b > maxBucket) maxBucket = b
+            }
+
+            fun clear() {
+                if (maxBucket >= 0) {
+                    counts.fill(0, 0, maxBucket + 1)
+                }
+                totalCount = 0
+                maxBucket = -1
+            }
+
+            /** [level]과 동등한 95번째 백분위수를 O(1) 상수 상한(상위 버킷 역순 스캔)으로 계산한다. */
+            fun percentile95(): Float {
+                val n = totalCount
+                if (n <= 0 || maxBucket < 0) return 0f
+                val targetIdx = ((n - 1) * 0.95).toInt()
+                val needFromTop = n - targetIdx
+                var cumTop = 0
+                var b = maxBucket
+                while (b >= 0) {
+                    val c = counts[b]
+                    if (c > 0) {
+                        val prevTop = cumTop
+                        cumTop += c
+                        if (cumTop >= needFromTop) {
+                            val lo = minVal[b]
+                            val hi = maxVal[b]
+                            if (lo == hi || c <= 1) return lo
+                            val posFromTop = needFromTop - prevTop // 1..c
+                            val posFromBottom = c - posFromTop // 0..c-1
+                            val ratio = posFromBottom.toFloat() / (c - 1)
+                            return lo + (hi - lo) * ratio
+                        }
+                    }
+                    b--
+                }
+                return 0f
+            }
+
+            /** [thr]보다 큰 프레임 수를 O(버킷 수) 상수 시간으로 계산한다. */
+            fun countGreaterThan(thr: Float): Int {
+                if (totalCount <= 0 || maxBucket < 0) return 0
+                val bThr = bucketOf(thr)
+                if (bThr > maxBucket) return 0
+                var sum = 0
+                for (b in (bThr + 1)..maxBucket) {
+                    sum += counts[b]
+                }
+                val c = counts[bThr]
+                if (c > 0) {
+                    val lo = minVal[bThr]
+                    val hi = maxVal[bThr]
+                    when {
+                        lo > thr -> sum += c
+                        hi > thr && hi > lo -> {
+                            val frac = ((hi - thr) / (hi - lo)).coerceIn(0f, 1f)
+                            sum += (c * frac).toInt()
+                        }
+                    }
+                }
+                return sum
+            }
+        }
+
+    /**
      * Quiet mode (whispering): frames are judged by [QuietSpeechDetector] and [energies] holds 1
      * for speech, 0 for none. By plain loudness a whispered take was never cut — the room's
      * rumble under 500 Hz is louder than the whisper, so a pause is nowhere near 26 dB down —
@@ -258,11 +372,15 @@ class StreamingWhisper(
      * Silero's verdict per frame (1 speech, 0 none) for a spoken take, beside [energies]: the
      * second chance of [pickCut]. Null in quiet mode or without the VAD.
      */
-    private val vadFrames: ArrayList<Float>? = if (quiet == null && recorder.speechFlags() != null) ArrayList() else null
+    private val vadFrames: ArrayList<Float>? = if (quiet == null && recorder.hasSpeechFlags()) ArrayList() else null
+    private var vadSpeechCount = 0
     private var vadScanFrom = 0
     private var loudCuts = 0
     private var vadCuts = 0
     private val energies = ArrayList<Float>()  // touched only by scan()
+    private val energyHist = EnergyHistogram() // touched only by scan()
+    private var lastEnergyCount = 0
+    private var lastVadCount = 0
     @Volatile private var currentLevel = 0f   // speech level for decode(), set by scan()
     @Volatile private var trustVad = false     // [vadTrusted] for the take so far, set by scan()
     private data class Piece(val range: IntRange, val isQuietTail: Boolean = false, val quietVoicedSamples: Int = 0, val gen: Int = 0)
@@ -331,6 +449,7 @@ class StreamingWhisper(
     }
 
     fun start() {
+        recorder.attachStreaming()
         worker = scope.launch(Dispatchers.Default) {
             for (p in queue) {
                 if (p.gen != results.generation || results.hasFailure(p.gen)) {
@@ -362,7 +481,11 @@ class StreamingWhisper(
     private fun resetForGeneration(gen: Int) {
         if (!results.switchTo(gen)) return
         energies.clear()
+        energyHist.clear()
         vadFrames?.clear()
+        vadSpeechCount = 0
+        lastEnergyCount = 0
+        lastVadCount = 0
         pieceStart = 0
         scanFrom = 0
         vadScanFrom = 0
@@ -394,7 +517,9 @@ class StreamingWhisper(
                         quietRun = if (quiet.lastFrameSpeech) quietRun + 1 else 0
                         energies.add(if (quietRun >= QUIET_SPEECH_RUN) 1f else 0f)
                     } else {
-                        energies.add(rms(pcm, off, off + FRAME))
+                        val e = rms(pcm, off, off + FRAME)
+                        energies.add(e)
+                        energyHist.add(e)
                     }
                     off += FRAME
                 }
@@ -403,13 +528,43 @@ class StreamingWhisper(
                 resetForGeneration(recorder.streamGeneration)
                 continue
             }
-            if (vadFrames != null) recorder.speechFlags()?.let { vadFrames.addAll(framesFromFlags(it, vadFrames.size)) }
-            val lvl = if (quiet != null) 1f else level(energies)
-            currentLevel = lvl
             if (vadFrames != null) {
-                val thr = maxOf(lvl * 0.1f, 1e-4f)
-                trustVad = vadTrusted(energies.count { it > thr }, vadFrames.count { it > 0.5f })
+                val fromFrame = vadFrames.size
+                val minChunk = (fromFrame * FRAME + FRAME / 2) / SileroVad.CHUNK
+                val delta = recorder.speechFlagsSince(minChunk)
+                if (delta != null) {
+                    if (delta.generation != results.generation) {
+                        resetForGeneration(delta.generation)
+                        continue
+                    }
+                    val totalFrames = delta.totalChunks * SileroVad.CHUNK / FRAME
+                    for (f in fromFrame until totalFrames) {
+                        val idx = (f * FRAME + FRAME / 2) / SileroVad.CHUNK - delta.baseChunk
+                        if (idx in delta.flags.indices && delta.flags[idx]) {
+                            vadFrames.add(1f)
+                            vadSpeechCount++
+                        } else {
+                            vadFrames.add(0f)
+                        }
+                    }
+                }
             }
+            val energyChanged = energies.size != lastEnergyCount
+            val vadChanged = (vadFrames?.size ?: 0) != lastVadCount
+            val lvl = if (quiet != null) {
+                1f
+            } else if (energyChanged) {
+                energyHist.percentile95()
+            } else {
+                currentLevel
+            }
+            currentLevel = lvl
+            if (vadFrames != null && (energyChanged || vadChanged)) {
+                val thr = maxOf(lvl * 0.1f, 1e-4f)
+                trustVad = vadTrusted(energyHist.countGreaterThan(thr), vadSpeechCount)
+            }
+            lastEnergyCount = energies.size
+            lastVadCount = vadFrames?.size ?: 0
             val curGen = results.generation
             while (true) {
                 val c = if (quiet != null) {
@@ -448,7 +603,11 @@ class StreamingWhisper(
                 if (rms(pcm, off, off + FRAME) > maxOf(lvl * 0.1f, 1e-4f)) voiced += FRAME
                 off += FRAME
             }
-            skipReason(voiced, recorder.speechFlags(), r.first, r.last + 1, trustVad)?.let {
+            skipReasonForSpeechChunks(
+                voiced,
+                recorder.countSpeechChunksInRange(r.first, r.last + 1),
+                trustVad,
+            )?.let {
                 Log.i(TAG, "piece ${"%.1f".format(pcm.size / SR.toFloat())}s skipped: $it")
                 return
             }
@@ -486,49 +645,54 @@ class StreamingWhisper(
      * null if any piece failed — the caller then decodes the full take the old way.
      */
     suspend fun finish(): String? {
-        scanner?.cancel()
-        scanner?.join()
-        scan()
-        // The take ends with the auto-stop wait (1.6–5s of silence). Encoder time grows with clip
-        // length, so decoding that silence was most of the wait after stop on Turbo, and silence
-        // is where Whisper invents text. Keep a short margin after the last voiced frame.
-        // Quiet mode keeps the whole tail, as its recorder trims nothing: the last whispered
-        // syllables are the ones its speech test is likeliest to miss.
-        // A spoken take ends where either test stops hearing a voice: over road noise the
-        // loudness test hears one to the very end.
-        val end = if (quiet != null) recorder.rawLength() else minOf(
-            tailEnd(energies, pieceStart, recorder.rawLength(), currentLevel),
-            vadFrames?.takeIf { trustVad }?.let { tailEnd(it, pieceStart, recorder.rawLength(), 1f) } ?: Int.MAX_VALUE,
-        )
-        if (end > pieceStart) {
-            val isQuietTail = quiet != null && pieces > 0
-            val quietVoiced = if (isQuietTail) {
-                val fromF = (pieceStart / FRAME).coerceIn(0, energies.size)
-                val toF = ((end + FRAME - 1) / FRAME).coerceIn(fromF, energies.size)
-                (fromF until toF).count { energies[it] >= 0.5f } * FRAME
-            } else 0
-            enqueue(Piece(pieceStart until end, isQuietTail = isQuietTail, quietVoicedSamples = quietVoiced, gen = results.generation))
+        try {
+            scanner?.cancel()
+            scanner?.join()
+            scan()
+            // The take ends with the auto-stop wait (1.6–5s of silence). Encoder time grows with clip
+            // length, so decoding that silence was most of the wait after stop on Turbo, and silence
+            // is where Whisper invents text. Keep a short margin after the last voiced frame.
+            // Quiet mode keeps the whole tail, as its recorder trims nothing: the last whispered
+            // syllables are the ones its speech test is likeliest to miss.
+            // A spoken take ends where either test stops hearing a voice: over road noise the
+            // loudness test hears one to the very end.
+            val end = if (quiet != null) recorder.rawLength() else minOf(
+                tailEnd(energies, pieceStart, recorder.rawLength(), currentLevel),
+                vadFrames?.takeIf { trustVad }?.let { tailEnd(it, pieceStart, recorder.rawLength(), 1f) } ?: Int.MAX_VALUE,
+            )
+            if (end > pieceStart) {
+                val isQuietTail = quiet != null && pieces > 0
+                val quietVoiced = if (isQuietTail) {
+                    val fromF = (pieceStart / FRAME).coerceIn(0, energies.size)
+                    val toF = ((end + FRAME - 1) / FRAME).coerceIn(fromF, energies.size)
+                    (fromF until toF).count { energies[it] >= 0.5f } * FRAME
+                } else 0
+                enqueue(Piece(pieceStart until end, isQuietTail = isQuietTail, quietVoicedSamples = quietVoiced, gen = results.generation))
+            }
+            queue.close()
+            // What is still to decode now that the user has stopped: the tail plus any piece queued
+            // or in flight. The ring on the bubble estimates from this.
+            TranscribeProgress.begin(model, (queuedSamples.get() - doneSamples.get()) / SR.toFloat(), android.os.SystemClock.uptimeMillis())
+            val t0 = System.nanoTime()
+            worker?.join()
+            if (quiet != null) Log.i(TAG, "quiet pauses: ${pauseStats(energies)}")
+            else {
+                // Why a take was or was not cut, readable from a copied debug log: the loudness rule
+                // needs pauses 26 dB under p95, the VAD rule a 0.3s pause once a piece is 11s long.
+                Log.i(TAG, "levels: ${levelStats(energies)}, cuts: $loudCuts by loudness, $vadCuts by vad" +
+                    (vadFrames?.let { ", vad ${if (trustVad) "trusted" else "not trusted"}, vad pauses: ${pauseStats(it)}" } ?: ""))
+            }
+            Log.i(TAG, "finished: ${pieces + 1} pieces, wait after stop ${(System.nanoTime() - t0) / 1_000_000}ms")
+            return results.snapshotResult()
+        } finally {
+            recorder.releaseStreamingBuffers()
         }
-        queue.close()
-        // What is still to decode now that the user has stopped: the tail plus any piece queued
-        // or in flight. The ring on the bubble estimates from this.
-        TranscribeProgress.begin(model, (queuedSamples.get() - doneSamples.get()) / SR.toFloat(), android.os.SystemClock.uptimeMillis())
-        val t0 = System.nanoTime()
-        worker?.join()
-        if (quiet != null) Log.i(TAG, "quiet pauses: ${pauseStats(energies)}")
-        else {
-            // Why a take was or was not cut, readable from a copied debug log: the loudness rule
-            // needs pauses 26 dB under p95, the VAD rule a 0.3s pause once a piece is 11s long.
-            Log.i(TAG, "levels: ${levelStats(energies)}, cuts: $loudCuts by loudness, $vadCuts by vad" +
-                (vadFrames?.let { ", vad ${if (trustVad) "trusted" else "not trusted"}, vad pauses: ${pauseStats(it)}" } ?: ""))
-        }
-        Log.i(TAG, "finished: ${pieces + 1} pieces, wait after stop ${(System.nanoTime() - t0) / 1_000_000}ms")
-        return results.snapshotResult()
     }
 
     fun cancel() {
         scanner?.cancel()
         queue.close()
         worker?.cancel()
+        recorder.releaseStreamingBuffers()
     }
 }

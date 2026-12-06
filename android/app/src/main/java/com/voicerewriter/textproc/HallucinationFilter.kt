@@ -14,6 +14,7 @@ package com.voicerewriter.textproc
 object HallucinationFilter {
     /** Shorter echoes ("네.", "확인") are too likely to be real speech that also appears in the prompt. */
     private const val MIN_ECHO_CHARS = 6
+    private val SENTENCE_RE = Regex("""[^.!?。]+[.!?。]*""")
 
     private val STOCK = listOf(
         "이 시각 세계였습니다",
@@ -44,18 +45,33 @@ object HallucinationFilter {
     fun clean(text: String, vararg promptParts: String?, previousText: String = ""): String {
         val t = text.trim()
         if (t.isEmpty()) return t
+        // 에코 비교 대상(프롬프트·직전 문장)은 문장 루프 밖에서 1회만 정규화한다.
         val echoSources = buildList(promptParts.size + 1) {
-            for (part in promptParts) if (!part.isNullOrBlank()) add(part)
-            if (previousText.isNotBlank()) add(previousText)
+            for (part in promptParts) {
+                if (!part.isNullOrBlank()) {
+                    val normalized = norm(part)
+                    if (normalized.length >= MIN_ECHO_CHARS) add(normalized)
+                }
+            }
+            if (previousText.isNotBlank()) {
+                val normalized = norm(previousText)
+                if (normalized.length >= MIN_ECHO_CHARS) add(normalized)
+            }
         }
-        if (echoSources.any { isEcho(t, it) }) return ""
+        val normWhole = norm(t)
+        if (normWhole.length >= MIN_ECHO_CHARS && echoSources.any { it.contains(normWhole) }) return ""
         val sentences = splitSentences(t)
         val kept = sentences.filterNot { s ->
-            norm(s).let { n -> n.isNotEmpty() && STOCK.any { n.contains(it) } && isMostlyStock(n) }
+            norm(s).let { n -> n.isNotEmpty() && isMostlyStock(n) }
         }.toMutableList()
         // 정상 문장 뒤에 프롬프트/직전 문장 조각이 에코로 붙은 경우 끝 에코 문장만 제거한다.
-        while (kept.isNotEmpty() && echoSources.any { isEcho(kept.last(), it) }) {
-            kept.removeAt(kept.lastIndex)
+        while (kept.isNotEmpty()) {
+            val lastNorm = norm(kept.last())
+            if (lastNorm.length >= MIN_ECHO_CHARS && echoSources.any { it.contains(lastNorm) }) {
+                kept.removeAt(kept.lastIndex)
+            } else {
+                break
+            }
         }
         // Untouched text goes back as it was ("3.5 버전" must not become "3. 5 버전").
         return if (kept.size == sentences.size) t else kept.joinToString(" ").trim()
@@ -69,12 +85,15 @@ object HallucinationFilter {
 
     /** The sentence is a stock phrase plus at most a few characters (a name, "MBC 뉴스 김철수입니다"). */
     private fun isMostlyStock(n: String): Boolean {
-        val hit = STOCK.filter { n.contains(it) }.maxOf { it.length }
-        return n.length - hit <= 8
+        var hit = 0
+        for (stock in STOCK) {
+            if (stock.length > hit && n.contains(stock)) hit = stock.length
+        }
+        return hit > 0 && n.length - hit <= 8
     }
 
     internal fun splitSentences(t: String): List<String> =
-        Regex("""[^.!?。]+[.!?。]*""").findAll(t).map { it.value.trim() }.filter { it.isNotEmpty() }.toList()
+        SENTENCE_RE.findAll(t).map { it.value.trim() }.filter { it.isNotEmpty() }.toList()
 
     /** Lowercase, letters and digits only — spacing and punctuation differ between runs. */
     internal fun norm(s: String): String = s.lowercase().filter { it.isLetterOrDigit() }

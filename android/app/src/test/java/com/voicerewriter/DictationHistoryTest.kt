@@ -102,4 +102,21 @@ class DictationHistoryTest {
         DictationHistory.deleteFromFile(file, "e2")
         assertTrue(DictationHistory.readAllFromFile(file).isEmpty())
     }
+
+    @Test
+    fun `인메모리 캐시가 외부 파일 변경과 삭제를 감지해 무효화한다`() {
+        val file = File(tempFolder.root, "history-cache.jsonl")
+        DictationHistory.recordToFile(file, entry("e1", ts = 1000L, after = "첫 기록"))
+        assertEquals(listOf("e1"), DictationHistory.readAllFromFile(file).map { it.id })
+
+        // 외부 프로세스·테스트가 파일을 직접 변경하면 캐시를 버리고 다시 파싱한다.
+        val external = entry("ext", ts = 2000L, after = "외부에서 기록된 문장")
+        file.writeText(external.toJson().toString())
+        file.setLastModified(file.lastModified() + 5_000L)
+        assertEquals(listOf("ext"), DictationHistory.readAllFromFile(file).map { it.id })
+
+        // 파일이 삭제되면 빈 목록을 반환한다.
+        file.delete()
+        assertTrue(DictationHistory.readAllFromFile(file).isEmpty())
+    }
 }

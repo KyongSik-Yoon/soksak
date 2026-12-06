@@ -16,13 +16,14 @@ object RepetitionLoop {
     /** One syllable or a few, run together with no spaces ("고고고고고…"). */
     private const val MAX_UNIT_CHARS = 4
     private const val MIN_CHAR_REPEATS = 8
+    private val NON_SPACE_RE = Regex("\\S+")
 
     /**
      * Where the looping part of [text] starts (the index just after the first occurrence of the
      * repeated unit), or -1 when it does not end in a loop.
      */
     fun start(text: String): Int {
-        val words = Regex("\\S+").findAll(text).toList()
+        val words = NON_SPACE_RE.findAll(text).toList()
         if (words.isEmpty()) return -1
         val norm = words.map { HallucinationFilter.norm(it.value) }
         // 토큰 한도로 반복 단위 중간에서 잘린 꼬리("이제, 이제, 이", "테스트 돌려, 테스트 돌")까지

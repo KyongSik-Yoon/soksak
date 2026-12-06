@@ -34,10 +34,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -47,6 +48,8 @@ import com.voicerewriter.ui.BrandLavender
 import com.voicerewriter.ui.BrandPlum
 import com.voicerewriter.ui.MarkLight
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /**
  * The widget's take, full screen over the lock screen. On the lock screen the bubble says
@@ -99,22 +102,6 @@ class LockDictationActivity : ComponentActivity() {
     @Composable
     private fun Screen() {
         val phase by DictationStatus.phase.collectAsState()
-        val amp by DictationStatus.amplitude.collectAsState()
-        // The recorder reports the wait about 18 times a second; drawn as-is the ring steps.
-        // Glide between reports at the display's rate, and drop back at once when speech resumes.
-        val silenceRaw by DictationStatus.silence.collectAsState()
-        val silence by animateFloatAsState(
-            silenceRaw,
-            animationSpec = if (silenceRaw == 0f) snap() else tween(110, easing = LinearEasing),
-            label = "silence",
-        )
-        // The estimated share of the transcription done; same source as the bubble's ring.
-        val progressRaw by DictationStatus.progress.collectAsState()
-        val progress by animateFloatAsState(
-            progressRaw,
-            animationSpec = if (progressRaw == 0f) snap() else tween(300, easing = LinearEasing),
-            label = "progress",
-        )
         // The take is started just before this screen; IDLE means "not yet" until it has been
         // seen running, and "ended with nothing" after.
         var seen by remember { mutableStateOf(false) }
@@ -145,9 +132,6 @@ class LockDictationActivity : ComponentActivity() {
         }
 
         val listening = phase == Phase.LISTENING
-        // Whispers peak low; a square root keeps them visible without pinning loud speech.
-        val level = if (listening) kotlin.math.sqrt((amp / 6000f).coerceIn(0f, 1f)) else 0f
-        val pulse by animateFloatAsState(1f + 0.9f * level, label = "pulse")
 
         Box(
             Modifier.fillMaxSize().background(Color(0xFF1E1826)).clickable(
@@ -162,36 +146,97 @@ class LockDictationActivity : ComponentActivity() {
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(28.dp)) {
                 Box(Modifier.size(260.dp), contentAlignment = Alignment.Center) {
-                    if (listening) Box(Modifier.size(120.dp).scale(pulse).background(BrandLavender.copy(alpha = 0.22f), CircleShape))
-                    // The silence wait running out: a ring closing round the mark. Not drawn
-                    // for the gaps between words (under a quarter of the wait).
-                    // Transcribing: a faint track and the share done, from twelve o'clock.
-                    if (phase == Phase.WORKING) {
-                        Canvas(Modifier.size(150.dp)) {
-                            val stroke = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round)
-                            drawArc(color = MarkLight.copy(alpha = 0.18f), startAngle = 0f, sweepAngle = 360f, useCenter = false, style = stroke)
-                            drawArc(color = MarkLight, startAngle = -90f, sweepAngle = 360f * progress, useCenter = false, style = stroke)
-                        }
-                    }
-                    if (listening && silence > 0.25f) {
-                        Canvas(Modifier.size(150.dp)) {
-                            drawArc(
-                                color = MarkLight, startAngle = -90f, sweepAngle = 360f * (silence - 0.25f) / 0.75f,
-                                useCenter = false, style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
-                            )
-                        }
-                    }
+                    // 고주파 애니메이션 값(amp/silence/progress/pulse) 읽기를 하위 컴포저블의
+                    // graphicsLayer/Canvas draw 단계로 격리해 아이콘·텍스트·BackHandler 리컴포지션을 막는다.
+                    if (listening) ListeningPulseCircle()
+                    if (phase == Phase.WORKING) WorkingProgressRing()
+                    if (listening) ListeningSilenceRing()
                     Box(Modifier.size(120.dp).background(BrandPlum, CircleShape), contentAlignment = Alignment.Center) {
                         Icon(painterResource(R.drawable.ic_mark), null, Modifier.size(72.dp), tint = MarkLight)
                     }
                 }
                 Text(title(phase, seen, failed), color = MarkLight, fontSize = 26.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    if (!listening) "" else if (silence > 0.25f) tr("Finishing · tap to finish now") else tr("Tap anywhere to finish"),
-                    color = MarkLight.copy(alpha = 0.6f), fontSize = 16.sp,
+                ListeningSubtitle(listening)
+            }
+        }
+    }
+
+    @Composable
+    private fun ListeningPulseCircle() {
+        val amp by DictationStatus.amplitude.collectAsState()
+        // Whispers peak low; a square root keeps them visible without pinning loud speech.
+        val level = kotlin.math.sqrt((amp / 6000f).coerceIn(0f, 1f))
+        val pulseState = animateFloatAsState(1f + 0.9f * level, label = "pulse")
+        Box(
+            Modifier.size(120.dp)
+                .graphicsLayer {
+                    val s = pulseState.value
+                    scaleX = s
+                    scaleY = s
+                }
+                .background(BrandLavender.copy(alpha = 0.22f), CircleShape),
+        )
+    }
+
+    @Composable
+    private fun WorkingProgressRing() {
+        // The estimated share of the transcription done; same source as the bubble's ring.
+        val progressRaw by DictationStatus.progress.collectAsState()
+        val progressState = animateFloatAsState(
+            progressRaw,
+            animationSpec = if (progressRaw == 0f) snap() else tween(300, easing = LinearEasing),
+            label = "progress",
+        )
+        val density = LocalDensity.current
+        val stroke = remember(density) { Stroke(width = with(density) { 5.dp.toPx() }, cap = StrokeCap.Round) }
+        Canvas(Modifier.size(150.dp)) {
+            drawArc(color = MarkLight.copy(alpha = 0.18f), startAngle = 0f, sweepAngle = 360f, useCenter = false, style = stroke)
+            drawArc(color = MarkLight, startAngle = -90f, sweepAngle = 360f * progressState.value, useCenter = false, style = stroke)
+        }
+    }
+
+    @Composable
+    private fun ListeningSilenceRing() {
+        // The recorder reports the wait about 18 times a second; drawn as-is the ring steps.
+        // Glide between reports at the display's rate, and drop back at once when speech resumes.
+        val silenceRaw by DictationStatus.silence.collectAsState()
+        val silenceState = animateFloatAsState(
+            silenceRaw,
+            animationSpec = if (silenceRaw == 0f) snap() else tween(110, easing = LinearEasing),
+            label = "silence",
+        )
+        val density = LocalDensity.current
+        val stroke = remember(density) { Stroke(width = with(density) { 5.dp.toPx() }, cap = StrokeCap.Round) }
+        // The silence wait running out: a ring closing round the mark. Not drawn
+        // for the gaps between words (under a quarter of the wait).
+        Canvas(Modifier.size(150.dp)) {
+            val s = silenceState.value
+            if (s > 0.25f) {
+                drawArc(
+                    color = MarkLight,
+                    startAngle = -90f,
+                    sweepAngle = 360f * (s - 0.25f) / 0.75f,
+                    useCenter = false,
+                    style = stroke,
                 )
             }
         }
+    }
+
+    @Composable
+    private fun ListeningSubtitle(listening: Boolean) {
+        if (!listening) {
+            Text("", color = MarkLight.copy(alpha = 0.6f), fontSize = 16.sp)
+            return
+        }
+        val finishing by remember {
+            DictationStatus.silence.map { it > 0.25f }.distinctUntilChanged()
+        }.collectAsState(initial = DictationStatus.silence.value > 0.25f)
+        Text(
+            if (finishing) tr("Finishing · tap to finish now") else tr("Tap anywhere to finish"),
+            color = MarkLight.copy(alpha = 0.6f),
+            fontSize = 16.sp,
+        )
     }
 
     private fun title(phase: Phase, seen: Boolean, failed: Boolean): String = when {

@@ -186,12 +186,19 @@ object WhisperModelManager {
                         out.write(head)
                         val buf = ByteArray(1 shl 20)
                         var done = 4L
+                        var lastPct = -1
                         while (true) {
                             val n = inp.read(buf)
                             if (n < 0) break
                             out.write(buf, 0, n)
                             done += n
-                            if (total > 0) onProgress((done.toFloat() / total).coerceIn(0f, 1f))
+                            if (total > 0) {
+                                val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    onProgress(pct / 100f)
+                                }
+                            }
                         }
                         out.fd.sync()
                     }
@@ -224,7 +231,16 @@ object WhisperModelManager {
                 val url = if (m.githubHosted) {
                     AppUpdater.releaseAssetUrl(m.releaseTag!!, "${m.fileName}.tar.bz2")
                 } else m.url
-                LocalSherpaStt.download(url, modelFile(context, id), m, onProgress)
+                // 1% 단위로 진행률 콜백을 쓰로틀해 UI 리컴포지션 폭주를 막는다.
+                var lastPct = -1
+                val throttled: (Float) -> Unit = { p ->
+                    val pct = (p.coerceIn(0f, 1f) * 100f).toInt()
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        onProgress(pct / 100f)
+                    }
+                }
+                LocalSherpaStt.download(url, modelFile(context, id), m, throttled)
                 return@withContext
             }
             if (m.importOnly) throw IllegalStateException("${m.label} has no download; import its file instead.")

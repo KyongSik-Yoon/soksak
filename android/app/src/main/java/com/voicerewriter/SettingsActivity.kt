@@ -78,6 +78,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -104,6 +105,8 @@ import com.voicerewriter.ui.SoksakTheme
 import com.voicerewriter.ui.DuskBrush
 import com.voicerewriter.ui.Wordmark
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -173,6 +176,10 @@ internal fun SettingsScreen(
     launch: (suspend () -> Unit) -> Unit,
 ) {
     val context = LocalContext.current
+    // 화면 이탈(dispose) 시 자동 중단되어야 하는 단기 UI 작업용 스코프(다운로드·영구 저장은 launch 사용).
+    val uiScope = rememberCoroutineScope()
+    val installedVersion = remember { appVersion(context) }
+    val prettyInstalledVersion = remember(installedVersion) { prettyVersion(installedVersion) }
     var loaded by remember { mutableStateOf(false) }
     // null is the index: a short grouped list. Every section lives on its own page, but all of
     // them stay in this one composable because snapshot() rebuilds Settings from its state.
@@ -225,6 +232,15 @@ internal fun SettingsScreen(
     var dlId by remember { mutableStateOf<String?>(null) }
     var dlProgress by remember { mutableFloatStateOf(0f) }
     var modelsRev by remember { mutableStateOf(0) } // bump to recompute readiness after a download
+    // 메인 스레드 컴포지션 중 디스크 isReady() syscall 반복을 막기 위한 모델 준비 상태 캐시
+    var readyModelIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val parsedPcProfiles = remember(pcProfiles) { PcLink.parseProfiles(pcProfiles) }
+    val activePcProfile = remember(parsedPcProfiles, pcActiveProfile) {
+        parsedPcProfiles.firstOrNull { it.id == pcActiveProfile }
+    }
+    var pendingDebounceJob by remember { mutableStateOf<Job?>(null) }
+    var hasPendingDebouncedSave by remember { mutableStateOf(false) }
+    var pendingSyncPcProfile by remember { mutableStateOf(false) }
 
     // Voice lock (내 목소리 학습 · 상시 화자 게이팅 · 수동 VoxLock 분리)
     var speakerGate by remember { mutableStateOf(true) }
@@ -266,8 +282,55 @@ internal fun SettingsScreen(
         vlLiveActive = false
     }
 
+    fun snapshot() = Settings(
+        sttModel = sttModel.trim(), sttLanguage = sttLanguage,
+        vadAutoStop = vadAutoStop, autoStopSeconds = autoStopSeconds, autoEnterSeconds = autoEnterSeconds, headlessRecording = headlessRecording, promptExample = promptExample, pipelinedWhisper = pipelinedWhisper, quietMode = quietMode, quietModel = quietModel, npuDiagnostics = npuDiagnostics, uiLanguage = uiLanguage, bubbleOnlyOnFields = bubbleOnlyOnFields,
+        pcSend = pcSend, pcHost = pcHost.trim(), pcCode = pcCode.trim(), pcType = pcType, pcEnter = pcEnter,
+        pcProfiles = pcProfiles, pcActiveProfile = pcActiveProfile,
+        reviewBeforeInsert = reviewBeforeInsert,
+        hasCompletedOnboarding = true,
+        speakerGate = speakerGate, voiceIsolation = voiceIsolation,
+        audioFocusMode = audioFocusMode,
+        preferExternalMic = preferExternalMic,
+        autoEnterExcludePackages = autoEnterExcludePackages,
+    )
+
+    // Persist silently on every change (the design saves immediately).
+    fun persist() {
+        pendingDebounceJob?.cancel()
+        pendingDebounceJob = null
+        hasPendingDebouncedSave = false
+        if (pendingSyncPcProfile) {
+            pendingSyncPcProfile = false
+            pcProfiles = PcLink.syncActiveProfileFields(snapshot()).pcProfiles
+        }
+        val snap = snapshot()
+        launch {
+            repo.save(snap)
+            BubbleService.instance?.refreshGating()
+        }
+    }
+
+    /** 디바운스 대기 중인 텍스트 입력 변경이 있으면 화면 이탈/일시정지 시 즉시 저장한다. */
+    fun flushPendingPersist() {
+        if (!loaded || !hasPendingDebouncedSave) return
+        persist()
+    }
+
+    /** 자유 텍스트 입력의 키스트로크마다 DataStore/JSON 쓰기가 폭주하지 않도록 350ms 디바운스한다. */
+    fun persistDebounced(syncPcProfile: Boolean = false) {
+        if (syncPcProfile) pendingSyncPcProfile = true
+        hasPendingDebouncedSave = true
+        pendingDebounceJob?.cancel()
+        pendingDebounceJob = uiScope.launch {
+            delay(350L)
+            persist()
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            flushPendingPersist()
             stopLiveVoiceTest()
             enrollRecorder.cancel()
         }
@@ -275,6 +338,7 @@ internal fun SettingsScreen(
 
     DisposableEffect(page) {
         onDispose {
+            flushPendingPersist()
             if (page == SettingsPage.VOICE_LOCK) {
                 stopLiveVoiceTest()
             }
@@ -305,9 +369,13 @@ internal fun SettingsScreen(
         // A blank id, or one a previous build offered (Parakeet, the Hinglish fine-tune), shows
         // here as the downloaded Whisper model that will actually run, so the list has an active
         // row. Only when that model is on disk: an "Active" row hides its own Get button.
+        val readySet = withContext(Dispatchers.IO) {
+            WhisperModelManager.MODELS.filter { WhisperModelManager.isReady(context, it.id) }.map { it.id }.toSet()
+        }
+        readyModelIds = readySet
         if (OnDeviceStt.resolveModel(sttModel) != sttModel) {
-            val running = OnDeviceStt.resolveModel(context, sttModel)
-            if (WhisperModelManager.isReady(context, running)) sttModel = running
+            val running = withContext(Dispatchers.IO) { OnDeviceStt.resolveModel(context, sttModel) }
+            if (running in readySet) sttModel = running
         }
         sttLanguage = DictationLanguage.normalize(s.sttLanguage)
         vadAutoStop = s.vadAutoStop; autoStopSeconds = s.autoStopSeconds; autoEnterSeconds = s.autoEnterSeconds; headlessRecording = s.headlessRecording; promptExample = s.promptExample; pipelinedWhisper = s.pipelinedWhisper; quietMode = s.quietMode; quietModel = s.quietModel; npuDiagnostics = s.npuDiagnostics; bubbleOnlyOnFields = s.bubbleOnlyOnFields
@@ -329,6 +397,15 @@ internal fun SettingsScreen(
         notifOn = SetupUtils.notificationsGranted(context)
         micGranted = SetupUtils.micGranted(context)
         loaded = true
+    }
+
+    // 모델 다운로드·가져오기·삭제 후 백그라운드에서 준비 상태 맵만 갱신한다.
+    LaunchedEffect(modelsRev) {
+        if (modelsRev > 0) {
+            readyModelIds = withContext(Dispatchers.IO) {
+                WhisperModelManager.MODELS.filter { WhisperModelManager.isReady(context, it.id) }.map { it.id }.toSet()
+            }
+        }
     }
 
     // 딥링크(soksak://pair) 등으로 특정 설정 페이지를 열어야 할 때 최신 PC 상태를 반영해 진입한다.
@@ -391,16 +468,24 @@ internal fun SettingsScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
         val obs = LifecycleEventObserver { _, e ->
-            if (e == Lifecycle.Event.ON_RESUME) {
-                a11yEnabled = SetupUtils.accessibilityEnabled(context)
-                notifOn = SetupUtils.notificationsGranted(context)
-                micGranted = SetupUtils.micGranted(context)
-                val wanted = BubblePrefs.enabled(context) && SetupUtils.canDrawOverlays(context)
-                if (!BubbleService.isRunning && wanted) SetupUtils.startBubble(context)
-                // `isRunning` only flips in the service's onCreate, which hasn't happened yet on
-                // the line after startForegroundService — so trust the intent we just acted on
-                // rather than reading back a flag that is still false.
-                bubbleOn = BubbleService.isRunning || wanted
+            when (e) {
+                Lifecycle.Event.ON_RESUME -> {
+                    a11yEnabled = SetupUtils.accessibilityEnabled(context)
+                    notifOn = SetupUtils.notificationsGranted(context)
+                    micGranted = SetupUtils.micGranted(context)
+                    val wanted = BubblePrefs.enabled(context) && SetupUtils.canDrawOverlays(context)
+                    if (!BubbleService.isRunning && wanted) SetupUtils.startBubble(context)
+                    // `isRunning` only flips in the service's onCreate, which hasn't happened yet on
+                    // the line after startForegroundService — so trust the intent we just acted on
+                    // rather than reading back a flag that is still false.
+                    bubbleOn = BubbleService.isRunning || wanted
+                }
+                // 백그라운드 전환·화면 꺼짐 시 실시간 음성 테스트(마이크+CAM++)를 즉시 중지하고 미저장 입력을 flush한다.
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    stopLiveVoiceTest()
+                    flushPendingPersist()
+                }
+                else -> Unit
             }
         }
         lifecycle.addObserver(obs)
@@ -428,29 +513,12 @@ internal fun SettingsScreen(
     // Language picker (issue: params.language was hardcoded to "en" in the JNI).
     var pickingLanguage by remember { mutableStateOf(false) }
 
-    fun snapshot() = Settings(
-        sttModel = sttModel.trim(), sttLanguage = sttLanguage,
-        vadAutoStop = vadAutoStop, autoStopSeconds = autoStopSeconds, autoEnterSeconds = autoEnterSeconds, headlessRecording = headlessRecording, promptExample = promptExample, pipelinedWhisper = pipelinedWhisper, quietMode = quietMode, quietModel = quietModel, npuDiagnostics = npuDiagnostics, uiLanguage = uiLanguage, bubbleOnlyOnFields = bubbleOnlyOnFields,
-        pcSend = pcSend, pcHost = pcHost.trim(), pcCode = pcCode.trim(), pcType = pcType, pcEnter = pcEnter,
-        pcProfiles = pcProfiles, pcActiveProfile = pcActiveProfile,
-        reviewBeforeInsert = reviewBeforeInsert,
-        hasCompletedOnboarding = true,
-        speakerGate = speakerGate, voiceIsolation = voiceIsolation,
-        audioFocusMode = audioFocusMode,
-        preferExternalMic = preferExternalMic,
-        autoEnterExcludePackages = autoEnterExcludePackages,
-    )
-
-    // Persist silently on every change (the design saves immediately).
-    fun persist() = launch {
-        repo.save(snapshot())
-        BubbleService.instance?.refreshGating()
-    }
+    val modelOptions = remember(recommendedId) { sttModelOptions(recommendedId) }
 
     fun sttModelState(id: String): String = when {
         sttModel == id -> "active"
         dlId == id -> "downloading"
-        WhisperModelManager.isReady(context, id) -> "downloaded"
+        id in readyModelIds -> "downloaded"
         else -> "idle"
     }
 
@@ -524,7 +592,7 @@ internal fun SettingsScreen(
         launch {
             try {
                 WhisperModelManager.importFrom(context, id, uri) { p -> dlProgress = p }
-                sttModel = id; dlId = null; modelsRev++; persist()
+                sttModel = id; dlId = null; readyModelIds = readyModelIds + id; modelsRev++; persist()
             } catch (e: Exception) {
                 dlId = null
                 Toast.makeText(context, e.message ?: tr("Import failed"), Toast.LENGTH_LONG).show()
@@ -535,7 +603,7 @@ internal fun SettingsScreen(
     fun checkUpdate() {
         updateStatus = tr("Checking…")
         AppUpdater.lastResult.value = null // a stale "Installer opened" must not hide the answer
-        launch {
+        uiScope.launch {
             updateStatus = try {
                 val r = AppUpdater.latest()
                 val cur = AppUpdater.installedVersionCode(context)
@@ -566,9 +634,9 @@ internal fun SettingsScreen(
         }
     }
 
-    // Check on open, so the card says whether a newer build exists without a tap.
+    // 탭 전환마다 GitHub API를 반복 호출하지 않도록 10분 쓰로틀(UpdateCheck.due)을 적용한다.
     LaunchedEffect(loaded) {
-        if (loaded) checkUpdate()
+        if (loaded && UpdateCheck.due()) checkUpdate()
     }
 
     fun needsImport(id: String): Boolean = WhisperModelManager.model(id).importOnly
@@ -578,7 +646,7 @@ internal fun SettingsScreen(
         launch {
             try {
                 WhisperModelManager.download(context, id) { p -> dlProgress = p }
-                sttModel = id; dlId = null; modelsRev++; persist()
+                sttModel = id; dlId = null; readyModelIds = readyModelIds + id; modelsRev++; persist()
             } catch (e: Exception) {
                 dlId = null; Toast.makeText(context, e.message ?: tr("Download failed"), Toast.LENGTH_LONG).show()
             }
@@ -592,6 +660,7 @@ internal fun SettingsScreen(
     fun deleteModel(target: DeletableModel) {
         launch {
             val freed = WhisperModelManager.delete(context, target.id)
+            readyModelIds = readyModelIds - target.id
             modelsRev++
             val mb = freed / (1024 * 1024)
             Toast.makeText(
@@ -807,7 +876,7 @@ internal fun SettingsScreen(
                         Divider()
                         val snapPc = snapshot()
                         val pcModeIdx = PcLink.mode(snapPc)
-                        val activePcName = PcLink.activeProfile(snapPc)?.name?.takeIf { it.isNotBlank() }
+                        val activePcName = activePcProfile?.name?.takeIf { it.isNotBlank() }
                         val pcSub = if (pcModeIdx != PcLink.OFF && activePcName != null) {
                             "${tr(PcLink.label(pcModeIdx))} · $activePcName"
                         } else {
@@ -836,7 +905,7 @@ internal fun SettingsScreen(
                         Divider()
                         IndexRow(
                             Icons.Outlined.SystemUpdate, tr(SettingsPage.UPDATES.title),
-                            latestBuild?.let { trf("Build %s is available.", it.run) } ?: trf("Installed: %s", prettyVersion(appVersion(context))),
+                            latestBuild?.let { trf("Build %s is available.", it.run) } ?: trf("Installed: %s", prettyInstalledVersion),
                             open(SettingsPage.UPDATES), highlight = latestBuild != null,
                         )
                         Divider()
@@ -861,8 +930,7 @@ internal fun SettingsScreen(
                         Text(deviceHint,
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.height(12.dp))
-                        modelsRev // read so this recomposes after a download finishes
-                        sttModelOptions(recommendedId).forEach { m ->
+                        modelOptions.forEach { m ->
                             ModelRow(
                                 name = m.name, meta = m.meta, recommended = m.recommended,
                                 state = sttModelState(m.id), progress = dlProgress,
@@ -890,7 +958,7 @@ internal fun SettingsScreen(
                         Text(tr("A sentence the way you usually dictate. Whisper copies its style: English terms stay in English, punctuation matches. Leave blank to turn off."),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.height(8.dp))
-                        KeyField(promptExample, tr("e.g. GitLab에 MR 올려줘.")) { promptExample = it; persist() }
+                        KeyField(promptExample, tr("e.g. GitLab에 MR 올려줘.")) { promptExample = it; persistDebounced() }
                     }
                 }
             }
@@ -926,7 +994,9 @@ internal fun SettingsScreen(
                     }
                     Divider()
                     Padded {
-                        val excludedCount = snapshot().excludedPackageSet().size
+                        val excludedCount = remember(autoEnterExcludePackages) {
+                            Settings(autoEnterExcludePackages = autoEnterExcludePackages).excludedPackageSet().size
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -953,7 +1023,7 @@ internal fun SettingsScreen(
                             singleLine = false,
                         ) {
                             autoEnterExcludePackages = it
-                            persist()
+                            persistDebounced()
                         }
                     }
                     Divider()
@@ -994,8 +1064,8 @@ internal fun SettingsScreen(
                     if (quietMode) {
                         Divider()
                         // Tap cycles through downloaded models; Small ACFT hears whispers best.
-                        val ready = remember(quietMode) {
-                            WhisperModelManager.MODELS.filter { WhisperModelManager.isReady(context, it.id) }
+                        val ready = remember(readyModelIds) {
+                            WhisperModelManager.MODELS.filter { it.id in readyModelIds }
                         }
                         val label = WhisperModelManager.MODELS.firstOrNull { it.id == quietModel }?.label ?: quietModel
                         NavRow(tr("Quiet mode model"), trf("%s · tap to change", label)) {
@@ -1092,7 +1162,7 @@ internal fun SettingsScreen(
                         onAutoStop = { finishVoiceEnroll() },
                     )
                     vlEnrollRecording = true
-                    launch {
+                    uiScope.launch {
                         val startedAt = System.currentTimeMillis()
                         while (vlEnrollRecording && enrollRecorder.isRecording) {
                             val sec = (System.currentTimeMillis() - startedAt) / 1000f
@@ -1102,7 +1172,7 @@ internal fun SettingsScreen(
                                 finishVoiceEnroll()
                                 break
                             }
-                            kotlinx.coroutines.delay(55)
+                            delay(55)
                         }
                     }
                 } catch (e: Exception) {
@@ -1242,11 +1312,12 @@ internal fun SettingsScreen(
                                         }
                                         if (vlProfileReady) {
                                             PillOutline(tr("Clear voice")) {
-                                                VoiceLockManager.clearProfile(context)
                                                 vlProfileReady = false
-                                                if (voiceIsolation) {
-                                                    voiceIsolation = false
-                                                    persist()
+                                                val disableIsolation = voiceIsolation
+                                                if (disableIsolation) voiceIsolation = false
+                                                launch {
+                                                    withContext(Dispatchers.IO) { VoiceLockManager.clearProfile(context) }
+                                                    if (disableIsolation) persist()
                                                 }
                                             }
                                         }
@@ -1335,13 +1406,13 @@ internal fun SettingsScreen(
                             rawCaptureOnly = true,
                         )
                         vlAppendRecording = true
-                        launch {
+                        uiScope.launch {
                             val startedAt = System.currentTimeMillis()
                             while (vlAppendRecording && enrollRecorder.isRecording) {
                                 val sec = (System.currentTimeMillis() - startedAt) / 1000f
                                 vlAppendSec = sec.coerceAtMost(3f)
                                 if (sec >= 3f) break
-                                kotlinx.coroutines.delay(55)
+                                delay(55)
                             }
                             if (!vlAppendRecording) return@launch
                             vlAppendRecording = false
@@ -1569,7 +1640,7 @@ internal fun SettingsScreen(
                             }
                             if (pcHost.isNotBlank() && PcLink.normalizeCode(pcCode).isNotEmpty()) {
                                 PillOutline(tr("Save profile")) {
-                                    val active = PcLink.activeProfile(snapshot())
+                                    val active = activePcProfile
                                     profileNameDraft = if (active != null && active.host.equals(pcHost.trim(), ignoreCase = true)) {
                                         active.name
                                     } else {
@@ -1585,11 +1656,11 @@ internal fun SettingsScreen(
                         KeyField(pcHost, "100.x.y.z:${PcLink.DEFAULT_PORT}") {
                             pcHost = it
                             pcTestStatus = ""
-                            val active = PcLink.activeProfile(snapshot())
+                            val active = activePcProfile
                             if (active != null && !active.host.equals(it.trim(), ignoreCase = true)) {
                                 pcActiveProfile = ""
                             }
-                            persist()
+                            persistDebounced()
                         }
                         Spacer(Modifier.height(12.dp))
                         Label(tr("Pairing code"))
@@ -1597,8 +1668,7 @@ internal fun SettingsScreen(
                         KeyField(pcCode, "ABCDE-FGHJK", secret = true) {
                             pcCode = it
                             pcTestStatus = ""
-                            pcProfiles = PcLink.syncActiveProfileFields(snapshot()).pcProfiles
-                            persist()
+                            persistDebounced(syncPcProfile = true)
                         }
                         Spacer(Modifier.height(12.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1610,7 +1680,7 @@ internal fun SettingsScreen(
                                     pcTestStatus = tr("Enter the PC address and pairing code first.")
                                 } else {
                                     pcTestStatus = tr("Connecting…")
-                                    launch {
+                                    uiScope.launch {
                                         val sent = PcLink.send(pcHost, pcCode, "", pcType, pcEnter)
                                         pcTestStatus = tr(sent.error
                                             ?: when {
@@ -1665,7 +1735,7 @@ internal fun SettingsScreen(
                     }
                 }
             }
-            val savedPcProfiles = if (shown == SettingsPage.PC) PcLink.parseProfiles(pcProfiles) else emptyList()
+            val savedPcProfiles = if (shown == SettingsPage.PC) parsedPcProfiles else emptyList()
             if (shown == SettingsPage.PC && savedPcProfiles.isNotEmpty()) Section(tr("Saved PCs")) {
                 Card {
                     savedPcProfiles.forEachIndexed { idx, profile ->
@@ -1736,7 +1806,7 @@ internal fun SettingsScreen(
                         DictationHistory.setKeepHistory(context, it)
                         // "Nothing is saved to disk" has to include the audio, so turning
                         // history off takes the retained recordings with it.
-                        if (!it) launch { PendingAudio.purgeAll(context) }
+                        if (!it) launch { withContext(Dispatchers.IO) { PendingAudio.purgeAll(context) } }
                     }
                     if (keepHistory) {
                         Divider()
@@ -1753,7 +1823,8 @@ internal fun SettingsScreen(
                                 selected = audioKeepDays.toString(),
                                 onSelect = { d ->
                                     audioKeepDays = d.toInt()
-                                    launch { PendingAudio.setKeepDays(context, audioKeepDays) }
+                                    val days = audioKeepDays
+                                    launch { withContext(Dispatchers.IO) { PendingAudio.setKeepDays(context, days) } }
                                 },
                             )
                         }
@@ -1783,7 +1854,7 @@ internal fun SettingsScreen(
                         Divider()
                     }
                     NavRow(tr("Copy debug log"), tr("This app's recent log, for reporting a problem")) {
-                        launch {
+                        uiScope.launch {
                             val log = withContext(Dispatchers.IO) { DebugLog.recent() }
                             (context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
                                 .setPrimaryClip(android.content.ClipData.newPlainText("soksak log", log))
@@ -1818,9 +1889,9 @@ internal fun SettingsScreen(
                             // Newest first: an available build, then the last action's result,
                             // then the check result, then just what's installed.
                             val statusText = latestBuild?.takeIf { updateProgress == null && installResult == null }
-                                ?.let { trf("Build %s is available (installed: %s).", it.run, prettyVersion(appVersion(context))) }
+                                ?.let { trf("Build %s is available (installed: %s).", it.run, prettyInstalledVersion) }
                                 ?: installResult
-                                ?: updateStatus.ifBlank { trf("Installed: %s", prettyVersion(appVersion(context))) }
+                                ?: updateStatus.ifBlank { trf("Installed: %s", prettyInstalledVersion) }
                             Text(statusText,
                                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f))
@@ -1855,8 +1926,10 @@ internal fun SettingsScreen(
                         val sub = if (baseRun > 0) trf("Base APK: build %s · Tap to revert to base APK", baseRun)
                         else tr("Tap to revert to base APK")
                         NavRow(trf("Code patch active (build %s)", activePatch), sub) {
-                            com.voicerewriter.patch.CodePatchRuntime.clearPatch(context)
-                            com.voicerewriter.patch.CodePatchRuntime.restartApp(context)
+                            launch {
+                                withContext(Dispatchers.IO) { com.voicerewriter.patch.CodePatchRuntime.clearPatch(context) }
+                                com.voicerewriter.patch.CodePatchRuntime.restartApp(context)
+                            }
                         }
                     } else if (rolledBack > 0) {
                         Divider()
@@ -1905,16 +1978,13 @@ internal fun SettingsScreen(
                         context.startActivity(Intent(context, LicensesActivity::class.java))
                     }
                     Divider()
-                    // remember: this is a binder call into PackageManager, and the version can't
-                    // change while the screen is up.
-                    val version = remember { appVersion(context) }
                     // Label never wraps ("Versio/n"); the value takes what's left and ellipsizes.
                     Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(tr("Version"), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1, softWrap = false)
                         Spacer(Modifier.width(16.dp))
                         Text(
-                            prettyVersion(version), style = MonoEyebrow, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            prettyInstalledVersion, style = MonoEyebrow, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             textAlign = TextAlign.End, modifier = Modifier.weight(1f),
                         )
@@ -2330,9 +2400,11 @@ private fun launchOrNotify(context: Context, intent: Intent, fallback: String) {
     }
 }
 
+private val DEV_VERSION_RE = Regex("""^(.+)-dev\.(\d+)$""")
+
 /** "1.6.0-dev.15" -> "1.6.0 · build 15"; anything else unchanged. */
 private fun prettyVersion(raw: String): String =
-    Regex("""^(.+)-dev\.(\d+)$""").find(raw)?.let { "${it.groupValues[1]} · build ${it.groupValues[2]}" } ?: raw
+    DEV_VERSION_RE.find(raw)?.let { "${it.groupValues[1]} · build ${it.groupValues[2]}" } ?: raw
 
 private fun appVersion(context: Context): String = try {
     val raw = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"

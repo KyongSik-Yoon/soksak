@@ -1,5 +1,6 @@
 package com.voicerewriter.textproc
 
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
@@ -17,10 +18,168 @@ object VocabCorrector {
     private const val FUZZY_THRESHOLD = 0.84
     private const val MIN_FUZZY_LEN = 4
     private const val MIN_HANGUL_FUZZY_LEN = 3
+    private const val MAX_INDEX_CACHE = 4
 
-    private data class Target(val replacement: String, val tokens: List<String>, val fuzzy: Boolean)
-    private data class Tok(val norm: String, val start: Int, val end: Int)
-    private data class Hit(val start: Int, val end: Int, val replacement: String, val score: Double, val span: Int)
+    /** 단어장 엔트리에서 사전 컴파일된 타깃(토큰·자모·Soundex 사전 계산 포함). */
+    private class CompiledTarget(
+        val order: Int,
+        val replacement: String,
+        val replacementStartsUpper: Boolean,
+        val tokens: Array<String>,
+        val tokenAllHangul: BooleanArray,
+        val tokenHasLatin: BooleanArray,
+        val tokenJamo: Array<String?>,
+        val tokenSoundex: Array<String?>,
+        val fuzzy: Boolean,
+        val lastHasHangul: Boolean,
+        val lastAllHangul: Boolean,
+        val lastJamo: String?,
+    )
+
+    /** 단어장 스냅샷별 컴파일 인덱스(비근사 타깃은 O(1) HashMap으로 즉시 조회). */
+    private class CompiledIndex(
+        val exactSingle: HashMap<String, MutableList<CompiledTarget>>,
+        val exactMultiByFirst: HashMap<String, MutableList<CompiledTarget>>,
+        val exactHangulParticle: HashMap<String, MutableList<CompiledTarget>>,
+        val fuzzyTargets: List<CompiledTarget>,
+    )
+
+    private class Tok(
+        val norm: String,
+        val start: Int,
+        val end: Int,
+        val hasHangul: Boolean,
+        val allHangul: Boolean,
+        val hasLatin: Boolean,
+        val isCommonWord: Boolean,
+        val isHindiFunction: Boolean,
+    ) {
+        private var jamoComputed = false
+        private var cachedJamo: String? = null
+        private var soundexComputed = false
+        private var cachedSoundex: String? = null
+
+        fun jamo(): String {
+            if (!jamoComputed) {
+                cachedJamo = decomposeHangulJamo(norm)
+                jamoComputed = true
+            }
+            return cachedJamo!!
+        }
+
+        fun soundexCode(): String {
+            if (!soundexComputed) {
+                cachedSoundex = soundex(norm)
+                soundexComputed = true
+            }
+            return cachedSoundex!!
+        }
+    }
+
+    private data class Hit(
+        val start: Int,
+        val end: Int,
+        val replacement: String,
+        val score: Double,
+        val span: Int,
+        val order: Int,
+        val tokStart: Int,
+    )
+
+    private val indexCacheLock = Any()
+    private val indexCache = object : LinkedHashMap<List<VocabEntry>, CompiledIndex>(MAX_INDEX_CACHE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<List<VocabEntry>, CompiledIndex>?): Boolean =
+            size > MAX_INDEX_CACHE
+    }
+
+    private fun compiledIndex(vocab: List<VocabEntry>): CompiledIndex {
+        synchronized(indexCacheLock) {
+            indexCache[vocab]?.let { return it }
+        }
+        val built = buildIndex(vocab)
+        synchronized(indexCacheLock) {
+            indexCache[vocab.toList()] = built
+        }
+        return built
+    }
+
+    private fun buildIndex(vocab: List<VocabEntry>): CompiledIndex {
+        data class RawTarget(val replacement: String, val tokens: List<String>, val fuzzy: Boolean)
+
+        val rawTargets = ArrayList<RawTarget>(vocab.size * 2)
+        for (e in vocab) {
+            // Snippets expand to their text; names correct to the canonical spelling.
+            val replacement = if (e.isSnippet) e.expansion!!.trim() else e.canonical.trim()
+            if (replacement.isEmpty()) continue
+            // Fuzzy matching only applies to entries that carry an explicit mis-hearing
+            // alias (typed by the user, or recorded by learn-from-edits). A bare canonical
+            // with no alias — every contact import — matches EXACTLY only, so the 600+
+            // noisy contacts can't phonetically grab ordinary words (Check→Chachi,
+            // Gate→Gita, mishearing→Masi). Contacts still bias Whisper via biasPrompt().
+            val fuzzy = !e.isSnippet && e.aliases.isNotEmpty()
+            for (phrase in e.matchPhrases()) {
+                // 입력과 동일한 토크나이저로 타깃을 분해해 기호 결합·한영 혼합 별칭을 일관되게 매칭한다.
+                val ptoks = tokenize(phrase).map { it.norm }
+                if (ptoks.isNotEmpty()) rawTargets.add(RawTarget(replacement, ptoks, fuzzy = fuzzy))
+            }
+        }
+        rawTargets.sortByDescending { it.tokens.size }
+
+        val exactSingle = HashMap<String, MutableList<CompiledTarget>>()
+        val exactMultiByFirst = HashMap<String, MutableList<CompiledTarget>>()
+        val exactHangulParticle = HashMap<String, MutableList<CompiledTarget>>()
+        val fuzzyTargets = ArrayList<CompiledTarget>()
+
+        for ((order, raw) in rawTargets.withIndex()) {
+            val n = raw.tokens.size
+            val arr = raw.tokens.toTypedArray()
+            val allHangul = BooleanArray(n)
+            val hasLatin = BooleanArray(n)
+            val jamo = arrayOfNulls<String>(n)
+            val sdx = arrayOfNulls<String>(n)
+            for (k in 0 until n) {
+                val tok = arr[k]
+                val ah = tok.all(::isHangul)
+                allHangul[k] = ah
+                val hl = !ah && tok.any { it in 'a'..'z' }
+                hasLatin[k] = hl
+                if (raw.fuzzy) {
+                    if (ah && tok.length >= MIN_HANGUL_FUZZY_LEN) jamo[k] = decomposeHangulJamo(tok)
+                    if (hl && tok.length >= MIN_FUZZY_LEN) sdx[k] = soundex(tok)
+                }
+            }
+            val lastTok = arr[n - 1]
+            val lastAllH = allHangul[n - 1]
+            val lastHasH = lastAllH || lastTok.any(::isHangul)
+            val compiled = CompiledTarget(
+                order = order,
+                replacement = raw.replacement,
+                replacementStartsUpper = raw.replacement[0].isUpperCase(),
+                tokens = arr,
+                tokenAllHangul = allHangul,
+                tokenHasLatin = hasLatin,
+                tokenJamo = jamo,
+                tokenSoundex = sdx,
+                fuzzy = raw.fuzzy,
+                lastHasHangul = lastHasH,
+                lastAllHangul = lastAllH,
+                lastJamo = jamo[n - 1],
+            )
+            if (raw.fuzzy) {
+                fuzzyTargets.add(compiled)
+            } else {
+                if (n == 1) {
+                    exactSingle.getOrPut(arr[0]) { ArrayList(2) }.add(compiled)
+                } else {
+                    exactMultiByFirst.getOrPut(arr[0]) { ArrayList(2) }.add(compiled)
+                }
+                if (lastHasH) {
+                    exactHangulParticle.getOrPut(lastTok) { ArrayList(2) }.add(compiled)
+                }
+            }
+        }
+        return CompiledIndex(exactSingle, exactMultiByFirst, exactHangulParticle, fuzzyTargets)
+    }
 
     /**
      * A compact glossary string to bias Whisper's decoding (initial_prompt). Only
@@ -87,54 +246,107 @@ object VocabCorrector {
         val toks = tokenize(text)
         if (toks.isEmpty()) return text
 
-        // Build match targets, longest phrase first so "row hit" beats "hit".
-        val targets = ArrayList<Target>()
-        for (e in vocab) {
-            // Snippets expand to their text; names correct to the canonical spelling.
-            val replacement = if (e.isSnippet) e.expansion!!.trim() else e.canonical.trim()
-            if (replacement.isEmpty()) continue
-            // Fuzzy matching only applies to entries that carry an explicit mis-hearing
-            // alias (typed by the user, or recorded by learn-from-edits). A bare canonical
-            // with no alias — every contact import — matches EXACTLY only, so the 600+
-            // noisy contacts can't phonetically grab ordinary words (Check→Chachi,
-            // Gate→Gita, mishearing→Masi). Contacts still bias Whisper via biasPrompt().
-            val fuzzy = !e.isSnippet && e.aliases.isNotEmpty()
-            for (phrase in e.matchPhrases()) {
-                // 입력과 동일한 토크나이저로 타깃을 분해해 기호 결합·한영 혼합 별칭을 일관되게 매칭한다.
-                val ptoks = tokenize(phrase).map { it.norm }
-                if (ptoks.isNotEmpty()) targets.add(Target(replacement, ptoks, fuzzy = fuzzy))
+        val index = compiledIndex(vocab)
+        val hits = ArrayList<Hit>()
+
+        // 1) 비근사 타깃(연락처·스니펫·별칭 없는 용어)은 O(1) 해시 조회로 처리한다.
+        val hasExactParticles = index.exactHangulParticle.isNotEmpty()
+        for (i in toks.indices) {
+            val tok = toks[i]
+            if (!tok.isCommonWord) {
+                index.exactSingle[tok.norm]?.let { list ->
+                    for (t in list) {
+                        if (guardRomanizedHindi && (tok.isHindiFunction || !t.replacementStartsUpper)) continue
+                        hits.add(Hit(tok.start, tok.end, t.replacement, 1.0, 1, t.order, i))
+                    }
+                }
+            }
+            index.exactMultiByFirst[tok.norm]?.let { list ->
+                for (t in list) {
+                    val span = t.tokens.size
+                    if (i + span > toks.size) continue
+                    var allMatch = true
+                    for (k in 1 until span) {
+                        if (toks[i + k].norm != t.tokens[k]) {
+                            allMatch = false
+                            break
+                        }
+                    }
+                    if (allMatch) {
+                        hits.add(Hit(tok.start, toks[i + span - 1].end, t.replacement, 1.0, span, t.order, i))
+                    }
+                }
+            }
+            if (hasExactParticles && tok.hasHangul) {
+                val lastNorm = tok.norm
+                fun matchExactParticleStem(stem: String) {
+                    val list = index.exactHangulParticle[stem] ?: return
+                    for (t in list) {
+                        val span = t.tokens.size
+                        val startIdx = i - (span - 1)
+                        if (startIdx < 0) continue
+                        if (guardRomanizedHindi && span == 1 && (toks[startIdx].isHindiFunction || !t.replacementStartsUpper)) {
+                            continue
+                        }
+                        var prefixMatch = true
+                        for (k in 0 until span - 1) {
+                            if (toks[startIdx + k].norm != t.tokens[k]) {
+                                prefixMatch = false
+                                break
+                            }
+                        }
+                        if (prefixMatch) {
+                            hits.add(Hit(toks[startIdx].start, tok.start + stem.length, t.replacement, 1.0, span, t.order, startIdx))
+                        }
+                    }
+                }
+                for (p in KOREAN_PARTICLES) {
+                    if (lastNorm.length > p.length && lastNorm.endsWith(p)) {
+                        matchExactParticleStem(lastNorm.substring(0, lastNorm.length - p.length))
+                    }
+                }
+                for (idx in 1 until lastNorm.length) {
+                    if (lastNorm[idx] in KOREAN_HADA_STARTS) {
+                        val rest = lastNorm.substring(idx)
+                        if (rest !in KOREAN_PARTICLES) {
+                            matchExactParticleStem(lastNorm.substring(0, idx))
+                        }
+                    }
+                }
             }
         }
-        targets.sortByDescending { it.tokens.size }
 
-        val hits = ArrayList<Hit>()
-        for (t in targets) {
+        // 2) 명시적 별칭이 있는 근사 타깃만 윈도우 스캔(리스트 할당 없이 직접 인덱스 비교).
+        for (t in index.fuzzyTargets) {
             val span = t.tokens.size
+            if (span > toks.size) continue
+            if (guardRomanizedHindi && span == 1 && !t.replacementStartsUpper) continue
             var i = 0
-            while (i + span <= toks.size) {
-                val window = toks.subList(i, i + span)
-                // A romanized Hindi function word is never a vocab term, however it scores;
-                // and a lone token may only ever be corrected into a proper noun.
-                if (guardRomanizedHindi && span == 1 &&
-                    (window.first().norm in HINDI_FUNCTION_WORDS || !t.replacement.first().isUpperCase())
-                ) {
+            val limit = toks.size - span
+            while (i <= limit) {
+                if (guardRomanizedHindi && span == 1 && toks[i].isHindiFunction) {
                     i++; continue
                 }
                 // Korean particle first: a long alias plus a one-syllable particle is close
                 // enough to pass the fuzzy test, which would swallow the particle with it.
-                val particle = particleHit(window, t)
+                val particle = particleHit(toks, i, span, t)
                 if (particle != null) { hits.add(particle); i++; continue }
-                val score = matchScore(window.map { it.norm }, t.tokens, allowFuzzy = t.fuzzy)
-                // Snippets and contacts fire on an exact match only; deliberate names fuzzy.
-                val ok = if (t.fuzzy) score >= FUZZY_THRESHOLD else score >= 0.999
-                if (ok) hits.add(Hit(window.first().start, window.last().end, t.replacement, score, span))
+                val score = matchScore(toks, i, span, t)
+                if (score >= FUZZY_THRESHOLD) {
+                    hits.add(Hit(toks[i].start, toks[i + span - 1].end, t.replacement, score, span, t.order, i))
+                }
                 i++
             }
         }
         if (hits.isEmpty()) return text
 
-        // Greedy: prefer higher score, then longer span; apply non-overlapping.
-        hits.sortWith(compareByDescending<Hit> { it.score }.thenByDescending { it.span })
+        // Greedy: prefer higher score, then longer span; preserve target/position tie-break order.
+        hits.sortWith(
+            compareByDescending<Hit> { it.score }
+                .thenByDescending { it.span }
+                .thenBy { it.order }
+                .thenBy { it.tokStart },
+        )
         val taken = ArrayList<Hit>()
         for (h in hits) {
             if (taken.none { it.start < h.end && h.start < it.end }) taken.add(h)
@@ -148,41 +360,63 @@ object VocabCorrector {
 
     // ---- matching ----
 
-    /** 0..1 similarity of an input window to a target phrase (token-wise). */
-    private fun matchScore(window: List<String>, phrase: List<String>, allowFuzzy: Boolean): Double {
-        if (window.size != phrase.size) return 0.0
+    /** 0..1 similarity of an input window to a target phrase (token-wise, 리스트 할당 없음). */
+    private fun matchScore(toks: List<Tok>, offset: Int, span: Int, t: CompiledTarget): Double {
         // A single token that's a common English word is never a vocab match — even
         // exactly — so a contact named "Will"/"Mark" can't corrupt "i will mark it".
         // Multi-word phrases (deliberate snippets/aliases) are exempt.
-        if (window.size == 1 && window[0] in COMMON_WORDS) return 0.0
-        if (window == phrase) return 1.0 // exact alias/canonical
-        if (!allowFuzzy) return 0.0
+        if (span == 1 && toks[offset].isCommonWord) return 0.0
+        var allExact = true
+        for (k in 0 until span) {
+            if (toks[offset + k].norm != t.tokens[k]) {
+                allExact = false
+                break
+            }
+        }
+        if (allExact) return 1.0 // exact alias/canonical
+        if (!t.fuzzy) return 0.0
         var sum = 0.0
-        for (k in window.indices) {
-            val a = window[k]; val b = phrase[k]
-            if (a == b) { sum += 1.0; continue }
-            val s = tokenFuzzyScore(a, b)
+        for (k in 0 until span) {
+            val a = toks[offset + k]
+            val b = t.tokens[k]
+            if (a.norm == b) { sum += 1.0; continue }
+            val s = tokenFuzzyScore(a, t, k)
             if (s < FUZZY_THRESHOLD) return 0.0
             sum += s
         }
-        return sum / window.size
+        return sum / span
     }
 
     /** 단일 토큰 간 근사 유사도(0..1). 한글은 자모(NFD) 분해 거리, 영문은 편집 거리 + Soundex를 사용한다. */
-    private fun tokenFuzzyScore(a: String, b: String): Double {
-        if (a.all(::isHangul) && b.all(::isHangul)) {
+    private fun tokenFuzzyScore(a: Tok, t: CompiledTarget, k: Int): Double {
+        val b = t.tokens[k]
+        if (a.allHangul && t.tokenAllHangul[k]) {
             // 짧은 1~2음절 한글 오치환 방지 가드 유지
-            if (a.length < MIN_HANGUL_FUZZY_LEN || b.length < MIN_HANGUL_FUZZY_LEN) return 0.0
-            return hangulJamoSimilarity(a, b)
+            if (a.norm.length < MIN_HANGUL_FUZZY_LEN || b.length < MIN_HANGUL_FUZZY_LEN) return 0.0
+            val jb = t.tokenJamo[k] ?: return 0.0
+            return hangulJamoSimilarityPrecomputed(a.jamo(), jb)
         }
         // Guard: don't fuzzy-correct common words or short tokens.
-        if (a in COMMON_WORDS || a.length < MIN_FUZZY_LEN || b.length < MIN_FUZZY_LEN) return 0.0
-        val dist = levenshtein(a, b)
-        val editSim = 1.0 - dist.toDouble() / max(a.length, b.length)
+        if (a.isCommonWord || a.norm.length < MIN_FUZZY_LEN || b.length < MIN_FUZZY_LEN) return 0.0
+        val maxLen = max(a.norm.length, b.length)
+        val lenDiff = abs(a.norm.length - b.length)
         // Soundex only reads Latin letters; for Hangul both sides code to "0000" and the
         // bonus would make any two same-length Korean words look alike.
-        val latin = a.any { it in 'a'..'z' } && b.any { it in 'a'..'z' }
-        return if (latin && soundex(a) == soundex(b)) 0.7 + 0.3 * editSim else editSim
+        val soundexMatch = a.hasLatin && t.tokenHasLatin[k] && a.soundexCode() == t.tokenSoundex[k]
+        // 길이 차만으로 임계값(0.84)에 도달할 수 없는 쌍은 Levenshtein 계산 전에 조기 차단한다.
+        val maxAllowedDiff = if (soundexMatch) maxLen * 0.54 else maxLen * (1.0 - FUZZY_THRESHOLD) + 1e-9
+        if (lenDiff > maxAllowedDiff) return 0.0
+        val dist = levenshtein(a.norm, b)
+        val editSim = 1.0 - dist.toDouble() / maxLen
+        return if (soundexMatch) 0.7 + 0.3 * editSim else editSim
+    }
+
+    /** 사전 분해된 자모 시퀀스 간 유사도(길이 차 조기 차단 포함). */
+    private fun hangulJamoSimilarityPrecomputed(ja: String, jb: String): Double {
+        val maxLen = max(ja.length, jb.length)
+        if (maxLen == 0) return 1.0
+        if (abs(ja.length - jb.length) > maxLen * (1.0 - FUZZY_THRESHOLD) + 1e-9) return 0.0
+        return 1.0 - levenshtein(ja, jb).toDouble() / maxLen
     }
 
     /**
@@ -201,7 +435,18 @@ object VocabCorrector {
                 isHangul(c) -> {
                     val start = i
                     while (i < n && isHangul(text[i])) i++
-                    out.add(Tok(text.substring(start, i), start, i))
+                    out.add(
+                        Tok(
+                            norm = text.substring(start, i),
+                            start = start,
+                            end = i,
+                            hasHangul = true,
+                            allHangul = true,
+                            hasLatin = false,
+                            isCommonWord = false,
+                            isHindiFunction = false,
+                        ),
+                    )
                 }
                 isNonHangulWordChar(c) -> {
                     val start = i
@@ -217,7 +462,19 @@ object VocabCorrector {
                             break
                         }
                     }
-                    out.add(Tok(text.substring(start, i).lowercase(), start, i))
+                    val norm = text.substring(start, i).lowercase()
+                    out.add(
+                        Tok(
+                            norm = norm,
+                            start = start,
+                            end = i,
+                            hasHangul = false,
+                            allHangul = false,
+                            hasLatin = norm.any { it in 'a'..'z' },
+                            isCommonWord = norm in COMMON_WORDS,
+                            isHindiFunction = norm in HINDI_FUNCTION_WORDS,
+                        ),
+                    )
                 }
                 else -> i++
             }
@@ -343,27 +600,29 @@ object VocabCorrector {
      * and replace only the alias part: "워크트리를" -> "worktree를", "커밋해줘" -> "commit해줘".
      * Exact only (no fuzzy), and only for Hangul aliases, so English text is unaffected.
      */
-    private fun particleHit(window: List<Tok>, t: Target): Hit? {
-        val lastAlias = t.tokens.last()
-        if (lastAlias.none(::isHangul)) return null
-        for (k in 0 until window.size - 1) if (window[k].norm != t.tokens[k]) return null
-        val last = window.last()
-        if (last.norm.startsWith(lastAlias) && last.norm.length > lastAlias.length) {
+    private fun particleHit(toks: List<Tok>, offset: Int, span: Int, t: CompiledTarget): Hit? {
+        if (!t.lastHasHangul) return null
+        val last = toks[offset + span - 1]
+        if (!last.hasHangul) return null
+        val lastAlias = t.tokens[span - 1]
+        for (k in 0 until span - 1) if (toks[offset + k].norm != t.tokens[k]) return null
+        if (last.norm.length > lastAlias.length && last.norm.startsWith(lastAlias)) {
             val rest = last.norm.substring(lastAlias.length)
-            if (rest in KOREAN_PARTICLES || rest.first() in KOREAN_HADA_STARTS) {
-                return Hit(window.first().start, last.start + lastAlias.length, t.replacement, 1.0, window.size)
+            if (rest in KOREAN_PARTICLES || rest[0] in KOREAN_HADA_STARTS) {
+                return Hit(toks[offset].start, last.start + lastAlias.length, t.replacement, 1.0, span, t.order, offset)
             }
         }
         // 명시적 별칭이 있는 한글 타깃에 조사가 붙은 발음 오인식("실레로가" -> "Silero가")도 자모 근사로 교정한다.
-        if (!t.fuzzy || !lastAlias.all(::isHangul) || !last.norm.all(::isHangul)) return null
-        if (lastAlias.length < MIN_HANGUL_FUZZY_LEN) return null
+        if (!t.fuzzy || !t.lastAllHangul || !last.allHangul) return null
+        val targetJamo = t.lastJamo ?: return null
         for (p in KOREAN_PARTICLES_BY_LEN) {
             if (last.norm.length <= p.length || !last.norm.endsWith(p)) continue
-            val stem = last.norm.substring(0, last.norm.length - p.length)
-            if (stem.length < MIN_HANGUL_FUZZY_LEN) continue
-            val score = hangulJamoSimilarity(stem, lastAlias)
+            val stemLen = last.norm.length - p.length
+            if (stemLen < MIN_HANGUL_FUZZY_LEN) continue
+            val stem = last.norm.substring(0, stemLen)
+            val score = hangulJamoSimilarityPrecomputed(decomposeHangulJamo(stem), targetJamo)
             if (score >= FUZZY_THRESHOLD) {
-                return Hit(window.first().start, last.start + stem.length, t.replacement, score, window.size)
+                return Hit(toks[offset].start, last.start + stemLen, t.replacement, score, span, t.order, offset)
             }
         }
         return null

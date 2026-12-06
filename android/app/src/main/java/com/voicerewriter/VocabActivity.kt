@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -171,10 +172,14 @@ class VocabActivity : ComponentActivity() {
         }
 
         val query = searchQuery.trim().lowercase()
-        val filtered = if (query.isEmpty()) entries.toList() else entries.filter { e ->
-            e.canonical.lowercase().contains(query) ||
-                e.aliases.any { it.lowercase().contains(query) } ||
-                (e.expansion?.lowercase()?.contains(query) == true)
+        val filtered by remember(entries, query) {
+            derivedStateOf {
+                if (query.isEmpty()) entries.toList() else entries.filter { e ->
+                    e.canonical.lowercase().contains(query) ||
+                        e.aliases.any { it.lowercase().contains(query) } ||
+                        (e.expansion?.lowercase()?.contains(query) == true)
+                }
+            }
         }
 
         Column(modifier = Modifier.fillMaxSize().systemBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

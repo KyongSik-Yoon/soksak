@@ -154,7 +154,10 @@ object PendingAudio {
         val id = "${System.currentTimeMillis()}-${System.nanoTime() and 0xffff}"
         val wav = wavFile(c, id)
         val tmp = File(dir(c), "$id.wav.part")
-        return runCatching {
+        // WAV/메타 기록 시작 전 inFlight에 먼저 등록해 동시 sweepOrphans()와의 레이스를 차단한다.
+        inFlight.add(id)
+        var committed = false
+        return try {
             WavIo.write(tmp, samples)
             if (!tmp.renameTo(wav)) {
                 tmp.delete()
@@ -173,14 +176,17 @@ object PendingAudio {
                 voiceIsolation = voiceIsolation,
             )
             writeMetaAtomically(metaFile(c, id), rec.toJson().toString())
-            inFlight.add(id)
+            committed = true
             rec
-        }.onFailure {
+        } catch (_: Throwable) {
             // 메타데이터 기록 실패 등으로 중단되면 고아 WAV/임시 파일을 남기지 않는다.
             runCatching { tmp.delete() }
             runCatching { wav.delete() }
             runCatching { File(dir(c), "$id.json.tmp").delete() }
-        }.getOrNull()
+            null
+        } finally {
+            if (!committed) inFlight.remove(id)
+        }
     }
 
     /** 메타데이터 세부 항목 없이 샘플과 사유·모드만으로 간편 저장하고 ID를 반환한다. */

@@ -123,4 +123,27 @@ class KoreanVocabTest {
         val chatPrompt = VocabCorrector.biasPrompt(entries, maxChars = 25, packageName = "com.kakao.talk")
         assertEquals("Glossary: 김철수, 이영희.", chatPrompt)
     }
+
+    @Test
+    fun compiledIndexCacheReusesAndUpdatesOnVocabChange() {
+        val v1 = listOf(
+            VocabEntry("Kubernetes", aliases = listOf("쿠버네티스")),
+            VocabEntry("ClickHouse", source = "contact"),
+            VocabEntry("my email", expansion = "sam@example.com"),
+        )
+        assertEquals("Kubernetes에서 ClickHouse 쓰고 sam@example.com 보내", VocabCorrector.correct("쿠버네티스에서 clickhouse 쓰고 my email 보내", v1))
+        // 동일 단어장으로 재호출 시 캐시된 인덱스로 동일한 결과를 낸다.
+        assertEquals("Kubernetes한테 물어봐", VocabCorrector.correct("쿠버네티스한테 물어봐", v1))
+
+        // 단어장이 바뀌면 즉시 새 인덱스로 교정한다.
+        val v2 = v1 + VocabEntry("Soksak", aliases = listOf("속삭"))
+        assertEquals("Soksak으로 테스트해", VocabCorrector.correct("속삭으로 테스트해", v2))
+
+        // guardRomanizedHindi 가드가 단일 비고유명사·힌디 기능어를 계속 보호한다.
+        val hindiVocab = listOf(
+            VocabEntry("mean", aliases = listOf("mani")),
+            VocabEntry("Srushti", aliases = listOf("srshti")),
+        )
+        assertEquals("mani Srushti", VocabCorrector.correct("mani srshti", hindiVocab, guardRomanizedHindi = true))
+    }
 }

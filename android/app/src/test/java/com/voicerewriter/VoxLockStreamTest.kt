@@ -158,4 +158,72 @@ class VoxLockStreamTest {
             assertTrue("$name 은(는) MODEL_FILE_NAMES 에 포함되어야 함", name in VoiceLockManager.MODEL_FILE_NAMES)
         }
     }
+
+    @Test fun `stream partial push overload matches full slice push`() {
+        val total = 6_400
+        val input = FloatArray(total) { i ->
+            (0.35 * sin(2.0 * PI * 410.0 * i / VoxLockEngine.SR)).toFloat()
+        }
+        fun runner() = VoxLockEngine.chunkRunner { seg, kFrames, _, _, outFrames ->
+            for (j in 0 until kFrames) {
+                val baseSeg = j * VoxLockEngine.HOP
+                val baseOut = j * VoxLockEngine.NFFT
+                for (i in 0 until VoxLockEngine.NFFT) {
+                    outFrames[baseOut + i] = seg[baseSeg + i] * (VoxLockEngine.WIN2[i] / VoxLockEngine.GAIN)
+                }
+            }
+        }
+        val stream = VoxLockEngine.Stream(runner())
+        val scratch = FloatArray(512)
+        val out = ArrayList<Float>(total)
+        val lens = intArrayOf(123, 512, 300, 512, 77)
+        var off = 0
+        var step = 0
+        while (off < total) {
+            val take = minOf(lens[step % lens.size], total - off)
+            step++
+            input.copyInto(scratch, 0, off, off + take)
+            for (v in stream.pushSlice(scratch, take)) out.add(v)
+            off += take
+        }
+        for (v in stream.flush()) out.add(v)
+
+        assertEquals(total, out.size)
+        var maxErr = 0f
+        for (i in 16 until total - 16) {
+            maxErr = max(maxErr, abs(input[i] - out[i]))
+        }
+        assertTrue("부분 길이 push 재사용 버퍼 복원 오차가 1e-4 이하여야 함: maxErr=$maxErr", maxErr < 1e-4f)
+    }
+
+    @Test fun `VoiceTensors bulk readFrom and writeTo preserve BIG_ENDIAN format exactly`() {
+        val en = FloatArray(257 * 376) { ((it % 997) - 498) * 0.001f }
+        val k = FloatArray(32 * 2 * 64 * 298) { ((it % 313) - 156) * 0.002f }
+        val v = FloatArray(32 * 2 * 64 * 298) { ((it % 211) - 105) * -0.003f }
+        val orig = VoxLockEngine.VoiceTensors(en, k, v)
+
+        val tmp = java.io.File.createTempFile("voxlock_voice_test", ".bin")
+        try {
+            orig.writeTo(tmp)
+
+            // 기존 DataInputStream BIG_ENDIAN 포맷 헤더·앞부분 샘플 호환성 검증
+            java.io.DataInputStream(tmp.inputStream().buffered()).use { dis ->
+                assertEquals(0x564C5632, dis.readInt())
+                assertEquals(en.size, dis.readInt())
+                assertEquals(k.size, dis.readInt())
+                assertEquals(v.size, dis.readInt())
+                for (i in 0 until 32) {
+                    assertEquals(en[i], java.lang.Float.intBitsToFloat(dis.readInt()), 0f)
+                }
+            }
+
+            val loaded = VoxLockEngine.VoiceTensors.readFrom(tmp)
+            assertTrue("readFrom은 유효한 VoiceTensors를 반환해야 함", loaded != null)
+            assertTrue("enrollN 일치", orig.enrollN.contentEquals(loaded!!.enrollN))
+            assertTrue("k 일치", orig.k.contentEquals(loaded.k))
+            assertTrue("v 일치", orig.v.contentEquals(loaded.v))
+        } finally {
+            tmp.delete()
+        }
+    }
 }

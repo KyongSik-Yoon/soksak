@@ -66,10 +66,13 @@ object AppUpdater {
         val canApplyCodePatch: Boolean get() = patch != null && compatiblePatch != null
     }
 
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
+    // 공용 OkHttp 커넥션 풀·디스패처 스레드풀을 공유한다.
+    private val http: OkHttpClient by lazy {
+        HttpClients.shared.newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
 
     /** The message for a failed API call. */
     internal fun failure(code: Int, what: String): String = when (code) {
@@ -101,7 +104,9 @@ object AppUpdater {
         null
     }
 
-    private val noRedirect = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
+    private val noRedirect: OkHttpClient by lazy {
+        http.newBuilder().followRedirects(false).followSslRedirects(false).build()
+    }
 
     /**
      * A short-lived download URL for asset [name] of release [tag] — what the
@@ -283,13 +288,20 @@ object AppUpdater {
                 body.byteStream().use { input ->
                     val buf = ByteArray(1 shl 15)
                     var done = 0L
+                    var lastPct = -1
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
                         out.write(buf, 0, n)
                         done += n
                         if (done > MAX_PATCH_DEX_BYTES) throw IllegalStateException(tr("Code patch download too large."))
-                        if (total > 0) onProgress((done.toFloat() / total).coerceIn(0f, 0.95f))
+                        if (total > 0) {
+                            val pct = ((done * 100L) / total).toInt().coerceIn(0, 95)
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                onProgress(pct / 100f)
+                            }
+                        }
                     }
                 }
                 out.toByteArray()
@@ -366,12 +378,19 @@ object AppUpdater {
                     body.byteStream().use { input ->
                         val buf = ByteArray(1 shl 16)
                         var done = 0L
+                        var lastPct = -1
                         while (true) {
                             val n = input.read(buf)
                             if (n < 0) break
                             o.write(buf, 0, n)
                             done += n
-                            if (total > 0) onProgress((done.toFloat() / total).coerceIn(0f, 1f))
+                            if (total > 0) {
+                                val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    onProgress(pct / 100f)
+                                }
+                            }
                         }
                     }
                 }

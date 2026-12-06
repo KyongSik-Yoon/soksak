@@ -48,6 +48,8 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         /** After asking the page to scroll a send button into view, before tapping it. */
         private const val SHOW_SETTLE_MS = 400L
         private const val RESTORE_SETTLE_MS = 250L
+        /** pendingText 삽입 대기 중 콘텐츠 변경 폭주 시 attemptInsert() 병합 디바운스 간격. */
+        private const val CONTENT_INSERT_DEBOUNCE_MS = 60L
 
         /** "MM-dd HH:mm · why" for the last dictation that ended on the clipboard, or null. */
         fun lastFallback(context: Context): String? =
@@ -175,6 +177,39 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {}
     }
 
+    /** API 33 미만에서 AccessibilityWindowInfo 누수를 막기 위한 안전 recycle 헬퍼. */
+    @Suppress("DEPRECATION")
+    private fun recycleSafely(window: AccessibilityWindowInfo?) {
+        if (window == null) return
+        try {
+            window.recycle()
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * [enterHandler] 지연 큐에 캡처된 [AccessibilityNodeInfo] 참조 추적 테이블(객체 동일성 기준).
+     * 서비스가 [onDestroy]로 종료되며 큐가 취소되더라도 잔여 노드를 빠짐없이 회수한다.
+     */
+    private val delayedNodesLock = Any()
+    private val delayedNodes: MutableSet<AccessibilityNodeInfo> =
+        java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
+
+    private fun trackDelayedNode(node: AccessibilityNodeInfo) {
+        synchronized(delayedNodesLock) { delayedNodes.add(node) }
+    }
+
+    private fun releaseDelayedNode(node: AccessibilityNodeInfo) {
+        val removed = synchronized(delayedNodesLock) { delayedNodes.remove(node) }
+        if (removed) recycleSafely(node)
+    }
+
+    private fun releaseAllDelayedNodes() {
+        val snapshot = synchronized(delayedNodesLock) {
+            delayedNodes.toList().also { delayedNodes.clear() }
+        }
+        snapshot.forEach { recycleSafely(it) }
+    }
+
     private fun setLastEditable(next: AccessibilityNodeInfo?) {
         val prev = lastEditable
         if (prev === next) return
@@ -193,6 +228,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         Log.i(TAG, "service connected")
+        lockHandle?.stop()
         lockHandle = LockHandle(this).also { it.start() }
         // Now that focus detection is available, let the bubble switch to its
         // "only show on text fields" behavior (it starts always-visible without us).
@@ -209,6 +245,11 @@ class OpenWisprAccessibilityService : AccessibilityService() {
 
     /** Debounced re-check of whether a host text field is focused (drives the bubble). */
     private val fieldCheck = Runnable { evaluateFieldFocus() }
+    private var contentInsertScheduled = false
+    private val contentInsertRunnable = Runnable {
+        contentInsertScheduled = false
+        attemptInsert()
+    }
 
     /**
      * Tell the bubble whether the user can currently type somewhere. Skips our own
@@ -230,54 +271,96 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         val wins = try { windows } catch (_: Exception) { null }
         if (wins.isNullOrEmpty()) {
             val root = rootInActiveWindow ?: return
-            if (root.packageName == packageName) return
-            val f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            val editable = f != null && f.isEditable
-            recycleSafely(f)
-            Log.d(TAG, "fieldFocus(fallback) editable=$editable")
-            BubbleService.instance?.setFieldFocused(editable)
+            try {
+                if (root.packageName == packageName) return
+                val f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                val editable = f != null && f.isEditable
+                if (f !== root) recycleSafely(f)
+                if (!editable && pendingText == null) {
+                    val remembered = lastEditable
+                    if (remembered != null &&
+                        (remembered.windowId != root.windowId || !remembered.refresh() || !remembered.isVisibleToUser)
+                    ) {
+                        setLastEditable(null)
+                    }
+                }
+                Log.d(TAG, "fieldFocus(fallback) editable=$editable")
+                BubbleService.instance?.setFieldFocused(editable)
+            } finally {
+                recycleSafely(root)
+            }
             return
         }
         var editable = false
         var imeOpen = false
         var ourModalActive = false
-        for (w in wins) {
-            // Checked before w.root, which an IME window need not give us at all.
-            if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) { imeOpen = true; continue }
-            val root = w.root ?: continue
-            if (root.packageName == packageName) {
-                // Our recording/transform sheet (an activity) — don't flap the bubble.
-                // The bubble's own overlay window is harmless; only the modal counts.
-                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) ourModalActive = true
-                continue
-            }
-            val f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (f != null) {
-                if (f.isEditable) {
-                    editable = true
-                    setLastEditable(f) // 교체·초기화 시 이전 노드 recycle; see [lastEditable]
-                } else {
-                    // The user moved focus somewhere non-editable in a host app: whatever
-                    // field we remembered is no longer the target.
-                    setLastEditable(null)
-                    recycleSafely(f)
+        val visibleHostWindowIds = HashSet<Int>(wins.size)
+        try {
+            for (w in wins) {
+                // Checked before w.root, which an IME window need not give us at all.
+                if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) { imeOpen = true; continue }
+                val root = w.root ?: continue
+                try {
+                    if (root.packageName == packageName) {
+                        // Our recording/transform sheet (an activity) — don't flap the bubble.
+                        // The bubble's own overlay window is harmless; only the modal counts.
+                        if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) ourModalActive = true
+                        continue
+                    }
+                    visibleHostWindowIds.add(root.windowId)
+                    val f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    if (f != null) {
+                        if (f.isEditable) {
+                            editable = true
+                            @Suppress("DEPRECATION")
+                            setLastEditable(if (f === root) AccessibilityNodeInfo.obtain(f) else f)
+                        } else {
+                            // The user moved focus somewhere non-editable in a host app: whatever
+                            // field we remembered is no longer the target.
+                            setLastEditable(null)
+                            if (f !== root) recycleSafely(f)
+                        }
+                    }
+                } finally {
+                    recycleSafely(root)
                 }
+                if (editable) break
             }
-            if (editable) break
+        } finally {
+            wins.forEach { recycleSafely(it) }
         }
         if (ourModalActive) return // leave the bubble as-is while our sheet is up
+        // 홈 화면·잠금 화면·다른 앱/화면으로 떠난 경우 오래된 lastEditable 참조를 정리한다.
+        // 같은 창에 입력창이 그대로 남아 있는 경우(키보드만 닫힌 화면 입력창 모드)는 유지한다.
+        if (!editable && pendingText == null) {
+            val remembered = lastEditable
+            if (remembered != null) {
+                val stillOnScreen = remembered.windowId in visibleHostWindowIds &&
+                    remembered.refresh() && remembered.isEditable && remembered.isVisibleToUser
+                if (!stillOnScreen) setLastEditable(null)
+            }
+        }
         Log.d(TAG, "fieldFocus editable=$editable ime=$imeOpen host=$lastHostPackage")
         BubbleService.instance?.setFieldFocused(editable || imeOpen, imeOpen)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
+        val type = event.eventType
+        // 유휴 상태의 빈번한 CONTENT_CHANGED 폭주 시 불필요한 Binder IPC(windows/findFocus)를 차단한다.
+        // 포커스·키보드·앱 전환(VIEW_FOCUSED/SELECTION/WINDOW_STATE/WINDOWS_CHANGED)은 항상 처리한다.
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            val bubble = BubbleService.instance
+            if (pendingText == null && enterTarget == null && (bubble == null || !bubble.isGateActive())) {
+                return
+            }
+        }
         // Track the foreground host app (cheap: window changes are infrequent) so the
         // dictation pipeline can adapt normalization to code/terminal fields.
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         ) lockHandle?.onWindowsChanged()
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val pkg = event.packageName?.toString()
             if (pkg != null && isHostPackage(pkg, packageName)) lastHostPackage = pkg
         }
@@ -286,20 +369,26 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         // TYPE_WINDOWS_CHANGED is what tells us the keyboard came or went: dismissing
         // an IME needn't touch focus or window state, so without it the bubble would
         // stay up after the keyboard slid away.
-        when (event.eventType) {
+        when (type) {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_WINDOWS_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                 main.removeCallbacks(fieldCheck)
                 main.postDelayed(fieldCheck, 120)
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                // 항상 표시 버블은 포커스·키보드 이벤트만으로 충분하므로 콘텐츠 변경에서 evaluateFieldFocus를 반복하지 않는다.
+                if (BubbleService.instance?.isGateActive() == true) {
+                    main.removeCallbacks(fieldCheck)
+                    main.postDelayed(fieldCheck, 120)
+                }
             }
         }
         // Typing in another app wakes a shrunk bubble (and restarts its idle countdown).
         // Content-changed is deliberately not activity: a streaming chat reply fires it
         // constantly and would keep the bubble from ever shrinking.
-        when (event.eventType) {
+        when (type) {
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
@@ -309,13 +398,19 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         }
         enterTarget?.let { t -> watchArmedEnter(event, t) }
         if (pendingText == null) return
-        when (event.eventType) {
+        when (type) {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 val pkg = event.packageName
                 if (pkg != null && pkg != packageName) attemptInsert()
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                val pkg = event.packageName
+                if (pkg != null && pkg != packageName && !contentInsertScheduled) {
+                    contentInsertScheduled = true
+                    main.postDelayed(contentInsertRunnable, CONTENT_INSERT_DEBOUNCE_MS)
+                }
             }
         }
     }
@@ -324,12 +419,16 @@ class OpenWisprAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        enterCancelled = true
+        contentInsertScheduled = false
         main.removeCallbacks(fieldCheck)
+        main.removeCallbacks(contentInsertRunnable)
         main.removeCallbacksAndMessages(null)
         clipHandler.removeCallbacksAndMessages(null)
         enterHandler.removeCallbacksAndMessages(null)
         setLastEditable(null)
         setEnterTarget(null)
+        releaseAllDelayedNodes()
         lockHandle?.stop()
         lockHandle = null
         if (instance === this) instance = null
@@ -353,6 +452,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
             BubbleService.instance?.cancelEnter()
         }
         lastAttempt = null
+        contentInsertScheduled = false
         main.removeCallbacksAndMessages(null)
         // Backstop retries in case the focus event doesn't arrive.
         for (delay in retryDelays) main.postDelayed({ attemptInsert() }, delay)
@@ -387,6 +487,8 @@ class OpenWisprAccessibilityService : AccessibilityService() {
     @Volatile private var lastAttempt: String? = null
 
     private fun attemptInsert() {
+        contentInsertScheduled = false
+        main.removeCallbacks(contentInsertRunnable)
         val text = pendingText ?: return
         var refocus = false
         val focused = findHostFocusedEditable()
@@ -488,27 +590,52 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         val keyguard = getSystemService(KeyguardManager::class.java)
         if (keyguard?.isKeyguardLocked == true) { lastAttempt = "locked: no field on screen"; return null }
         val root = rootInActiveWindow ?: return null
-        val pkg = root.packageName?.toString() ?: return null
-        if (!isHostPackage(pkg, packageName)) return null
-        val fields = mutableListOf<AccessibilityNodeInfo>()
-        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
-        var seen = 0
-        while (queue.isNotEmpty() && seen < 3000) {
-            val n = queue.removeFirst()
-            seen++
-            if (n.isEditable && n.isVisibleToUser && n.isEnabled && !n.isPassword) { fields += n; continue }
-            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
-        }
-        val pick = AutoEnter.pickField(fields.size) {
-            val fb = android.graphics.Rect().also { r -> fields[it].getBoundsInScreen(r) }
-            (findSendButton(fields[it], root, fb) ?: trailingUnnamedButton(fields[it], fb)) != null
-        }
-        Log.i(TAG, "fields on screen in $pkg: ${fields.size}, picked ${pick?.index} enter=${pick?.enter}")
-        if (pick == null) {
-            lastAttempt = if (fields.isEmpty()) "no field on screen in $pkg" else "${fields.size} fields on screen in $pkg, none clearly the one"
+        val pkg = root.packageName?.toString()
+        if (pkg == null || !isHostPackage(pkg, packageName)) {
+            recycleSafely(root)
             return null
         }
-        return fields[pick.index] to pick
+        var winner: AccessibilityNodeInfo? = null
+        val fields = mutableListOf<AccessibilityNodeInfo>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
+        try {
+            var seen = 0
+            while (queue.isNotEmpty() && seen < 3000) {
+                val n = queue.removeFirst()
+                seen++
+                if (n.isEditable && n.isVisibleToUser && n.isEnabled && !n.isPassword) {
+                    fields += n
+                    continue
+                }
+                for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+                if (n !== root) recycleSafely(n)
+            }
+            val pick = AutoEnter.pickField(fields.size) { idx ->
+                val fb = android.graphics.Rect().also { r -> fields[idx].getBoundsInScreen(r) }
+                val sendBtn = findSendButton(fields[idx], root, fb) ?: trailingUnnamedButton(fields[idx], fb)
+                val found = sendBtn != null
+                if (sendBtn != null && sendBtn.first !== fields[idx] && sendBtn.first !== root) {
+                    recycleSafely(sendBtn.first)
+                }
+                found
+            }
+            Log.i(TAG, "fields on screen in $pkg: ${fields.size}, picked ${pick?.index} enter=${pick?.enter}")
+            if (pick == null) {
+                lastAttempt = if (fields.isEmpty()) "no field on screen in $pkg" else "${fields.size} fields on screen in $pkg, none clearly the one"
+                return null
+            }
+            winner = fields[pick.index]
+            return winner to pick
+        } finally {
+            while (queue.isNotEmpty()) {
+                val rem = queue.removeFirst()
+                if (rem !== root && rem !== winner) recycleSafely(rem)
+            }
+            for (f in fields) {
+                if (f !== winner && f !== root) recycleSafely(f)
+            }
+            if (root !== winner) recycleSafely(root)
+        }
     }
 
     /**
@@ -575,6 +702,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
 
     /** After a paste into a field we could not splice into: what the field reports now. Lengths and offsets only. */
     private fun logPasted(node: AccessibilityNodeInfo, text: String) {
+        trackDelayedNode(node)
         enterHandler.postDelayed({
             try {
                 runCatching {
@@ -584,7 +712,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
                         "pasted text at ${now.indexOf(text.trim())}")
                 }
             } finally {
-                recycleSafely(node)
+                releaseDelayedNode(node)
             }
         }, 300)
     }
@@ -738,6 +866,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         }
         enterTarget = null
         enterCancelled = false
+        var fieldTracked = false
         try {
             val field = t.field
             if (field != null) {
@@ -759,6 +888,8 @@ class OpenWisprAccessibilityService : AccessibilityService() {
                 }
                 @Suppress("DEPRECATION")
                 val obtained = AccessibilityNodeInfo.obtain(field)
+                trackDelayedNode(field)
+                fieldTracked = true
                 return enterOnNode(obtained, t) { ok ->
                     // Could not send: bring up the keyboard on the field so the user can finish.
                     // Only while the text is still there: gone means it was sent some other way.
@@ -769,7 +900,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
                             field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                         }
                     } finally {
-                        recycleSafely(field)
+                        releaseDelayedNode(field)
                     }
                     onDone(ok)
                 }
@@ -790,7 +921,11 @@ class OpenWisprAccessibilityService : AccessibilityService() {
             }
             enterOnNode(node, t, onDone)
         } catch (e: Exception) {
-            recycleSafely(t.field)
+            if (fieldTracked) {
+                t.field?.let { releaseDelayedNode(it) }
+            } else {
+                recycleSafely(t.field)
+            }
             Log.w(TAG, "auto Enter failed", e)
             onDone(false)
         }
@@ -814,13 +949,14 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         // Another field of the same app, or the text already gone: Enter would send something else.
         if (!partial && !AutoEnter.stillThere(before, t.text)) {
             Log.i(TAG, "auto Enter skipped: the dictated text is not in the focused field $where")
-            @Suppress("DEPRECATION") node.recycle()
+            recycleSafely(node)
             return onDone(false)
         }
         val imeEnter = Build.VERSION.SDK_INT >= 30 &&
             node.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id }
         if (imeEnter && node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
             Log.i(TAG, "auto Enter: IME action on $where ${boundsOf(node)}")
+            trackDelayedNode(node)
             enterHandler.postDelayed({
                 val result = try {
                     val alive = node.refresh()
@@ -850,7 +986,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
                 } catch (e: Exception) {
                     Log.w(TAG, "auto Enter check failed", e); false
                 } finally {
-                    @Suppress("DEPRECATION") node.recycle()
+                    releaseDelayedNode(node)
                 }
                 onDone(result)
             }, AutoEnter.VERIFY_MS)
@@ -860,57 +996,95 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         val ok = try {
             clickSendButton(node, restore = null) || enterThroughInputConnection(t.pkg)
         } finally {
-            @Suppress("DEPRECATION") node.recycle()
+            recycleSafely(node)
         }
         onDone(ok)
     }
 
     /** Click the send button nearest [field] in its window. [restore]: field text to put back first. */
     private fun clickSendButton(field: AccessibilityNodeInfo, restore: String?): Boolean {
-        val root = field.window?.root ?: rootInActiveWindow ?: return false
-        val fb = android.graphics.Rect().also { field.getBoundsInScreen(it) }
-        val found = findSendButton(field, root, fb)
-        val hidden = if (found == null) hiddenSendButton(field, fb) else null
-        val offscreen = hidden != null
-        val (btn, label) = found ?: hidden ?: confirmButton(field, fb) ?: trailingUnnamedButton(field, fb) ?: run {
-            Log.i(TAG, "auto Enter: no send button found; beside the field: ${buttonsNear(field)}")
-            return false
-        }
-        var restored = false
-        if (restore != null && reportsLessThanItHolds(field, restore)) {
-            Log.i(TAG, "auto Enter: newline left in place, the field reports less than it holds")
-        } else if (restore != null) {
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, restore)
+        val fieldWin = field.window
+        val root = try {
+            fieldWin?.root ?: rootInActiveWindow
+        } finally {
+            recycleSafely(fieldWin)
+        } ?: return false
+        var btn: AccessibilityNodeInfo? = null
+        var transferred = false
+        try {
+            val fb = android.graphics.Rect().also { field.getBoundsInScreen(it) }
+            val found = findSendButton(field, root, fb)
+            val hidden = if (found == null) hiddenSendButton(field, fb) else null
+            val offscreen = hidden != null
+            val picked = found ?: hidden ?: confirmButton(field, fb) ?: trailingUnnamedButton(field, fb) ?: run {
+                Log.i(TAG, "auto Enter: no send button found; beside the field: ${buttonsNear(field)}")
+                return false
             }
-            restored = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            @Suppress("DEPRECATION")
+            val ownedBtn = if (picked.first === root || picked.first === field) {
+                AccessibilityNodeInfo.obtain(picked.first)
+            } else {
+                picked.first
+            }
+            btn = ownedBtn
+            val label = picked.second
+            var restored = false
+            if (restore != null && reportsLessThanItHolds(field, restore)) {
+                Log.i(TAG, "auto Enter: newline left in place, the field reports less than it holds")
+            } else if (restore != null) {
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, restore)
+                }
+                restored = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+            if (offscreen) {
+                // agent world with a picture attached: the grown field reached the keyboard and pushed
+                // its Send row under it (2026-11-20, user log). Scroll it into view, then press it.
+                val shown = ownedBtn.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+                Log.i(TAG, "auto Enter: send button \"$label\" is off screen ${boundsOf(ownedBtn)}; show on screen=$shown")
+                transferred = true
+                trackDelayedNode(ownedBtn)
+                enterHandler.postDelayed({
+                    try {
+                        if (enterCancelled) {
+                            Log.i(TAG, "auto Enter: cancelled while scrolling to the send button")
+                            return@postDelayed
+                        }
+                        val visible = ownedBtn.refresh() && ownedBtn.isVisibleToUser
+                        Log.i(TAG, "auto Enter: after scrolling, send button visible=$visible ${boundsOf(ownedBtn)}")
+                        pressSendButton(ownedBtn, label, tap = visible)
+                    } finally {
+                        releaseDelayedNode(ownedBtn)
+                    }
+                }, SHOW_SETTLE_MS)
+                return true
+            }
+            if (restored && inWebContent(ownedBtn)) {
+                // Taking the newline back may shrink the field a line and move a button under it, and
+                // the tap goes to a point on screen: let the page settle and read the place again.
+                val was = boundsOf(ownedBtn)
+                transferred = true
+                trackDelayedNode(ownedBtn)
+                enterHandler.postDelayed({
+                    try {
+                        if (enterCancelled) {
+                            Log.i(TAG, "auto Enter: cancelled before pressing the send button")
+                            return@postDelayed
+                        }
+                        val visible = ownedBtn.refresh() && ownedBtn.isVisibleToUser
+                        Log.i(TAG, "auto Enter: newline taken back, send button $was -> ${boundsOf(ownedBtn)} visible=$visible")
+                        pressSendButton(ownedBtn, label, tap = visible)
+                    } finally {
+                        releaseDelayedNode(ownedBtn)
+                    }
+                }, RESTORE_SETTLE_MS)
+                return true
+            }
+            return pressSendButton(ownedBtn, label, tap = true)
+        } finally {
+            if (!transferred) recycleSafely(btn)
+            recycleSafely(root)
         }
-        if (offscreen) {
-            // agent world with a picture attached: the grown field reached the keyboard and pushed
-            // its Send row under it (2026-11-20, user log). Scroll it into view, then press it.
-            val shown = btn.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
-            Log.i(TAG, "auto Enter: send button \"$label\" is off screen ${boundsOf(btn)}; show on screen=$shown")
-            enterHandler.postDelayed({
-                if (enterCancelled) { Log.i(TAG, "auto Enter: cancelled while scrolling to the send button"); return@postDelayed }
-                val visible = btn.refresh() && btn.isVisibleToUser
-                Log.i(TAG, "auto Enter: after scrolling, send button visible=$visible ${boundsOf(btn)}")
-                pressSendButton(btn, label, tap = visible)
-            }, SHOW_SETTLE_MS)
-            return true
-        }
-        if (restored && inWebContent(btn)) {
-            // Taking the newline back may shrink the field a line and move a button under it, and
-            // the tap goes to a point on screen: let the page settle and read the place again.
-            val was = boundsOf(btn)
-            enterHandler.postDelayed({
-                if (enterCancelled) { Log.i(TAG, "auto Enter: cancelled before pressing the send button"); return@postDelayed }
-                val visible = btn.refresh() && btn.isVisibleToUser
-                Log.i(TAG, "auto Enter: newline taken back, send button $was -> ${boundsOf(btn)} visible=$visible")
-                pressSendButton(btn, label, tap = visible)
-            }, RESTORE_SETTLE_MS)
-            return true
-        }
-        return pressSendButton(btn, label, tap = true)
     }
 
     /**
@@ -935,12 +1109,18 @@ class OpenWisprAccessibilityService : AccessibilityService() {
      */
     private fun inWebContent(n: AccessibilityNodeInfo): Boolean {
         var cur: AccessibilityNodeInfo? = n.parent
-        repeat(40) {
-            val c = cur ?: return false
-            if (c.className?.toString() == "android.webkit.WebView") return true
-            cur = c.parent
+        try {
+            repeat(40) {
+                val c = cur ?: return false
+                if (c.className?.toString() == "android.webkit.WebView") return true
+                val next = c.parent
+                recycleSafely(c)
+                cur = next
+            }
+            return false
+        } finally {
+            recycleSafely(cur)
         }
-        return false
     }
 
     /**
@@ -953,14 +1133,34 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         if (b.isEmpty) return false
         val x = b.exactCenterX()
         val y = b.exactCenterY()
-        val over = try { windows } catch (_: Exception) { null }.orEmpty().filter { w ->
-            android.graphics.Rect().also { w.getBoundsInScreen(it) }.contains(x.toInt(), y.toInt())
+        val wins = try { windows } catch (_: Exception) { null }.orEmpty()
+        var blockedBySelf = false
+        var blockedByIme = false
+        try {
+            val rect = android.graphics.Rect()
+            val ix = x.toInt()
+            val iy = y.toInt()
+            for (w in wins) {
+                w.getBoundsInScreen(rect)
+                if (!rect.contains(ix, iy)) continue
+                if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) blockedByIme = true
+                val r = w.root
+                if (r != null) {
+                    try {
+                        if (r.packageName == packageName) blockedBySelf = true
+                    } finally {
+                        recycleSafely(r)
+                    }
+                }
+            }
+        } finally {
+            wins.forEach { recycleSafely(it) }
         }
-        if (over.any { it.root?.packageName == packageName }) {
+        if (blockedBySelf) {
             Log.i(TAG, "auto Enter: the bubble covers the send button, clicking instead"); return false
         }
         // A tap there would type on the keyboard instead.
-        if (over.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }) {
+        if (blockedByIme) {
             Log.i(TAG, "auto Enter: the keyboard covers the send button, clicking instead"); return false
         }
         val path = android.graphics.Path().apply { moveTo(x, y) }
@@ -981,13 +1181,19 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         // The composer around the field first, nearest ancestor out: a whole-window scan has a node
         // budget, and a long conversation above the composer may spend it before the button.
         var anc = field.parent
-        var levels = 0
-        while (levels++ < SEND_SEARCH_LEVELS) {
-            val a = anc ?: break
-            val (found, full) = sendButtonUnder(a, fb, reach, SEND_SEARCH_NEAR)
-            if (found != null) return found
-            if (full) break // as big as the window gets; the scan below will not do better nearby
-            anc = a.parent
+        try {
+            var levels = 0
+            while (levels++ < SEND_SEARCH_LEVELS) {
+                val a = anc ?: break
+                val (found, full) = sendButtonUnder(a, fb, reach, SEND_SEARCH_NEAR)
+                if (found != null) return found
+                if (full) break // as big as the window gets; the scan below will not do better nearby
+                val next = a.parent
+                recycleSafely(a)
+                anc = next
+            }
+        } finally {
+            recycleSafely(anc)
         }
         val (found, full) = sendButtonUnder(root, fb, reach, SEND_SEARCH_WINDOW)
         if (found != null) return found
@@ -1002,12 +1208,18 @@ class OpenWisprAccessibilityService : AccessibilityService() {
     private fun hiddenSendButton(field: AccessibilityNodeInfo, fb: android.graphics.Rect): Pair<AccessibilityNodeInfo, String>? {
         val reach = sendReach()
         var anc = field.parent
-        repeat(SEND_SEARCH_HIDDEN_LEVELS) {
-            val a = anc ?: return null
-            sendButtonUnder(a, fb, reach, SEND_SEARCH_NEAR, hidden = true).first?.let { return it }
-            anc = a.parent
+        try {
+            repeat(SEND_SEARCH_HIDDEN_LEVELS) {
+                val a = anc ?: return null
+                sendButtonUnder(a, fb, reach, SEND_SEARCH_NEAR, hidden = true).first?.let { return it }
+                val next = a.parent
+                recycleSafely(a)
+                anc = next
+            }
+            return null
+        } finally {
+            recycleSafely(anc)
         }
-        return null
     }
 
     /**
@@ -1016,27 +1228,51 @@ class OpenWisprAccessibilityService : AccessibilityService() {
      */
     private fun confirmButton(field: AccessibilityNodeInfo, fb: android.graphics.Rect): Pair<AccessibilityNodeInfo, String>? {
         var top: AccessibilityNodeInfo = field
-        repeat(4) { top = top.parent ?: return@repeat }
+        repeat(4) {
+            val p = top.parent ?: return@repeat
+            if (top !== field) recycleSafely(top)
+            top = p
+        }
+        var winner: AccessibilityNodeInfo? = null
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         val labels = mutableListOf<String>()
         val boxes = mutableListOf<IntArray>()
         val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(top) }
-        var seen = 0
-        while (queue.isNotEmpty() && seen < SEND_SEARCH_NEAR) {
-            val n = queue.removeFirst()
-            seen++
-            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
-            if (n.isEditable || !n.isVisibleToUser || !n.isEnabled) continue
-            if (n.className?.toString()?.endsWith("Button") != true) continue
-            val name = nameOf(n, true) ?: continue
-            val b = android.graphics.Rect().also { n.getBoundsInScreen(it) }
-            nodes += n
-            labels += name
-            boxes += intArrayOf(b.left, b.top, b.right, b.bottom)
+        try {
+            var seen = 0
+            while (queue.isNotEmpty() && seen < SEND_SEARCH_NEAR) {
+                val n = queue.removeFirst()
+                seen++
+                for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+                val keep = !n.isEditable && n.isVisibleToUser && n.isEnabled &&
+                    n.className?.toString()?.endsWith("Button") == true
+                val name = if (keep) nameOf(n, true) else null
+                if (name == null) {
+                    if (n !== top) recycleSafely(n)
+                    continue
+                }
+                val b = android.graphics.Rect().also { n.getBoundsInScreen(it) }
+                nodes += n
+                labels += name
+                boxes += intArrayOf(b.left, b.top, b.right, b.bottom)
+            }
+            val i = AutoEnter.confirmButton(labels, boxes, fb.top, fb.bottom, sendReach()) ?: return null
+            val chosen = nodes[i]
+            Log.i(TAG, "auto Enter: no button says send; taking \"${labels[i]}\" beside Cancel ${boundsOf(chosen)}")
+            @Suppress("DEPRECATION")
+            val owned = if (chosen === top || chosen === field) AccessibilityNodeInfo.obtain(chosen) else chosen
+            winner = owned
+            return owned to labels[i]
+        } finally {
+            while (queue.isNotEmpty()) {
+                val rem = queue.removeFirst()
+                if (rem !== top && rem !== winner) recycleSafely(rem)
+            }
+            for (n in nodes) {
+                if (n !== top && n !== winner) recycleSafely(n)
+            }
+            if (top !== field && top !== winner) recycleSafely(top)
         }
-        val i = AutoEnter.confirmButton(labels, boxes, fb.top, fb.bottom, sendReach()) ?: return null
-        Log.i(TAG, "auto Enter: no button says send; taking \"${labels[i]}\" beside Cancel ${boundsOf(nodes[i])}")
-        return nodes[i] to labels[i]
     }
 
     /**
@@ -1045,25 +1281,49 @@ class OpenWisprAccessibilityService : AccessibilityService() {
      */
     private fun trailingUnnamedButton(field: AccessibilityNodeInfo, fb: android.graphics.Rect): Pair<AccessibilityNodeInfo, String>? {
         var top: AccessibilityNodeInfo = field
-        repeat(4) { top = top.parent ?: return@repeat }
+        repeat(4) {
+            val p = top.parent ?: return@repeat
+            if (top !== field) recycleSafely(top)
+            top = p
+        }
+        var winner: AccessibilityNodeInfo? = null
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         val boxes = mutableListOf<IntArray>()
         val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(top) }
-        var seen = 0
-        while (queue.isNotEmpty() && seen < SEND_SEARCH_NEAR) {
-            val n = queue.removeFirst()
-            seen++
-            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
-            if (n.isEditable || !n.isVisibleToUser || !n.isEnabled) continue
-            if (n.className?.toString()?.endsWith("Button") != true || nameOf(n, true) != null) continue
-            val b = android.graphics.Rect().also { n.getBoundsInScreen(it) }
-            nodes += n
-            boxes += intArrayOf(b.left, b.top, b.right, b.bottom)
+        try {
+            var seen = 0
+            while (queue.isNotEmpty() && seen < SEND_SEARCH_NEAR) {
+                val n = queue.removeFirst()
+                seen++
+                for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+                val keep = !n.isEditable && n.isVisibleToUser && n.isEnabled &&
+                    n.className?.toString()?.endsWith("Button") == true && nameOf(n, true) == null
+                if (!keep) {
+                    if (n !== top) recycleSafely(n)
+                    continue
+                }
+                val b = android.graphics.Rect().also { n.getBoundsInScreen(it) }
+                nodes += n
+                boxes += intArrayOf(b.left, b.top, b.right, b.bottom)
+            }
+            val i = AutoEnter.trailingButton(fb.top, fb.right, fb.bottom, boxes, (8 * resources.displayMetrics.density).toInt())
+                ?: return null
+            val chosen = nodes[i]
+            Log.i(TAG, "auto Enter: no button says send; taking the unnamed one ending the field's row ${boundsOf(chosen)}")
+            @Suppress("DEPRECATION")
+            val owned = if (chosen === top || chosen === field) AccessibilityNodeInfo.obtain(chosen) else chosen
+            winner = owned
+            return owned to "(unnamed, end of the field's row)"
+        } finally {
+            while (queue.isNotEmpty()) {
+                val rem = queue.removeFirst()
+                if (rem !== top && rem !== winner) recycleSafely(rem)
+            }
+            for (n in nodes) {
+                if (n !== top && n !== winner) recycleSafely(n)
+            }
+            if (top !== field && top !== winner) recycleSafely(top)
         }
-        val i = AutoEnter.trailingButton(fb.top, fb.right, fb.bottom, boxes, (8 * resources.displayMetrics.density).toInt())
-            ?: return null
-        Log.i(TAG, "auto Enter: no button says send; taking the unnamed one ending the field's row ${boundsOf(nodes[i])}")
-        return nodes[i] to "(unnamed, end of the field's row)"
     }
 
     /**
@@ -1080,6 +1340,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
     /**
      * The send button under [top] nearest the field [fb]; and whether [limit] nodes ran out first.
      * [hidden]: only buttons not visible to the user, which may have no place on screen at all.
+     * 반환되는 노드는 항상 호출자가 독립적으로 소유([top]과 별개)한다.
      */
     private fun sendButtonUnder(
         top: AccessibilityNodeInfo, fb: android.graphics.Rect, reach: Int, limit: Int, hidden: Boolean = false,
@@ -1087,26 +1348,56 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         var best: AccessibilityNodeInfo? = null
         var bestLabel = ""
         var bestDist = Long.MAX_VALUE
+        var hitLimit = false
+        var returned = false
         val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(top) }
-        var seen = 0
-        while (queue.isNotEmpty() && seen < limit) {
-            val n = queue.removeFirst()
-            seen++
-            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
-            if (n.isEditable || n.isVisibleToUser == hidden || !n.isEnabled) continue
-            val isButton = n.className?.toString()?.endsWith("Button") == true
-            val label = nameOf(n, isButton)
-            if (!AutoEnter.isSendButton(label, n.viewIdResourceName)) continue
-            // A web button need not say it is clickable to take a click (Chrome decides that itself).
-            val target = clickableSelfOrParent(n) ?: n.takeIf { isButton } ?: continue
-            val b = android.graphics.Rect().also { target.getBoundsInScreen(it) }
-            if (!AutoEnter.besideField(b.top, b.bottom, fb.top, fb.bottom, reach, placeless = hidden && b.isEmpty)) continue
-            val dx = (b.centerX() - fb.centerX()).toLong()
-            val dy = (b.centerY() - fb.centerY()).toLong()
-            val d = dx * dx + dy * dy
-            if (d < bestDist) { best = target; bestDist = d; bestLabel = label ?: n.viewIdResourceName.orEmpty() }
+        try {
+            var seen = 0
+            while (queue.isNotEmpty() && seen < limit) {
+                val n = queue.removeFirst()
+                seen++
+                var target: AccessibilityNodeInfo? = null
+                var promoted = false
+                try {
+                    for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+                    if (n.isEditable || n.isVisibleToUser == hidden || !n.isEnabled) continue
+                    val isButton = n.className?.toString()?.endsWith("Button") == true
+                    val label = nameOf(n, isButton)
+                    if (!AutoEnter.isSendButton(label, n.viewIdResourceName)) continue
+                    // A web button need not say it is clickable to take a click (Chrome decides that itself).
+                    target = clickableSelfOrParent(n) ?: n.takeIf { isButton } ?: continue
+                    val b = android.graphics.Rect().also { target.getBoundsInScreen(it) }
+                    if (!AutoEnter.besideField(b.top, b.bottom, fb.top, fb.bottom, reach, placeless = hidden && b.isEmpty)) continue
+                    val dx = (b.centerX() - fb.centerX()).toLong()
+                    val dy = (b.centerY() - fb.centerY()).toLong()
+                    val d = dx * dx + dy * dy
+                    if (d < bestDist) {
+                        recycleSafely(best)
+                        @Suppress("DEPRECATION")
+                        best = if (target === top) AccessibilityNodeInfo.obtain(target) else target
+                        bestDist = d
+                        bestLabel = label ?: n.viewIdResourceName.orEmpty()
+                        promoted = true
+                    }
+                } finally {
+                    if (target != null && target !== n && target !== top && !(promoted && target === best)) {
+                        recycleSafely(target)
+                    }
+                    if (n !== top && !(promoted && n === best)) {
+                        recycleSafely(n)
+                    }
+                }
+            }
+            hitLimit = queue.isNotEmpty()
+            returned = true
+            return best?.let { it to bestLabel } to hitLimit
+        } finally {
+            while (queue.isNotEmpty()) {
+                val rem = queue.removeFirst()
+                if (rem !== top && rem !== best) recycleSafely(rem)
+            }
+            if (!returned) recycleSafely(best)
         }
-        return best?.let { it to bestLabel } to queue.isNotEmpty()
     }
 
     /**
@@ -1117,27 +1408,43 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         // Everything visible around the field, unfiltered: a filter that shares the search's
         // assumptions would hide the very node it got wrong.
         var top: AccessibilityNodeInfo = field
-        repeat(4) { top = top.parent ?: return@repeat }
+        repeat(4) {
+            val p = top.parent ?: return@repeat
+            if (top !== field) recycleSafely(top)
+            top = p
+        }
         val out = mutableListOf<String>()
         val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(top) }
-        var seen = 0
-        while (queue.isNotEmpty() && seen < SEND_SEARCH_NEAR && out.size < 30) {
-            val n = queue.removeFirst()
-            seen++
-            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
-            if (!n.isVisibleToUser) continue
-            val cls = n.className?.toString()?.substringAfterLast('.').orEmpty()
-            // Words only for what can be pressed (a button's name is what the search reads). Anything
-            // else near the field may be the conversation: its length only, so a pasted log does not
-            // carry what was on screen.
-            val pressable = !n.isEditable && (n.isClickable || cls.endsWith("Button"))
-            fun shown(v: CharSequence?): String? = v?.let { if (pressable) "\"${it.take(20)}\"" else "(${it.length} chars)" }
-            out += "$cls desc=${shown(n.contentDescription)} " +
-                "text=${if (n.isEditable) "(field)" else shown(n.text)} " +
-                "id=${n.viewIdResourceName} click=${n.isClickable} on=${n.isEnabled} ${boundsOf(n)}" +
-                (if (Build.VERSION.SDK_INT >= 30) " hint=${shown(n.hintText)} tip=${shown(n.tooltipText)} state=${n.stateDescription?.take(20)}" else "")
+        try {
+            var seen = 0
+            while (queue.isNotEmpty() && seen < SEND_SEARCH_NEAR && out.size < 30) {
+                val n = queue.removeFirst()
+                seen++
+                try {
+                    for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+                    if (!n.isVisibleToUser) continue
+                    val cls = n.className?.toString()?.substringAfterLast('.').orEmpty()
+                    // Words only for what can be pressed (a button's name is what the search reads). Anything
+                    // else near the field may be the conversation: its length only, so a pasted log does not
+                    // carry what was on screen.
+                    val pressable = !n.isEditable && (n.isClickable || cls.endsWith("Button"))
+                    fun shown(v: CharSequence?): String? = v?.let { if (pressable) "\"${it.take(20)}\"" else "(${it.length} chars)" }
+                    out += "$cls desc=${shown(n.contentDescription)} " +
+                        "text=${if (n.isEditable) "(field)" else shown(n.text)} " +
+                        "id=${n.viewIdResourceName} click=${n.isClickable} on=${n.isEnabled} ${boundsOf(n)}" +
+                        (if (Build.VERSION.SDK_INT >= 30) " hint=${shown(n.hintText)} tip=${shown(n.tooltipText)} state=${n.stateDescription?.take(20)}" else "")
+                } finally {
+                    if (n !== top) recycleSafely(n)
+                }
+            }
+            return if (out.isEmpty()) "nothing" else out.joinToString(" | ")
+        } finally {
+            while (queue.isNotEmpty()) {
+                val rem = queue.removeFirst()
+                if (rem !== top) recycleSafely(rem)
+            }
+            if (top !== field) recycleSafely(top)
         }
-        return if (out.isEmpty()) "nothing" else out.joinToString(" | ")
     }
 
     private fun boundsOf(n: AccessibilityNodeInfo): String =
@@ -1145,13 +1452,23 @@ class OpenWisprAccessibilityService : AccessibilityService() {
 
     /** [n] if clickable, else its nearest clickable ancestor (an icon inside a button), up to 3 up. */
     private fun clickableSelfOrParent(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        var cur: AccessibilityNodeInfo? = n
-        repeat(4) {
-            val c = cur ?: return null
-            if (c.isClickable) return c
-            cur = c.parent
+        if (n.isClickable) return n
+        var cur: AccessibilityNodeInfo? = n.parent
+        try {
+            repeat(3) {
+                val c = cur ?: return null
+                if (c.isClickable) {
+                    cur = null // 호출자에게 소유권 이전
+                    return c
+                }
+                val next = c.parent
+                recycleSafely(c)
+                cur = next
+            }
+            return null
+        } finally {
+            recycleSafely(cur)
         }
-        return null
     }
 
     /**
@@ -1251,7 +1568,7 @@ class OpenWisprAccessibilityService : AccessibilityService() {
         val f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (f != null && f.isEditable) return f
         val got = f?.let { "${it.className?.toString()?.substringAfterLast('.')}" } ?: "null"
-        @Suppress("DEPRECATION") f?.recycle()
+        if (f !== root) recycleSafely(f)
         val found = scanFocusedEditable(root)
         if (found != null) Log.i(TAG, "findFocus gave $got in ${root.packageName}; tree scan found the focused field")
         return found
@@ -1259,35 +1576,58 @@ class OpenWisprAccessibilityService : AccessibilityService() {
 
     private fun scanFocusedEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
-        for (i in 0 until root.childCount) root.getChild(i)?.let { queue.add(it) }
-        var seen = 0
-        while (queue.isNotEmpty() && seen < 3000) {
-            val n = queue.removeFirst()
-            seen++
-            if (n.isFocused && n.isEditable) return n
-            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        try {
+            for (i in 0 until root.childCount) root.getChild(i)?.let { queue.add(it) }
+            var seen = 0
+            while (queue.isNotEmpty() && seen < 3000) {
+                val n = queue.removeFirst()
+                seen++
+                if (n.isFocused && n.isEditable) return n
+                for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+                recycleSafely(n)
+            }
+            return null
+        } finally {
+            while (queue.isNotEmpty()) recycleSafely(queue.removeFirst())
         }
-        return null
     }
 
     /** Focused editable node in the active window, only if it's NOT our own app. */
     private fun findHostFocusedEditable(): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null
-        if (root.packageName == packageName) return null // our sheet is still up
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && focused.isEditable) return focused
-        @Suppress("DEPRECATION") focused?.recycle()
+        try {
+            if (root.packageName == packageName) return null // our sheet is still up
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (focused != null && focused.isEditable) {
+                @Suppress("DEPRECATION")
+                return if (focused === root) AccessibilityNodeInfo.obtain(focused) else focused
+            }
+            if (focused !== root) recycleSafely(focused)
+        } finally {
+            recycleSafely(root)
+        }
         // The "active" window isn't always the one holding input focus (a browser's toolbar or
         // an in-app overlay can be active while the page's field has focus). Same scan as
         // evaluateFieldFocus: any non-IME window of another app with a focused editable.
         val wins = try { windows } catch (_: Exception) { null } ?: return null
-        for (w in wins) {
-            if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
-            val r = w.root ?: continue
-            if (r.packageName == packageName) continue
-            focusedEditableIn(r)?.let { return it }
+        try {
+            for (w in wins) {
+                if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+                val r = w.root ?: continue
+                try {
+                    if (r.packageName == packageName) continue
+                    focusedEditableIn(r)?.let { found ->
+                        @Suppress("DEPRECATION")
+                        return if (found === r) AccessibilityNodeInfo.obtain(found) else found
+                    }
+                } finally {
+                    recycleSafely(r)
+                }
+            }
+            return null
+        } finally {
+            wins.forEach { recycleSafely(it) }
         }
-        return null
     }
 
     /**
@@ -1298,13 +1638,17 @@ class OpenWisprAccessibilityService : AccessibilityService() {
     private fun rememberedEditable(): AccessibilityNodeInfo? {
         val node = lastEditable ?: return null
         val root = rootInActiveWindow ?: return null
-        if (root.packageName == packageName) return null // our sheet is still up
-        if (!node.refresh() || !node.isEditable || !node.isVisibleToUser) return null
-        if (node.windowId != root.windowId) return null
-        // A copy: attemptInsert recycles what it gets. obtain() rather than the copy
-        // constructor, which is API 33+ (minSdk is 24).
-        @Suppress("DEPRECATION")
-        return AccessibilityNodeInfo.obtain(node)
+        try {
+            if (root.packageName == packageName) return null // our sheet is still up
+            if (!node.refresh() || !node.isEditable || !node.isVisibleToUser) return null
+            if (node.windowId != root.windowId) return null
+            // A copy: attemptInsert recycles what it gets. obtain() rather than the copy
+            // constructor, which is API 33+ (minSdk is 24).
+            @Suppress("DEPRECATION")
+            return AccessibilityNodeInfo.obtain(node)
+        } finally {
+            recycleSafely(root)
+        }
     }
 
     private fun setClipboard(text: String) {

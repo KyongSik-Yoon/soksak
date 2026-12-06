@@ -5,8 +5,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -65,7 +63,7 @@ object HeadlessDictation {
      */
     internal fun shouldFallbackToSheetOnSilentMic(isClientSilenced: Boolean): Boolean = !isClientSilenced
 
-    private val main = Handler(Looper.getMainLooper())
+    private val WHITESPACE_REGEX = Regex("\\s+")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private var recorder: AudioRecorder? = null
@@ -76,6 +74,8 @@ object HeadlessDictation {
     private var activeAppContext: Context? = null
     private var hostPkg: String = ""
     private var startMs = 0L
+    /** 비동기 [AudioRecorder.start] 진행 중 [cancel]이 개입했는지 판별하는 세대 카운터. */
+    @Volatile private var startGeneration = 0
 
     @Volatile var active = false
         private set
@@ -89,37 +89,58 @@ object HeadlessDictation {
             OnDeviceStt.isReady(ctx, s.sttModel)
 
     /**
-     * Start a take. Returns false (having done nothing) if the recorder could not start, so
-     * the caller can open the sheet instead. Main thread.
+     * 헤드리스 받아쓰기를 시작한다. 메인 스레드 블로킹을 막기 위해 [AudioRecorder.start]는
+     * [Dispatchers.IO]에서 실행하고, 시작에 실패하면 `false`를 반환해 호출자가 시트로 폴백하게 한다.
      */
-    fun start(ctx: Context, s: Settings, onSilentMic: () -> Unit): Boolean {
+    suspend fun start(ctx: Context, s: Settings, onSilentMic: () -> Unit): Boolean {
         if (active) return true
         val app = ctx.applicationContext
+        val gen = ++startGeneration
+        active = true
         activeAppContext = app
-        if (!DictationHistory.keepHistory(app)) {
-            scope.launch(Dispatchers.IO) { runCatching { PendingAudio.purgeAll(app) } }
+        scope.launch(Dispatchers.IO) {
+            if (!DictationHistory.keepHistory(app)) {
+                runCatching { PendingAudio.purgeAll(app) }
+            }
         }
         val rec = AudioRecorder(app)
         hostPkg = OpenWisprAccessibilityService.lastHostPackage.orEmpty()
         startMs = System.currentTimeMillis()
-        try {
-            rec.start(
-                vadAutoStop = s.vadAutoStop,
-                hangoverSeconds = s.autoStopSeconds,
-                quiet = s.quietMode,
-                speakerGate = s.speakerGate,
-                voiceIsolation = s.voiceIsolation,
-                onAutoStop = { stop(app, s) },
-                audioFocusMode = s.audioFocusMode,
-                preferExternalMic = s.preferExternalMic,
-                onSilenced = { handleMicSilenced(rec) },
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "recorder failed to start", e)
+        val started = try {
+            withContext(Dispatchers.IO) {
+                try {
+                    rec.start(
+                        vadAutoStop = s.vadAutoStop,
+                        hangoverSeconds = s.autoStopSeconds,
+                        quiet = s.quietMode,
+                        speakerGate = s.speakerGate,
+                        voiceIsolation = s.voiceIsolation,
+                        onAutoStop = { stop(app, s) },
+                        audioFocusMode = s.audioFocusMode,
+                        preferExternalMic = s.preferExternalMic,
+                        onSilenced = { handleMicSilenced(rec) },
+                    )
+                    true
+                } catch (e: Exception) {
+                    Log.w(TAG, "recorder failed to start", e)
+                    false
+                }
+            }
+        } catch (e: CancellationException) {
+            if (startGeneration == gen) active = false
+            if (rec.isRecording) scope.launch(Dispatchers.Default) { rec.cancel() }
+            throw e
+        }
+        // 녹음기 초기화 도중 cancel()이 호출된 경우 시트 폴백 없이 즉시 녹음기를 정리한다.
+        if (!active || startGeneration != gen) {
+            if (started || rec.isRecording) scope.launch(Dispatchers.Default) { rec.cancel() }
+            return true
+        }
+        if (!started) {
+            active = false
             return false
         }
         recorder = rec
-        active = true
         // Whisper: start decoding at each pause while the user is still talking.
         val pkgSnapshot = hostPkg.ifBlank { null }
         streaming = if (s.pipelinedWhisper) {
@@ -196,6 +217,7 @@ object HeadlessDictation {
      * 실행 중인 코루틴·스트리밍·녹음기를 정리하고 미저장 PendingAudio를 폐기한 뒤 버블을 대기 상태로 돌린다.
      */
     fun cancel() {
+        startGeneration++
         ampJob?.cancel()
         ampJob = null
         transcribeJob?.cancel()
@@ -433,7 +455,7 @@ object HeadlessDictation {
     }
 
     private fun recordHistory(ctx: Context, pkg: String, label: String, durationSec: Int, before: String, after: String, s: Settings) {
-        val words = after.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+        val words = after.trim().split(WHITESPACE_REGEX).count { it.isNotBlank() }
         val entry = DictationEntry(
             id = "${System.currentTimeMillis()}-${after.hashCode() and 0xffff}",
             timestamp = System.currentTimeMillis(),
@@ -446,7 +468,7 @@ object HeadlessDictation {
             before = before,
             after = after,
         )
-        Thread { runCatching { DictationHistory.record(ctx, entry) } }.start()
+        scope.launch(Dispatchers.IO) { runCatching { DictationHistory.record(ctx, entry) } }
     }
 
     private fun appLabel(ctx: Context, pkg: String): String {

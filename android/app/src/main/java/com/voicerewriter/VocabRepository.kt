@@ -22,6 +22,21 @@ class VocabRepository internal constructor(private val file: File) {
         /** vocab.json 동시 읽기/쓰기 충돌을 막는 프로세스 전역 락. */
         private val fileLock = Any()
 
+        /** 파일 경로별 인메모리 캐시(lastModified + length 검증으로 외부/테스트 변경 자동 무효화). */
+        private data class CachedVocab(
+            val lastModified: Long,
+            val length: Long,
+            val entries: List<VocabEntry>,
+        )
+
+        private const val MAX_CACHE_FILES = 8
+        private val cache = object : LinkedHashMap<String, CachedVocab>(MAX_CACHE_FILES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedVocab>?): Boolean =
+                size > MAX_CACHE_FILES
+        }
+
+        private fun cacheKey(f: File): String = runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+
         private const val MAX_DIFF_TOKENS = 400
         private const val MAX_HUNK_BEFORE = 4
         private const val MAX_HUNK_AFTER = 3
@@ -150,10 +165,19 @@ class VocabRepository internal constructor(private val file: File) {
 
     suspend fun get(): List<VocabEntry> = withContext(Dispatchers.IO) {
         synchronized(fileLock) {
-            if (!file.exists()) return@synchronized emptyList()
+            val key = cacheKey(file)
+            if (!file.exists()) {
+                cache.remove(key)
+                return@synchronized emptyList()
+            }
+            val lm = file.lastModified()
+            val len = file.length()
+            cache[key]?.let { hit ->
+                if (hit.lastModified == lm && hit.length == len) return@synchronized hit.entries
+            }
             try {
                 val arr = JSONArray(file.readText())
-                (0 until arr.length()).mapNotNull { i ->
+                val parsed = (0 until arr.length()).mapNotNull { i ->
                     val o = arr.optJSONObject(i) ?: return@mapNotNull null
                     val canonical = o.optString("canonical").trim()
                     if (canonical.isEmpty()) return@mapNotNull null
@@ -169,6 +193,8 @@ class VocabRepository internal constructor(private val file: File) {
                     else emptyList()
                     VocabEntry(canonical, aliases, expansion, source, learned)
                 }
+                cache[key] = CachedVocab(lm, len, parsed)
+                parsed
             } catch (e: Exception) {
                 Log.e("VocabRepository", "failed to read $file", e); emptyList()
             }
@@ -177,24 +203,36 @@ class VocabRepository internal constructor(private val file: File) {
 
     /** Add [wrong] as an alias of [right], merging into an existing canonical entry. */
     suspend fun learnAlias(wrong: String, right: String, source: String = "learned") {
-        val w = wrong.trim(); val r = right.trim()
-        if (w.isEmpty() || r.isEmpty() || w.equals(r, ignoreCase = true)) return
+        learnAliases(listOf(wrong to right), source = source)
+    }
+
+    /** 여러 오인식 교정 쌍을 한 번에 병합해 1회 디스크 저장으로 반영한다. */
+    suspend fun learnAliases(pairs: List<Pair<String, String>>, source: String = "learned"): Int {
+        if (pairs.isEmpty()) return 0
         val list = get().toMutableList()
-        val idx = list.indexOfFirst { it.canonical.equals(r, ignoreCase = true) && !it.isSnippet }
-        if (idx >= 0) {
-            val e = list[idx]
-            if (e.aliases.any { it.equals(w, ignoreCase = true) }) return
-            list[idx] = e.copy(
-                aliases = e.aliases + w,
-                learnedAliases = if (source == "learned") e.learnedAliases + w else e.learnedAliases,
-            )
-        } else {
-            list.add(0, VocabEntry(
-                r, listOf(w), source = source,
-                learnedAliases = if (source == "learned") listOf(w) else emptyList(),
-            ))
+        var added = 0
+        for ((wrong, right) in pairs) {
+            val w = wrong.trim(); val r = right.trim()
+            if (w.isEmpty() || r.isEmpty() || w.equals(r, ignoreCase = true)) continue
+            val idx = list.indexOfFirst { it.canonical.equals(r, ignoreCase = true) && !it.isSnippet }
+            if (idx >= 0) {
+                val e = list[idx]
+                if (e.aliases.any { it.equals(w, ignoreCase = true) }) continue
+                list[idx] = e.copy(
+                    aliases = e.aliases + w,
+                    learnedAliases = if (source == "learned") e.learnedAliases + w else e.learnedAliases,
+                )
+                added++
+            } else {
+                list.add(0, VocabEntry(
+                    r, listOf(w), source = source,
+                    learnedAliases = if (source == "learned") listOf(w) else emptyList(),
+                ))
+                added++
+            }
         }
-        save(list)
+        if (added > 0) save(list)
+        return added
     }
 
     /**
@@ -205,7 +243,7 @@ class VocabRepository internal constructor(private val file: File) {
     suspend fun learnFromEditDetailed(original: String, edited: String): List<Pair<String, String>> {
         val subs = extractCorrections(original, edited)
         if (subs.isEmpty()) return emptyList()
-        for ((wrong, right) in subs) learnAlias(wrong, right)
+        learnAliases(subs)
         return subs
     }
 
@@ -225,33 +263,47 @@ class VocabRepository internal constructor(private val file: File) {
     }
 
     /** Replaces the dictionary with a [Backup]'s array (same format as this file). */
-    suspend fun replaceJson(json: String) = withContext(Dispatchers.IO) {
+    suspend fun replaceJson(json: String): Unit = withContext(Dispatchers.IO) {
         JSONArray(json) // reject anything that isn't an array before overwriting
-        writeAtomically(json)
+        synchronized(fileLock) {
+            writeAtomically(json)
+            cache.remove(cacheKey(file))
+        }
     }
 
     /** 개인 단어장 파일을 삭제한다. */
-    suspend fun clear() = withContext(Dispatchers.IO) {
+    suspend fun clear(): Unit = withContext(Dispatchers.IO) {
         synchronized(fileLock) {
             runCatching { file.delete() }
             runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+            cache.remove(cacheKey(file))
         }
     }
 
     suspend fun save(entries: List<VocabEntry>) = withContext(Dispatchers.IO) {
         val arr = JSONArray()
+        val normalized = ArrayList<VocabEntry>(entries.size)
         for (e in entries) {
-            if (e.canonical.isBlank()) continue
+            val canonical = e.canonical.trim()
+            if (canonical.isEmpty()) continue
+            val aliases = e.aliases.map { it.trim() }.filter { it.isNotEmpty() }
+            val expansion = e.expansion?.trim()?.ifEmpty { null }
+            val source = e.source.trim().ifEmpty { "manual" }
+            val learned = e.learnedAliases.map { it.trim() }.filter { it.isNotEmpty() }
+            normalized.add(VocabEntry(canonical, aliases, expansion, source, learned))
             arr.put(JSONObject()
-                .put("canonical", e.canonical.trim())
-                .put("aliases", JSONArray(e.aliases.map { it.trim() }.filter { it.isNotEmpty() }))
-                .apply { if (!e.expansion.isNullOrBlank()) put("expansion", e.expansion.trim()) }
-                .put("source", e.source)
+                .put("canonical", canonical)
+                .put("aliases", JSONArray(aliases))
+                .apply { if (expansion != null) put("expansion", expansion) }
+                .put("source", source)
                 .apply {
-                    if (e.learnedAliases.isNotEmpty())
-                        put("learnedAliases", JSONArray(e.learnedAliases.map { it.trim() }.filter { it.isNotEmpty() }))
+                    if (learned.isNotEmpty()) put("learnedAliases", JSONArray(learned))
                 })
         }
-        writeAtomically(arr.toString())
+        synchronized(fileLock) {
+            writeAtomically(arr.toString())
+            // write-through 캐시 갱신으로 직후 get() 호출의 디스크 재파싱을 생략한다.
+            cache[cacheKey(file)] = CachedVocab(file.lastModified(), file.length(), normalized)
+        }
     }
 }

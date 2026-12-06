@@ -167,16 +167,19 @@ object AppContext {
         return false
     }
 
+    private val WHITESPACE_RE = Regex("\\s+")
+    private val CLI_FLAG_RE = Regex("\\s-{1,2}[A-Za-z]")
+
     /** Conservative: commands are short and start with a known verb / flag / path. */
     private fun looksLikeCommand(text: String): Boolean {
         val t = text.trim()
         if (t.isEmpty()) return false
-        val words = t.split(Regex("\\s+"))
+        val words = t.split(WHITESPACE_RE)
         if (words.size > 10) return false // long => natural-language prompt, not a command
         val first = words[0].lowercase().trim('$', '>', '#')
         if (first in commandVerbs) return true
         if (t.startsWith("/") || t.startsWith("~/") || t.startsWith("./")) return true
-        if (Regex("\\s-{1,2}[A-Za-z]").containsMatchIn(t)) return true // has a CLI flag
+        if (CLI_FLAG_RE.containsMatchIn(t)) return true // has a CLI flag
         return false
     }
 }
