@@ -75,6 +75,9 @@ object I18n {
             "Whisper 모델이 말을 쉴 때마다 앞부분을 미리 변환해서, 멈추면 마지막 몇 초만 남아요. 긴 받아쓰기에서 문장이 빠지는 것도 막아요.",
         "Auto-stop on pause" to "쉬면 자동 중지",
         "End recording when you stop talking" to "말을 멈추면 녹음을 끝내요",
+        "Dictation for other apps" to "다른 앱에서 받아쓰기",
+        "Let apps that use Android's speech recognizer ask Soksak to transcribe. The text goes only to the app that asked and is not kept in history." to
+            "안드로이드 음성 인식을 쓰는 다른 앱이 속삭에 받아쓰기를 맡길 수 있어요. 받아쓴 글은 맡긴 앱에만 돌려주고 기록에 남기지 않아요.",
         "Auto-stop wait" to "자동 중지 대기",
         "Stops after %ss of silence · tap to change" to "%s초 동안 조용하면 멈춰요 · 탭해서 변경",
         "Auto Enter" to "자동 엔터",

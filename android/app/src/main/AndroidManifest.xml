@@ -162,9 +162,11 @@
         </service>
 
         <!-- 다른 앱이 SpeechRecognizer 로 속삭의 온디바이스 Whisper 를 부르는 입구. 글만 돌려준다.
-             부른 앱의 RECORD_AUDIO 는 RecognitionService 기반 클래스가 확인한다. -->
+             부른 앱의 RECORD_AUDIO 는 RecognitionService 기반 클래스가 확인한다.
+             꺼 둔 채로 싣는다: 설정의 "다른 앱에서 받아쓰기"가 켜야 다른 앱에 보인다(OtherAppsDictation). -->
         <service
             android:name=".SoksakRecognitionService"
+            android:enabled="false"
             android:exported="true"
             android:label="@string/app_name">
             <intent-filter>

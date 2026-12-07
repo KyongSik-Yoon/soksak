@@ -1089,6 +1089,18 @@ internal fun SettingsScreen(
                         reviewBeforeInsert,
                     ) { reviewBeforeInsert = it; persist() }
                 }
+                // 저장하는 설정 필드가 아니라 인식 서비스 구성요소의 켜짐 상태다(OtherAppsDictation).
+                var otherAppsDictation by remember { mutableStateOf(OtherAppsDictation.isOn(context)) }
+                Card {
+                    ToggleRow(
+                        tr("Dictation for other apps"),
+                        tr("Let apps that use Android's speech recognizer ask Soksak to transcribe. The text goes only to the app that asked and is not kept in history."),
+                        otherAppsDictation,
+                    ) {
+                        OtherAppsDictation.set(context, it)
+                        otherAppsDictation = OtherAppsDictation.isOn(context)
+                    }
+                }
             }
 
             // ---------------- VOICE LOCK ----------------
