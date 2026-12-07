@@ -4,23 +4,27 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,22 +33,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import com.voicerewriter.textproc.VocabEntry
 import kotlinx.coroutines.launch
 
 /**
- * "Fix a word" learn-from-edits: shown when the user taps the post-dictation
- * notification. Lists the last dictation's words; tapping a wrong one lets the user
- * type the correct spelling, which is saved as a dictionary correction (alias →
- * canonical) so it's right next time.
+ * 직전 받아쓰기에서 잘못 인식된 단어를 여러 개 골라 고친 뒤 한꺼번에 단어장에 학습하는 화면.
+ * 저장 시 [LastDictation.setFixed]에도 반영해 다시 열어도 수정된 문장이 유지되며,
+ * 버블 되돌리기(Undo)가 사용하는 원본 삽입 텍스트([LastDictation.get])는 그대로 보존한다.
  */
 class FixDictationActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val repo = VocabRepository(applicationContext)
-        val text = LastDictation.get(applicationContext)
+        val text = LastDictation.getForFix(applicationContext)
         setContent {
             com.voicerewriter.ui.SoksakTheme {
                 Surface(color = MaterialTheme.colorScheme.background) { FixScreen(repo, text) }
@@ -56,27 +59,103 @@ class FixDictationActivity : ComponentActivity() {
     @Composable
     private fun FixScreen(repo: VocabRepository, text: String) {
         val scope = rememberCoroutineScope()
-        var editing by remember { mutableStateOf<String?>(null) }   // the word being corrected
+        var editing by remember { mutableStateOf<String?>(null) }
         var correction by remember { mutableStateOf("") }
-        val words = remember(text) { Regex("[\\p{L}\\p{N}'’.@/-]+").findAll(text).map { it.value }.toList() }
+        var pendingFixes by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+        var saving by remember { mutableStateOf(false) }
+        val words = remember(text) { LastDictation.extractWords(text).distinct() }
 
-        Column(modifier = Modifier.fillMaxWidth().systemBarsPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        fun applyCurrentEdit(wrong: String) {
+            val fixed = correction.trim()
+            pendingFixes = if (fixed.isEmpty() || fixed.equals(wrong, ignoreCase = true)) {
+                pendingFixes - wrong
+            } else {
+                pendingFixes + (wrong to fixed)
+            }
+            editing = null
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .systemBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Text(tr("Fix a word"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             if (words.isEmpty()) {
                 Text(tr("No recent dictation to fix."), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TextButton(onClick = { finish() }) { Text(tr("Close")) }
                 return@Column
             }
-            Text(tr("Tap the word the recognizer got wrong, then type the correct spelling. We'll remember it for next time."),
+            Text(
+                tr("Tap each wrong word to edit it, then tap Save to remember them for next time."),
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                words.distinct().forEach { w ->
-                    AssistChip(onClick = { editing = w; correction = w }, label = { Text(w) })
+                words.forEach { w ->
+                    val fixed = pendingFixes[w]
+                    val edited = fixed != null
+                    AssistChip(
+                        onClick = {
+                            editing = w
+                            correction = fixed ?: w
+                        },
+                        label = { Text(if (edited) "$w → $fixed" else w) },
+                        colors = if (edited) {
+                            AssistChipDefaults.assistChipColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        } else {
+                            AssistChipDefaults.assistChipColors()
+                        },
+                    )
                 }
             }
-            TextButton(onClick = { finish() }) { Text(tr("Done")) }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End),
+            ) {
+                if (pendingFixes.isEmpty()) {
+                    TextButton(onClick = { finish() }) { Text(tr("Close")) }
+                } else {
+                    TextButton(enabled = !saving, onClick = { finish() }) { Text(tr("Cancel")) }
+                    Button(
+                        enabled = !saving,
+                        onClick = {
+                            val pairs = pendingFixes.entries.map { it.key to it.value }
+                            if (pairs.isEmpty()) {
+                                finish()
+                                return@Button
+                            }
+                            saving = true
+                            scope.launch {
+                                try {
+                                    repo.learnAliases(pairs)
+                                    val updated = LastDictation.applyWordCorrections(text, pendingFixes)
+                                    LastDictation.setFixed(applicationContext, updated)
+                                    val msg = if (pairs.size == 1) {
+                                        trf("Learned: %s → %s", pairs[0].first, pairs[0].second)
+                                    } else {
+                                        trf("Learned %s words", pairs.size)
+                                    }
+                                    Toast.makeText(this@FixDictationActivity, msg, Toast.LENGTH_SHORT).show()
+                                    finish()
+                                } finally {
+                                    saving = false
+                                }
+                            }
+                        },
+                    ) {
+                        Text(trf("Save (%s)", pendingFixes.size))
+                    }
+                }
+            }
         }
 
         val wrong = editing
@@ -86,28 +165,21 @@ class FixDictationActivity : ComponentActivity() {
                 title = { Text(trf("Correct \"%s\"", wrong)) },
                 text = {
                     OutlinedTextField(
-                        value = correction, onValueChange = { correction = it },
-                        label = { Text(tr("Correct spelling")) }, singleLine = true,
+                        value = correction,
+                        onValueChange = { correction = it },
+                        label = { Text(tr("Correct spelling")) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { applyCurrentEdit(wrong) }),
                     )
                 },
                 confirmButton = {
-                    TextButton(onClick = {
-                        val fixed = correction.trim()
-                        if (fixed.isNotEmpty() && !fixed.equals(wrong, ignoreCase = true)) {
-                            scope.launch {
-                                learn(repo, wrong = wrong, right = fixed)
-                                Toast.makeText(this@FixDictationActivity, trf("Learned: %s → %s", wrong, fixed), Toast.LENGTH_SHORT).show()
-                                finish()
-                            }
-                        } else editing = null
-                    }) { Text(tr("Save")) }
+                    TextButton(onClick = { applyCurrentEdit(wrong) }) { Text(tr("Apply")) }
                 },
-                dismissButton = { TextButton(onClick = { editing = null }) { Text(tr("Cancel")) } },
+                dismissButton = {
+                    TextButton(onClick = { editing = null }) { Text(tr("Cancel")) }
+                },
             )
         }
     }
-
-    /** Add [wrong] as an alias of [right] (merging with an existing entry if present). */
-    private suspend fun learn(repo: VocabRepository, wrong: String, right: String) =
-        repo.learnAlias(wrong, right)
 }

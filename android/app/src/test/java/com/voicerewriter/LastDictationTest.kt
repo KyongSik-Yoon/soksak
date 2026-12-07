@@ -33,4 +33,26 @@ class LastDictationTest {
         assertNull(LastDictation.removeInserted("", "안녕하세요"))
         assertNull(LastDictation.removeInserted("안녕하세요", "   "))
     }
+
+    @Test fun `단어 교정 적용은 문장부호와 공백을 보존한 채 지정된 단어만 치환한다`() {
+        val original = "브랜치 머지 후, 디플로이 진행해 줘!"
+        val updated = LastDictation.applyWordCorrections(
+            original,
+            mapOf("머지" to "merge", "디플로이" to "deploy"),
+        )
+        assertEquals("브랜치 merge 후, deploy 진행해 줘!", updated)
+    }
+
+    @Test fun `교정 맵이 비어 있거나 일치하는 단어가 없으면 원문을 그대로 반환한다`() {
+        val original = "그대로 유지되는 문장."
+        assertEquals(original, LastDictation.applyWordCorrections(original, emptyMap()))
+        assertEquals(original, LastDictation.applyWordCorrections(original, mapOf("없는단어" to "other")))
+    }
+
+    @Test fun `단어 추출은 특수 기호가 포함된 개발 용어를 하나의 토큰으로 유지한다`() {
+        assertEquals(
+            listOf("Next.js", "CI/CD", "머지"),
+            LastDictation.extractWords("Next.js, CI/CD 머지!"),
+        )
+    }
 }

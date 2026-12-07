@@ -624,9 +624,14 @@ object I18n {
         "Close" to "닫기",
         "Tap the word the recognizer got wrong, then type the correct spelling. We'll remember it for next time." to
             "잘못 인식된 단어를 누르고 올바른 표기를 입력하세요. 다음부터 기억해서 맞게 써요.",
+        "Tap each wrong word to edit it, then tap Save to remember them for next time." to
+            "잘못 인식된 단어를 각각 눌러 고친 뒤 저장을 누르면 다음부터 기억해서 맞게 써요.",
+        "Apply" to "적용",
+        "Save (%s)" to "저장 (%s)",
         "Correct \"%s\"" to "\"%s\" 고치기",
         "Correct spelling" to "올바른 표기",
         "Learned: %s → %s" to "학습됨: %s → %s",
+        "Learned %s words" to "%s개 단어를 학습했어요",
 
         // Phase 5: DeviceFit & AppUpdater
         "This phone is about %sMB short of free space for the speech model. Free some up and reopen Soksak, or the download will stop partway." to
