@@ -266,5 +266,22 @@ class VoxLockStreamTest {
         assertEquals(external, AudioRecorder.profileSlotForType(android.media.AudioDeviceInfo.TYPE_BLE_HEADSET, sdkInt = 34))
         assertEquals(builtin, AudioRecorder.profileSlotForType(android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC, sdkInt = 34))
         assertEquals(builtin, AudioRecorder.profileSlotForType(null, sdkInt = 34))
+
+        // 블루투스 통신 링크가 성립했을 때만 VOICE_COMMUNICATION, 그 외는 VOICE_RECOGNITION 사용
+        assertTrue(AudioRecorder.isBluetoothInputType(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, sdkInt = 34))
+        assertTrue(AudioRecorder.isBluetoothInputType(android.media.AudioDeviceInfo.TYPE_BLE_HEADSET, sdkInt = 34))
+        assertTrue(!AudioRecorder.isBluetoothInputType(android.media.AudioDeviceInfo.TYPE_USB_HEADSET, sdkInt = 34))
+        assertEquals(
+            android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            AudioRecorder.audioSourceForExternalDevice(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, btCommActive = true, sdkInt = 34),
+        )
+        assertEquals(
+            android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            AudioRecorder.audioSourceForExternalDevice(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, btCommActive = false, sdkInt = 34),
+        )
+        assertEquals(
+            android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            AudioRecorder.audioSourceForExternalDevice(android.media.AudioDeviceInfo.TYPE_USB_HEADSET, btCommActive = true, sdkInt = 34),
+        )
     }
 }

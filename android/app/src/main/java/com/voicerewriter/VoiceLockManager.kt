@@ -385,9 +385,17 @@ object VoiceLockManager {
             val vad = SileroVad.create(app)
             val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             var rec: AudioRecord? = null
-            var commDeviceSet = false
+            var extSession = AudioRecorder.ExternalMicSession(null, false, null)
             try {
                 if (stopped.get()) return@Thread
+                if (preferExternalMic) {
+                    extSession = AudioRecorder.prepareExternalMicSession(app, audioManager)
+                }
+                if (stopped.get()) return@Thread
+                val audioSource = AudioRecorder.audioSourceForExternalDevice(
+                    extSession.device?.type,
+                    extSession.btCommActive,
+                )
                 val sr = AudioRecorder.SAMPLE_RATE
                 val chunk = SileroVad.CHUNK // 512 samples (~32ms)
                 val winSamples = SpeakerGate.WIN_SAMPLES // 12800 samples (0.8s)
@@ -397,7 +405,7 @@ object VoiceLockManager {
                     sr * 2,
                 )
                 rec = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    audioSource,
                     sr,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -408,15 +416,14 @@ object VoiceLockManager {
                     return@Thread
                 }
                 if (preferExternalMic) {
-                    val (_, setComm) = AudioRecorder.applyExternalMicToRecord(audioManager, rec)
-                    commDeviceSet = setComm
+                    AudioRecorder.applyPreferredDevice(rec, extSession.device)
                 }
                 synchronized(recordLock) {
                     if (stopped.get()) return@Thread
                     activeRecord = rec
                 }
                 rec.startRecording()
-                var routedInfo = runCatching { rec.routedDevice }.getOrNull()
+                var routedInfo = AudioRecorder.awaitRoutedDevice(rec, expectExternal = preferExternalMic && extSession.device != null)
                 var routedLabel = if (routedInfo != null) AudioRecorder.formatDevice(routedInfo) else ""
                 var routedExternal = AudioRecorder.isExternalInputDevice(routedInfo)
 
@@ -520,9 +527,12 @@ object VoiceLockManager {
                     runCatching { rec.stop() }
                     runCatching { rec.release() }
                 }
-                if (commDeviceSet && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    runCatching { audioManager?.clearCommunicationDevice() }
-                }
+                AudioRecorder.releaseExternalMicSession(
+                    audioManager,
+                    extSession.btCommActive,
+                    extSession.previousAudioMode,
+                    extSession.legacyScoStarted,
+                )
                 runCatching { vad?.close() }
                 releaseEmbedder()
             }

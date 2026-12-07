@@ -1,7 +1,9 @@
 package com.voicerewriter
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
@@ -15,6 +17,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.core.content.ContextCompat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
@@ -30,6 +35,14 @@ import kotlin.math.sqrt
  * Requires the RECORD_AUDIO permission (the activity checks before start()).
  */
 class AudioRecorder(private val context: Context) {
+
+    /** 외부 마이크 라우팅 세션 상태(종료 시 통신 장치·오디오 모드 원복용). */
+    internal data class ExternalMicSession(
+        val device: AudioDeviceInfo?,
+        val btCommActive: Boolean,
+        val previousAudioMode: Int?,
+        val legacyScoStarted: Boolean = false,
+    )
 
     companion object {
         const val SAMPLE_RATE = 16_000 // Whisper is trained at 16 kHz
@@ -95,6 +108,193 @@ class AudioRecorder(private val context: Context) {
             activeSecondVadUsers.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
         }
 
+        /** 블루투스 SCO/BLE 통신 링크 성립 대기 상한(ms). */
+        private const val BT_COMM_CONNECT_TIMEOUT_MS = 1_500L
+
+        /** AudioDeviceInfo 타입이 블루투스(SCO/BLE) 마이크인지 판별한다. */
+        internal fun isBluetoothInputType(type: Int, sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                (sdkInt >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+
+        /**
+         * 외부 마이크 라우팅 시 사용할 [MediaRecorder.AudioSource]를 선택한다.
+         * 블루투스 SCO/BLE는 `MODE_IN_COMMUNICATION` + `setCommunicationDevice()`와 짝을 이루는
+         * `VOICE_COMMUNICATION`이어야 헤드셋 마이크로 라우팅된다.
+         */
+        internal fun audioSourceForExternalDevice(
+            extType: Int?,
+            btCommActive: Boolean,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+        ): Int = if (btCommActive && extType != null && isBluetoothInputType(extType, sdkInt)) {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        } else {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        }
+
+        /** Android 12+에서 블루투스 마이크 라우팅에 필요한 BLUETOOTH_CONNECT 권한 보유 여부. */
+        fun hasBluetoothConnectPermission(context: Context): Boolean =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+
+        /**
+         * 블루투스(SCO/BLE) 외부 마이크가 연결돼 있으면 `AudioRecord` 생성 전에 통신 오디오 모드와
+         * 통신 장치를 활성화하고 링크 성립까지 최대 [BT_COMM_CONNECT_TIMEOUT_MS] 대기한다.
+         * USB/유선 헤드셋은 통신 모드 전환 없이 장치 정보만 돌려준다.
+         */
+        internal fun prepareExternalMicSession(context: Context, am: AudioManager?): ExternalMicSession {
+            if (am == null) return ExternalMicSession(null, false, null)
+            val ext = findPreferredExternalInput(am) ?: return ExternalMicSession(null, false, null)
+            if (!isBluetoothInputType(ext.type, Build.VERSION.SDK_INT)) {
+                return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
+            }
+            if (!hasBluetoothConnectPermission(context)) {
+                Log.w("AudioRecorder", "BLUETOOTH_CONNECT permission not granted; cannot route BT mic")
+                return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
+            }
+            val savedMode = runCatching { am.mode }.getOrNull()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                var modeChanged = false
+                var commSet = false
+                try {
+                    if (savedMode != null && savedMode != AudioManager.MODE_IN_COMMUNICATION) {
+                        am.mode = AudioManager.MODE_IN_COMMUNICATION
+                        modeChanged = true
+                    }
+                    val commTarget = am.availableCommunicationDevices.firstOrNull {
+                        it.type == ext.type && (ext.address.isEmpty() || it.address == ext.address)
+                    } ?: am.availableCommunicationDevices.firstOrNull { it.type == ext.type }
+                    if (commTarget == null) {
+                        Log.w("AudioRecorder", "no matching communication device for ${formatDevice(ext)}")
+                        if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                        return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
+                    }
+                    val latch = CountDownLatch(1)
+                    val listener = AudioManager.OnCommunicationDeviceChangedListener { active ->
+                        if (active != null && active.type == commTarget.type) {
+                            latch.countDown()
+                        }
+                    }
+                    am.addOnCommunicationDeviceChangedListener(Runnable::run, listener)
+                    try {
+                        val accepted = am.setCommunicationDevice(commTarget)
+                        if (!accepted) {
+                            Log.w("AudioRecorder", "setCommunicationDevice(${formatDevice(commTarget)}) returned false")
+                            if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                            return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
+                        }
+                        commSet = true
+                        if (am.communicationDevice?.type != commTarget.type) {
+                            latch.await(BT_COMM_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        }
+                    } finally {
+                        runCatching { am.removeOnCommunicationDeviceChangedListener(listener) }
+                    }
+                    val activeType = runCatching { am.communicationDevice?.type }.getOrNull()
+                    if (activeType != commTarget.type) {
+                        Log.w(
+                            "AudioRecorder",
+                            "BT communication device did not become active in ${BT_COMM_CONNECT_TIMEOUT_MS}ms (active=$activeType, want=${commTarget.type})",
+                        )
+                        if (commSet) runCatching { am.clearCommunicationDevice() }
+                        if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                        return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
+                    }
+                    return ExternalMicSession(
+                        device = ext,
+                        btCommActive = true,
+                        previousAudioMode = if (modeChanged) savedMode else null,
+                    )
+                } catch (t: Throwable) {
+                    Log.w("AudioRecorder", "prepareExternalMicSession failed: ${t.message}")
+                    if (commSet) runCatching { am.clearCommunicationDevice() }
+                    if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                    return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
+                }
+            } else {
+                var modeChanged = false
+                var scoStarted = false
+                try {
+                    if (savedMode != null && savedMode != AudioManager.MODE_IN_COMMUNICATION) {
+                        am.mode = AudioManager.MODE_IN_COMMUNICATION
+                        modeChanged = true
+                    }
+                    @Suppress("DEPRECATION")
+                    am.startBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    am.isBluetoothScoOn = true
+                    scoStarted = true
+                    return ExternalMicSession(
+                        device = ext,
+                        btCommActive = true,
+                        previousAudioMode = if (modeChanged) savedMode else null,
+                        legacyScoStarted = true,
+                    )
+                } catch (t: Throwable) {
+                    Log.w("AudioRecorder", "legacy startBluetoothSco failed: ${t.message}")
+                    if (scoStarted) {
+                        @Suppress("DEPRECATION")
+                        runCatching { am.isBluetoothScoOn = false; am.stopBluetoothSco() }
+                    }
+                    if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                    return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
+                }
+            }
+        }
+
+        /** 녹음 종료·실패 시 [prepareExternalMicSession]에서 연 블루투스 통신 장치와 오디오 모드를 원복한다. */
+        internal fun releaseExternalMicSession(
+            am: AudioManager?,
+            btCommActive: Boolean,
+            previousAudioMode: Int?,
+            legacyScoStarted: Boolean,
+        ) {
+            if (am == null) return
+            if (btCommActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { am.clearCommunicationDevice() }
+            }
+            if (legacyScoStarted) {
+                @Suppress("DEPRECATION")
+                runCatching {
+                    am.isBluetoothScoOn = false
+                    am.stopBluetoothSco()
+                }
+            }
+            if (previousAudioMode != null) {
+                runCatching { am.mode = previousAudioMode }
+            }
+        }
+
+        /**
+         * 블루투스(BLE/SCO)·USB·유선 헤드셋 입력 장치가 있으면 [rec]에 선호 장치를 지정한다.
+         */
+        internal fun applyPreferredDevice(rec: AudioRecord, ext: AudioDeviceInfo?) {
+            if (ext == null) return
+            runCatching { rec.setPreferredDevice(ext) }.onFailure {
+                Log.d("AudioRecorder", "setPreferredDevice failed: ${it.message}")
+            }
+        }
+
+        /**
+         * `startRecording()` 직후 OS의 실제 입력 라우팅 장치를 읽는다.
+         * 블루투스 통신 링크 직후에는 첫 조회가 잠시 null·내장 마이크로 잡힐 수 있어 짧게 재확인한다.
+         */
+        internal fun awaitRoutedDevice(rec: AudioRecord, expectExternal: Boolean): AudioDeviceInfo? {
+            var dev = runCatching { rec.routedDevice }.getOrNull()
+            if (!expectExternal || isExternalInputDevice(dev)) return dev
+            repeat(10) {
+                try {
+                    Thread.sleep(30)
+                } catch (_: InterruptedException) {
+                    return dev
+                }
+                val next = runCatching { rec.routedDevice }.getOrNull()
+                if (next != null) dev = next
+                if (isExternalInputDevice(dev)) return dev
+            }
+            return dev
+        }
+
         /** AudioDeviceInfo 타입이 블루투스·USB·유선 등 외부 마이크인지 판별한다. */
         internal fun isExternalInputType(type: Int, sdkInt: Int = Build.VERSION.SDK_INT): Boolean = when {
             type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
@@ -146,37 +346,6 @@ class AudioRecorder(private val context: Context) {
             val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
             val ext = findPreferredExternalInput(am) ?: return null
             return formatDevice(ext)
-        }
-
-        /**
-         * 블루투스(BLE/SCO)·USB·유선 헤드셋 입력 장치가 있으면 [rec]에 우선 라우팅한다.
-         * 반환값: `(선택된 외부 장치, communicationDevice 설정 여부)`.
-         */
-        internal fun applyExternalMicToRecord(
-            am: AudioManager?,
-            rec: AudioRecord,
-        ): Pair<AudioDeviceInfo?, Boolean> {
-            if (am == null) return null to false
-            val ext = findPreferredExternalInput(am) ?: return null to false
-            var commSet = false
-            val isBluetooth = ext.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ext.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-            if (isBluetooth && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching {
-                    val commTarget = am.availableCommunicationDevices.firstOrNull {
-                        it.type == ext.type && (ext.address.isEmpty() || it.address == ext.address)
-                    } ?: am.availableCommunicationDevices.firstOrNull { it.type == ext.type }
-                    if (commTarget != null && am.setCommunicationDevice(commTarget)) {
-                        commSet = true
-                    }
-                }.onFailure {
-                    Log.d("AudioRecorder", "setCommunicationDevice failed: ${it.message}")
-                }
-            }
-            runCatching { rec.setPreferredDevice(ext) }.onFailure {
-                Log.d("AudioRecorder", "setPreferredDevice failed: ${it.message}")
-            }
-            return ext to commSet
         }
 
         internal fun formatDevice(dev: AudioDeviceInfo?): String {
@@ -242,6 +411,8 @@ class AudioRecorder(private val context: Context) {
     private var legacyAudioFocusHeld = false
     private val legacyFocusListener = AudioManager.OnAudioFocusChangeListener { }
     private var communicationDeviceSet = false
+    private var previousAudioMode: Int? = null
+    private var legacyScoStarted = false
     @Volatile private var activeSessionId = 0
     @Volatile private var silencedCallbackFired = false
 
@@ -652,6 +823,20 @@ class AudioRecorder(private val context: Context) {
         micVadTailLen = 0
         micSpeech = false
 
+        val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val extSession = if (preferExternalMic) {
+            prepareExternalMicSession(context, audioManager).also { session ->
+                synchronized(platformLock) {
+                    communicationDeviceSet = session.btCommActive
+                    previousAudioMode = session.previousAudioMode
+                    legacyScoStarted = session.legacyScoStarted
+                }
+            }
+        } else {
+            ExternalMicSession(null, false, null)
+        }
+        val audioSource = audioSourceForExternalDevice(extSession.device?.type, extSession.btCommActive)
+
         val frame = SileroVad.CHUNK // 512 samples; small reads → responsive VAD
         // 2초(64KB) 링 버퍼를 확보해 ONNX 추론 중 커널 오디오 버퍼 오버런을 막는다.
         val minBuf = max(
@@ -664,7 +849,7 @@ class AudioRecorder(private val context: Context) {
                 // 시스템이 마이크 사용을 부른 앱의 것으로 기록하고 그 앱의 권한을 확인한다.
                 AudioRecord.Builder()
                     .setContext(micContext)
-                    .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                    .setAudioSource(audioSource)
                     .setAudioFormat(
                         AudioFormat.Builder()
                             .setSampleRate(SAMPLE_RATE)
@@ -676,7 +861,7 @@ class AudioRecorder(private val context: Context) {
                     .build()
             } else {
                 AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    audioSource,
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -692,8 +877,8 @@ class AudioRecorder(private val context: Context) {
             throw IllegalStateException("Couldn't initialize the microphone.")
         }
 
-        // Android 10+: 사용자 정면 방향 지향성 힌트를 best-effort 적용 (속삭임 모드 제외).
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !quiet && !rawCaptureOnly) {
+        // Android 10+: 사용자 정면 방향 지향성 힌트를 best-effort 적용 (속삭임·외부 마이크 제외).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !quiet && !rawCaptureOnly && extSession.device == null) {
             runCatching {
                 rec.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER)
                 rec.setPreferredMicrophoneFieldDimension(0.7f)
@@ -702,15 +887,14 @@ class AudioRecorder(private val context: Context) {
             }
         }
 
-        val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val sessionId = rec.audioSessionId
         activeSessionId = sessionId
 
         try {
             requestAudioFocus(audioManager, audioFocusMode)
-            val preferredExt = if (preferExternalMic) {
-                applyExternalMicPreference(audioManager, rec)
-            } else null
+            if (preferExternalMic) {
+                applyPreferredDevice(rec, extSession.device)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 registerSilenceCallback(audioManager, sessionId, onSilenced)
             }
@@ -728,13 +912,13 @@ class AudioRecorder(private val context: Context) {
                     checkSilencedConfigs(activeConfigs, sessionId, onSilenced)
                 }
             }
-            val initialRouted = runCatching { rec.routedDevice }.getOrNull()
+            val initialRouted = awaitRoutedDevice(rec, expectExternal = preferExternalMic && extSession.device != null)
             if (initialRouted != null) {
                 lastRoutedDevice = formatDevice(initialRouted)
                 lastRoutedExternal = isExternalInputDevice(initialRouted)
             }
             // 실제 라우팅된 입력 장치(미확정 시 선호 지정한 외부 장치)에 따라 내장/외부 Voice Lock 슬롯을 자동 선택한다.
-            val slotDevice = initialRouted ?: preferredExt
+            val slotDevice = initialRouted ?: extSession.device
             val preferredSlot = profileSlotForType(slotDevice?.type)
 
             // rawCaptureOnly (voice enrollment) may still ask for the silence auto-stop; the audio is
@@ -1441,21 +1625,14 @@ class AudioRecorder(private val context: Context) {
         }
     }
 
-    /** 블루투스(BLE/SCO)·USB·유선 헤드셋 입력 장치가 있으면 우선 라우팅하고 선택 장치를 반환한다. */
-    private fun applyExternalMicPreference(am: AudioManager?, rec: AudioRecord): AudioDeviceInfo? {
-        val (ext, commSet) = applyExternalMicToRecord(am, rec)
-        if (commSet) {
-            synchronized(platformLock) { communicationDeviceSet = true }
-        }
-        return ext
-    }
-
-    /** 녹음 종료·취소·실패 시 무음화 콜백, 오디오 포커스, 블루투스 통신 장치를 일괄 정리한다. */
+    /** 녹음 종료·취소·실패 시 무음화 콜백, 오디오 포커스, 블루투스 통신 장치·오디오 모드를 일괄 정리한다. */
     private fun cleanupAudioPlatform() {
         val cb: AudioManager.AudioRecordingCallback?
         val focusReq: Any?
         val hadLegacyFocus: Boolean
         val hadCommDevice: Boolean
+        val prevMode: Int?
+        val hadLegacySco: Boolean
         synchronized(platformLock) {
             activeSessionId = 0
             cb = recordingCallback
@@ -1466,6 +1643,10 @@ class AudioRecorder(private val context: Context) {
             legacyAudioFocusHeld = false
             hadCommDevice = communicationDeviceSet
             communicationDeviceSet = false
+            prevMode = previousAudioMode
+            previousAudioMode = null
+            hadLegacySco = legacyScoStarted
+            legacyScoStarted = false
         }
         val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         if (cb != null) {
@@ -1478,8 +1659,6 @@ class AudioRecorder(private val context: Context) {
             @Suppress("DEPRECATION")
             runCatching { am.abandonAudioFocus(legacyFocusListener) }
         }
-        if (hadCommDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { am.clearCommunicationDevice() }
-        }
+        releaseExternalMicSession(am, hadCommDevice, prevMode, hadLegacySco)
     }
 }

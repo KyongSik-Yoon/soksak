@@ -357,6 +357,13 @@ internal fun SettingsScreen(
     }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> notifOn = granted }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> micGranted = granted }
+    var btConnectGranted by remember { mutableStateOf(AudioRecorder.hasBluetoothConnectPermission(context)) }
+    val btConnectLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        btConnectGranted = granted
+        if (!granted) {
+            vlErrorMsg = tr("Bluetooth permission is required to record from a Bluetooth mic.")
+        }
+    }
     val a11yLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         a11yEnabled = SetupUtils.accessibilityEnabled(context)
     }
@@ -481,6 +488,7 @@ internal fun SettingsScreen(
                     a11yEnabled = SetupUtils.accessibilityEnabled(context)
                     notifOn = SetupUtils.notificationsGranted(context)
                     micGranted = SetupUtils.micGranted(context)
+                    btConnectGranted = AudioRecorder.hasBluetoothConnectPermission(context)
                     val wanted = BubblePrefs.enabled(context) && SetupUtils.canDrawOverlays(context)
                     if (!BubbleService.isRunning && wanted) SetupUtils.startBubble(context)
                     // `isRunning` only flips in the service's onCreate, which hasn't happened yet on
@@ -1063,7 +1071,13 @@ internal fun SettingsScreen(
                         tr("Prefer Bluetooth or external mic"),
                         tr("Route recording to a connected Bluetooth or wired microphone when available"),
                         preferExternalMic,
-                    ) { preferExternalMic = it; persist() }
+                    ) { on ->
+                        preferExternalMic = on
+                        persist()
+                        if (on && !btConnectGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            btConnectLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                        }
+                    }
                     Divider()
                     ToggleRow(
                         tr("Quiet mode"),
@@ -1191,6 +1205,10 @@ internal fun SettingsScreen(
                 val slot = vlSelectedSlot
                 val requireExternal = slot == VoiceLockManager.ProfileSlot.EXTERNAL
                 if (requireExternal) {
+                    if (!btConnectGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        btConnectLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                        return
+                    }
                     val ext = AudioRecorder.connectedExternalInputName(context)
                     vlExtMicName = ext
                     if (ext == null) {
@@ -1201,42 +1219,51 @@ internal fun SettingsScreen(
                 vlErrorMsg = null
                 vlEnrollSec = 0f
                 vlEnrollLevel = 0f
-                try {
-                    enrollRecorder.start(
-                        vadAutoStop = true,
-                        hangoverSeconds = VoiceEnrollment.CLIP_AUTO_STOP_S,
-                        rawCaptureOnly = true,
-                        preferExternalMic = requireExternal,
-                        onAutoStop = { finishVoiceEnroll() },
-                    )
+                vlEnrollRecording = true
+                uiScope.launch {
+                    val startErr = withContext(Dispatchers.IO) {
+                        runCatching {
+                            enrollRecorder.start(
+                                vadAutoStop = true,
+                                hangoverSeconds = VoiceEnrollment.CLIP_AUTO_STOP_S,
+                                rawCaptureOnly = true,
+                                preferExternalMic = requireExternal,
+                                onAutoStop = { finishVoiceEnroll() },
+                            )
+                        }.exceptionOrNull()
+                    }
+                    if (!vlEnrollRecording) {
+                        if (startErr == null) withContext(Dispatchers.IO) { enrollRecorder.cancel() }
+                        return@launch
+                    }
+                    if (startErr != null) {
+                        vlEnrollRecording = false
+                        vlErrorMsg = startErr.message ?: tr("Couldn't start the mic.")
+                        return@launch
+                    }
                     if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
-                        enrollRecorder.cancel()
+                        vlEnrollRecording = false
+                        withContext(Dispatchers.IO) { enrollRecorder.cancel() }
                         vlErrorMsg = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
-                        return
+                        return@launch
                     }
-                    vlEnrollRecording = true
-                    uiScope.launch {
-                        val startedAt = System.currentTimeMillis()
-                        while (vlEnrollRecording && enrollRecorder.isRecording) {
-                            if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
-                                vlEnrollRecording = false
-                                enrollRecorder.cancel()
-                                vlErrorMsg = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
-                                break
-                            }
-                            val sec = (System.currentTimeMillis() - startedAt) / 1000f
-                            vlEnrollSec = sec
-                            vlEnrollLevel = AudioRecorder.level(enrollRecorder.amplitude())
-                            if (sec >= VoiceEnrollment.CLIP_MAX_S) {
-                                finishVoiceEnroll()
-                                break
-                            }
-                            delay(55)
+                    val startedAt = System.currentTimeMillis()
+                    while (vlEnrollRecording && enrollRecorder.isRecording) {
+                        if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                            vlEnrollRecording = false
+                            withContext(Dispatchers.IO) { enrollRecorder.cancel() }
+                            vlErrorMsg = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                            break
                         }
+                        val sec = (System.currentTimeMillis() - startedAt) / 1000f
+                        vlEnrollSec = sec
+                        vlEnrollLevel = AudioRecorder.level(enrollRecorder.amplitude())
+                        if (sec >= VoiceEnrollment.CLIP_MAX_S) {
+                            finishVoiceEnroll()
+                            break
+                        }
+                        delay(55)
                     }
-                } catch (e: Exception) {
-                    vlEnrollRecording = false
-                    vlErrorMsg = e.message ?: tr("Couldn't start the mic.")
                 }
             }
 
@@ -1515,6 +1542,10 @@ internal fun SettingsScreen(
                     }
                     if (vlEnrollRecording || vlEnrolling || vlAppendRecording || vlAppending) return
                     val slot = vlSelectedSlot
+                    if (slot == VoiceLockManager.ProfileSlot.EXTERNAL && !btConnectGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        btConnectLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                        return
+                    }
                     vlLiveError = null
                     vlLiveHasReading = false
                     vlLiveSim = 0f
@@ -1557,6 +1588,10 @@ internal fun SettingsScreen(
                     val slot = vlSelectedSlot
                     val requireExternal = slot == VoiceLockManager.ProfileSlot.EXTERNAL
                     if (requireExternal) {
+                        if (!btConnectGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            btConnectLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                            return
+                        }
                         val ext = AudioRecorder.connectedExternalInputName(context)
                         vlExtMicName = ext
                         if (ext == null) {
@@ -1566,57 +1601,66 @@ internal fun SettingsScreen(
                     }
                     vlAppendStatus = null
                     vlAppendSec = 0f
-                    try {
-                        enrollRecorder.start(
-                            vadAutoStop = false,
-                            rawCaptureOnly = true,
-                            preferExternalMic = requireExternal,
-                        )
-                        if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
-                            enrollRecorder.cancel()
-                            vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
-                            return
+                    vlAppendRecording = true
+                    uiScope.launch {
+                        val startErr = withContext(Dispatchers.IO) {
+                            runCatching {
+                                enrollRecorder.start(
+                                    vadAutoStop = false,
+                                    rawCaptureOnly = true,
+                                    preferExternalMic = requireExternal,
+                                )
+                            }.exceptionOrNull()
                         }
-                        vlAppendRecording = true
-                        uiScope.launch {
-                            val startedAt = System.currentTimeMillis()
-                            while (vlAppendRecording && enrollRecorder.isRecording) {
-                                if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
-                                    vlAppendRecording = false
-                                    enrollRecorder.cancel()
-                                    vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
-                                    return@launch
-                                }
-                                val sec = (System.currentTimeMillis() - startedAt) / 1000f
-                                vlAppendSec = sec.coerceAtMost(3f)
-                                if (sec >= 3f) break
-                                delay(55)
-                            }
-                            if (!vlAppendRecording) return@launch
+                        if (!vlAppendRecording) {
+                            if (startErr == null) withContext(Dispatchers.IO) { enrollRecorder.cancel() }
+                            return@launch
+                        }
+                        if (startErr != null) {
                             vlAppendRecording = false
-                            vlAppending = true
-                            val samples = withContext(Dispatchers.IO) { enrollRecorder.stop() }
-                            val routedExternal = enrollRecorder.lastRoutedExternal
-                            if (requireExternal && !routedExternal) {
-                                vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
-                            } else if (samples == null || samples.isEmpty()) {
-                                vlAppendStatus = tr("Didn't catch enough of your voice. Please read the phrase again.")
-                            } else {
-                                val result = withContext(Dispatchers.IO) {
-                                    VoiceLockManager.appendProfileSample(context, samples, slot = slot)
-                                }
-                                result.onSuccess { sim ->
-                                    vlAppendStatus = trf("Profile updated (similarity %s).", "%.2f".format(sim))
-                                    Toast.makeText(context, vlAppendStatus, Toast.LENGTH_SHORT).show()
-                                }.onFailure { err ->
-                                    vlAppendStatus = tr(err.message ?: "Failed to save voice profile.")
-                                }
-                            }
-                            vlAppending = false
+                            vlAppendStatus = startErr.message ?: tr("Couldn't start the mic.")
+                            return@launch
                         }
-                    } catch (e: Exception) {
+                        if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                            vlAppendRecording = false
+                            withContext(Dispatchers.IO) { enrollRecorder.cancel() }
+                            vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                            return@launch
+                        }
+                        val startedAt = System.currentTimeMillis()
+                        while (vlAppendRecording && enrollRecorder.isRecording) {
+                            if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                                vlAppendRecording = false
+                                withContext(Dispatchers.IO) { enrollRecorder.cancel() }
+                                vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                                return@launch
+                            }
+                            val sec = (System.currentTimeMillis() - startedAt) / 1000f
+                            vlAppendSec = sec.coerceAtMost(3f)
+                            if (sec >= 3f) break
+                            delay(55)
+                        }
+                        if (!vlAppendRecording) return@launch
                         vlAppendRecording = false
-                        vlAppendStatus = e.message ?: tr("Couldn't start the mic.")
+                        vlAppending = true
+                        val samples = withContext(Dispatchers.IO) { enrollRecorder.stop() }
+                        val routedExternal = enrollRecorder.lastRoutedExternal
+                        if (requireExternal && !routedExternal) {
+                            vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                        } else if (samples == null || samples.isEmpty()) {
+                            vlAppendStatus = tr("Didn't catch enough of your voice. Please read the phrase again.")
+                        } else {
+                            val result = withContext(Dispatchers.IO) {
+                                VoiceLockManager.appendProfileSample(context, samples, slot = slot)
+                            }
+                            result.onSuccess { sim ->
+                                vlAppendStatus = trf("Profile updated (similarity %s).", "%.2f".format(sim))
+                                Toast.makeText(context, vlAppendStatus, Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                vlAppendStatus = tr(err.message ?: "Failed to save voice profile.")
+                            }
+                        }
+                        vlAppending = false
                     }
                 }
 
