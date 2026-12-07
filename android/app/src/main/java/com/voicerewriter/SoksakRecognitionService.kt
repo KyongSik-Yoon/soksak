@@ -3,10 +3,8 @@ package com.voicerewriter
 import android.content.Context
 import android.content.ContextParams
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
 import android.speech.RecognitionService
@@ -26,24 +24,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** 인식 요청 하나를 어떻게 다룰지 정하는 규칙. 안드로이드 없이 시험할 수 있게 따로 둔다. */
+/** 인식 요청의 결과를 부른 앱에 어떻게 알릴지. 안드로이드 없이 시험할 수 있게 따로 둔다. */
 internal object RecognitionPolicy {
-    /** 부르는 앱이 마이크 여는 방식을 고르는 extra. 없으면 [MIC_ATTRIBUTED]. */
-    const val EXTRA_MIC_MODE = "io.github.kyongsikyoon.soksak.extra.MIC_MODE"
-
-    /** 부른 앱에 귀속된 컨텍스트로 연다(문서가 권하는 방식): 시스템이 부른 앱의 마이크 권한·상태를 확인한다. */
-    const val MIC_ATTRIBUTED = "attributed"
-
-    /** 속삭 자신의 마이크로 연다. 속삭이 마이크를 쓸 수 있는 상태면 부른 앱의 상태와 무관하게 열린다. */
-    const val MIC_PLAIN = "plain"
-
-    /**
-     * 귀속 컨텍스트로 열지. [MIC_PLAIN]은 속삭의 마이크 자격을 빌려주는 것이라 — 백그라운드라서 마이크를 못 여는 앱도
-     * 속삭을 거치면 듣게 된다 — 속삭과 같은 키로 서명한 앱([sameSigner])에게만 들어준다. API 31 미만에는 귀속 방식이 없다.
-     */
-    fun attributed(requested: String?, sameSigner: Boolean, sdk: Int): Boolean =
-        sdk >= Build.VERSION_CODES.S && !(requested == MIC_PLAIN && sameSigner)
-
     /** 글이 나오지 않은 요청에 돌려줄 오류: 화자 게이트가 남의 목소리로 본 말은 "못 알아들음", 말이 없었으면 "말 없음". */
     fun emptyError(gateRejected: Boolean): Int =
         if (gateRejected) SpeechRecognizer.ERROR_NO_MATCH else SpeechRecognizer.ERROR_SPEECH_TIMEOUT
@@ -58,13 +40,19 @@ internal object RecognitionPolicy {
  * 받아쓴 글을 **부른 앱에만** 돌려준다 — 입력창에 넣지 않고, PC 로 보내지 않고, 기록에 남기지 않는다.
  *
  * 한 번에 하나만 듣는다. 버블 받아쓰기가 진행 중이면 바쁘다고 답한다.
+ *
+ * 마이크는 부른 앱에 귀속된 컨텍스트로 연다(Android 12+). 이때 시스템은 속삭 자신의 마이크 자격도 본다:
+ * 속삭은 화면에 없는 채로 불리므로, 자격이 없으면 마이크는 열리되 곧바로 무음 처리된다. 시스템이 인식 서비스를
+ * 그 자격과 함께 묶어 주는 경우는 셋(기본 음성 인식기로 지정됨, 기기의 온디바이스 인식기, 선탑재 앱)이고, 따로 설치한
+ * 앱이 될 수 있는 것은 첫째뿐이다. API 35 에뮬레이터에서 본 것: 지정 전에는 무음 처리, 지정 후에는 무음 처리되지 않음.
+ * 아직 보지 못한 것: 부른 앱 쪽 자격이 없을 때의 동작, 속삭의 마이크 서비스(버블)가 떠 있을 때 지정 없이도 되는지.
  */
 class SoksakRecognitionService : RecognitionService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var take: Take? = null
 
-    private class Take(val callback: Callback, val attributed: Boolean) {
+    private class Take(val callback: Callback) {
         var recorder: AudioRecorder? = null
         var settings: Settings? = null
         var job: Job? = null
@@ -78,17 +66,13 @@ class SoksakRecognitionService : RecognitionService() {
             callback.safely { error(SpeechRecognizer.ERROR_RECOGNIZER_BUSY) }
             return
         }
-        val uid = callback.callingUid
-        val sameSigner = packageManager.checkSignatures(Process.myUid(), uid) == PackageManager.SIGNATURE_MATCH
-        val attributed = RecognitionPolicy.attributed(
-            intent.getStringExtra(RecognitionPolicy.EXTRA_MIC_MODE), sameSigner, Build.VERSION.SDK_INT,
-        )
         // 귀속 컨텍스트는 이 콜백 안에서 만들어야 한다: 기반 클래스가 이 콜백이 끝나는 순간 그것을 만들었는지 보고,
-        // 만들지 않았으면 부른 앱의 마이크 사용을 스스로 기록한다(그러면 마이크를 여는 쪽은 속삭 자신이어야 한다).
-        val micContext = if (attributed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) attributionContext(callback) else null
-        val t = Take(callback, attributed)
+        // 만들지 않았으면 부른 앱의 마이크 사용을 스스로 기록하려 든다. 그 길로는 API 35 에뮬레이터에서 요청이
+        // INSUFFICIENT_PERMISSIONS 로 끝났다(로그로는 속삭에게 부른 앱이 보이지 않는 패키지 가시성 문제로 보인다).
+        val micContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) attributionContext(callback) else null
+        val t = Take(callback)
         take = t
-        Log.i(TAG, "start: caller uid $uid, mic ${t.micLabel()}, same signer $sameSigner")
+        Log.i(TAG, "start: caller uid ${callback.callingUid}")
         t.job = scope.launch { listen(t, micContext) }
     }
 
@@ -132,10 +116,14 @@ class SoksakRecognitionService : RecognitionService() {
                     onAutoStop = { finish(t) },
                     audioFocusMode = s.audioFocusMode,
                     preferExternalMic = s.preferExternalMic,
-                    onSilenced = { scope.launch { fail(t, SpeechRecognizer.ERROR_AUDIO, "another app took the microphone") } },
+                    onSilenced = {
+                        scope.launch {
+                            fail(t, SpeechRecognizer.ERROR_AUDIO, "the system silenced the microphone: another app took it, or Soksak or the caller may not record right now")
+                        }
+                    },
                     micContext = micContext,
                 )
-            }.onFailure { Log.w(TAG, "recorder failed to start (mic ${t.micLabel()})", it) }.isSuccess
+            }.onFailure { Log.w(TAG, "recorder failed to start", it) }.isSuccess
         }
         if (take !== t) {
             if (rec.isRecording) withContext(Dispatchers.Default) { rec.cancel() }
@@ -172,7 +160,8 @@ class SoksakRecognitionService : RecognitionService() {
         val rec = t.recorder
         val s = t.settings
         if (rec == null || s == null) {
-            drop(t, "stopped before the microphone opened")
+            // 조용히 버리면 부른 쪽은 결과를 끝없이 기다린다.
+            fail(t, SpeechRecognizer.ERROR_SPEECH_TIMEOUT, "stopped before the microphone opened")
             return
         }
         t.finishing = true
@@ -203,7 +192,7 @@ class SoksakRecognitionService : RecognitionService() {
                 // 받아쓴 글은 로그에 남기지 않는다. 길이만.
                 Log.i(
                     TAG,
-                    "done: mic ${t.micLabel()}, ${"%.1f".format(samples.size / AudioRecorder.SAMPLE_RATE.toFloat())}s audio, " +
+                    "done: ${"%.1f".format(samples.size / AudioRecorder.SAMPLE_RATE.toFloat())}s audio, " +
                         "${text.length} chars, ${SystemClock.elapsedRealtime() - stoppedAt} ms after stop, model ${s.sttModel}",
                 )
                 t.callback.safely {
@@ -227,7 +216,7 @@ class SoksakRecognitionService : RecognitionService() {
     private fun fail(t: Take, error: Int, why: String) {
         if (take !== t) return
         take = null
-        Log.w(TAG, "error $error: $why (mic ${t.micLabel()}, ${SystemClock.elapsedRealtime() - t.startedAt} ms in)")
+        Log.w(TAG, "error $error: $why (${SystemClock.elapsedRealtime() - t.startedAt} ms in)")
         closeRecorder(t)
         t.callback.safely { error(error) }
     }
@@ -247,8 +236,6 @@ class SoksakRecognitionService : RecognitionService() {
         // cancel() 은 녹음 스레드가 끝나기를 기다린다. 서비스가 내려간 뒤에도 끝까지 돌아야 해서 scope 밖에서 돌린다.
         Thread({ runCatching { rec.cancel() } }, "soksak-recognition-close").start()
     }
-
-    private fun Take.micLabel(): String = if (attributed) RecognitionPolicy.MIC_ATTRIBUTED else RecognitionPolicy.MIC_PLAIN
 
     private inline fun Callback.safely(block: Callback.() -> Unit) {
         try {
