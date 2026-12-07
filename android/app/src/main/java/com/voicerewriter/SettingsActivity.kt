@@ -2400,11 +2400,11 @@ private fun launchOrNotify(context: Context, intent: Intent, fallback: String) {
     }
 }
 
-private val DEV_VERSION_RE = Regex("""^(.+)-dev\.(\d+)$""")
+private val VERSION_BUILD_RE = Regex("""^(.+?)(?:-dev\.|\+)(\d+)$""")
 
-/** "1.6.0-dev.15" -> "1.6.0 · build 15"; anything else unchanged. */
-private fun prettyVersion(raw: String): String =
-    DEV_VERSION_RE.find(raw)?.let { "${it.groupValues[1]} · build ${it.groupValues[2]}" } ?: raw
+/** "1.0.0+208" 또는 구 "1.6.0-dev.15" -> "1.0.0 · build 208"; 그 외 원문 유지. */
+internal fun prettyVersion(raw: String): String =
+    VERSION_BUILD_RE.find(raw)?.let { "${it.groupValues[1]} · build ${it.groupValues[2]}" } ?: raw
 
 private fun appVersion(context: Context): String = try {
     val raw = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"

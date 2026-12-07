@@ -76,12 +76,14 @@ object CodePatchRuntime {
         return if (r > 0) maxOf(apkVersionCode, VERSION_BASE + r) else apkVersionCode
     }
 
-    /** 패치 적용 중이면 "1.6.0-dev.<activeRun>" 형태로 버전 문자열의 빌드 번호를 갱신한다. */
-    fun effectiveVersionName(apkVersionName: String): String {
-        val r = activeRun
-        if (r <= 0) return apkVersionName
-        val m = Regex("""^(.+)-dev\.(\d+)$""").find(apkVersionName)
-        return if (m != null) "${m.groupValues[1]}-dev.$r" else "$apkVersionName-dev.$r"
+    /** 패치 적용 중이면 "1.0.0+<activeRun>" 형태로 버전 문자열의 빌드 번호를 갱신한다. */
+    fun effectiveVersionName(apkVersionName: String): String =
+        formatVersionName(apkVersionName, activeRun)
+
+    internal fun formatVersionName(apkVersionName: String, patchRun: Int): String {
+        if (patchRun <= 0) return apkVersionName
+        val m = Regex("""^(.+?)(?:-dev\.|\+)(\d+)$""").find(apkVersionName)
+        return if (m != null) "${m.groupValues[1]}+$patchRun" else "$apkVersionName+$patchRun"
     }
 
     internal fun isAuxiliaryProcess(processName: String?): Boolean =

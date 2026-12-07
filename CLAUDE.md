@@ -42,9 +42,9 @@
 로컬 확인: SDK는 `~/Android/Sdk`(`android/local.properties`, gitignore), JDK 25(CI와 동일, 컴파일 대상은 Java 17) → `cd android && ./gradlew :app:assembleRelease :app:testReleaseUnitTest`.
 로컬 APK에는 sherpa JNI가 없어(CI `sherpa-qnn` 잡 산출물) NPU 모델은 동작하지 않는다.
 1. `main`에 push(`*.md`, `.claude/**`, `scripts/**`, `docs/**`, `daemon/**`, 벤치·모델 워크플로만 바뀐 경우 제외) → `.github/workflows/ci.yml`(`concurrency` 그룹 `android-ci-<ref>`로 릴리스 순서 직렬화)의 "Android build & unit tests"가 `scripts/check-harness-refs.sh` 검증 후 `:app:assembleRelease :app:packageCodePatch :app:testReleaseUnitTest` 실행 (~4.5분).
-2. 성공하면 Release `build-<run_number>`에 `soksak-dev-<run>.apk`, `soksak-patch-<run>.json`, `soksak-patch-<run>.dex.gz`를 올리고 최근 5개만 남긴다.
-   versionCode = `1000 + run`, versionName = `1.6.0-dev.<run>` (`android/app/build.gradle.kts`).
-  설정 화면에는 `1.6.0 · build N`으로 보인다. `1.6.0`은 원본 기반 버전 그대로 두기로 결정(2026-11-08) — 바꾸지 않는다.
+2. 성공하면 Release `build-<run_number>`(제목 `Soksak <version> (build <run>)`, 구버전 자동 업데이트 무중단 호환용 태그 유지)에 `soksak-<version>.apk`, `soksak-patch-<run>.json`, `soksak-patch-<run>.dex.gz`를 올리고 최근 5개만 남긴다.
+   versionCode = `1000 + run`, versionName = `<version>+<run>` (`android/gradle.properties`의 `soksak.version`, 현재 `1.0.0` — 2026-12-07 정식 1.0.0 전환).
+   설정 화면에는 `1.0.0 · build N`으로 보인다.
 3. 폰의 앱이 Home에 돌아올 때 새 빌드를 감지해 업데이트 창과 배너를 띄운다 (`UpdatePrompt.kt`, `AppUpdater.kt`).
 - 의존성: `settings.gradle.kts`가 Google의 Maven Central 미러를 Central보다 먼저 쓰고, 미사용 `flatDir`은 제거했다. Central은 Kotlin 컴파일러 jar를 GitHub
   릴리스 다운로드로 넘기는데, 그게 504를 내던 2026-11-08 저녁 내내 CI가 실패했다. sherpa는 AAR을 쓰지 않고 CI `sherpa-qnn` 잡이 컴파일용 QNN 헤더(`qnn-include`)만 `gh release download`(토큰)로 받아 JNI를 빌드한다.

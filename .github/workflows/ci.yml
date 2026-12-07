@@ -162,13 +162,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          APP_VERSION=$(grep '^soksak.version=' android/gradle.properties | cut -d= -f2 | tr -d '[:space:]')
+          APP_VERSION="${APP_VERSION:-1.0.0}"
           TAG="build-${GITHUB_RUN_NUMBER}"
-          APK="soksak-dev-${GITHUB_RUN_NUMBER}.apk"
+          APK="soksak-${APP_VERSION}.apk"
           PATCH_JSON="android/app/build/outputs/code-patch/release/soksak-patch-${GITHUB_RUN_NUMBER}.json"
           PATCH_GZ="android/app/build/outputs/code-patch/release/soksak-patch-${GITHUB_RUN_NUMBER}.dex.gz"
           cp android/app/build/outputs/apk/release/app-release.apk "$APK"
           gh release create "$TAG" "$APK" "$PATCH_JSON" "$PATCH_GZ" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Dev build ${GITHUB_RUN_NUMBER}" \
+            --title "Soksak ${APP_VERSION} (build ${GITHUB_RUN_NUMBER})" \
             --notes "$(git log -1 --format=%s)"
           gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
             --jq '[.[] | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[5:] | .[].tagName' |

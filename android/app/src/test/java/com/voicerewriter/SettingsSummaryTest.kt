@@ -81,4 +81,23 @@ class SettingsSummaryTest {
             friendlyTranscriptionError(IllegalStateException("native decode failed")),
         )
     }
+
+    @Test
+    fun `버전 문자열은 정식 빌드 메타데이터와 구 dev 표기를 모두 읽기 좋게 변환한다`() {
+        assertEquals("1.0.0 · build 208", prettyVersion("1.0.0+208"))
+        assertEquals("1.6.0 · build 15", prettyVersion("1.6.0-dev.15"))
+        assertEquals("1.0.0", prettyVersion("1.0.0"))
+        assertEquals(
+            "1.0.0+209",
+            com.voicerewriter.patch.CodePatchRuntime.formatVersionName("1.0.0+208", 209),
+        )
+        assertEquals(
+            "1.0.0+209",
+            com.voicerewriter.patch.CodePatchRuntime.formatVersionName("1.0.0", 209),
+        )
+        assertEquals(
+            "1.6.0+209",
+            com.voicerewriter.patch.CodePatchRuntime.formatVersionName("1.6.0-dev.205", 209),
+        )
+    }
 }
