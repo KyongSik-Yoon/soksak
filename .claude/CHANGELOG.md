@@ -3,6 +3,10 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-07 — 정식 1.0.0 버전 체계 전환 (`d546748`, build-208)
+- `android/gradle.properties`에 `soksak.version=1.0.0`을 단일 버전 소스로 두고, APK `versionName`을 `1.0.0+<run>`(설정 표시 `1.0.0 · build N`), 릴리스 APK 파일명을 `soksak-1.0.0.apk`, GitHub Release 제목을 `Soksak 1.0.0 (build N)`으로 전환했다.
+- 구버전 앱의 자동 업데이트 무중단 호환을 위해 `versionCode = 1000 + run`과 Release 태그 `build-<run>`은 그대로 유지했으며, `CodePatchRuntime.effectiveVersionName`과 `SettingsActivity.prettyVersion`이 새 `+<run>`과 구 `-dev.<run>`을 모두 지원하도록 보강했다. 이번 빌드만 버전·패치 부트스트랩 변경으로 전체 APK 업데이트 1회가 필요하며, 이후 `1.0.0` 순수 Kotlin 변경은 다시 동적 코드 패치로 바로 반영된다. 폰 확인 전.
+
 ## 2026-12-07 — 방금 말 고치기 다중 단어 편집·일괄 학습 및 재진입 수정 유지 (`66f5ff0`, build-207)
 - `FixDictationActivity`에서 단어 하나를 수정하자마자 창이 닫히던 기존 동작을 개선해, 여러 단어 칩을 연속으로 눌러 수정(`원래 → 수정` 강조 표시, 재탭 수정·원복, 키보드 완료 지원)한 뒤 하단 `저장 (N)`으로 `VocabRepository.learnAliases` 일괄 학습 후 닫히도록 변경했다.
 - `LastDictation`에 되돌리기(Undo)용 원본 삽입 텍스트(`get`)와 분리된 고치기 표시용 텍스트(`getForFix`/`setFixed`)를 추가해, 저장 후 다시 "방금 말 고치기"를 열어도 수정된 문장이 유지되면서 버블 되돌리기는 깨지지 않도록 했다. 순수 Kotlin 변경이라 `build-205` 이상에서 동적 코드 패치로 바로 반영된다. 폰 확인(2026-12-07): 정상 동작 확인.
