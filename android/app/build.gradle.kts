@@ -37,6 +37,9 @@ android {
         val appVersion = (project.findProperty("soksak.version") as? String)?.trim().orEmpty().ifEmpty { "1.0.0" }
         versionCode = if (ciRun != null) 1000 + ciRun else 10
         versionName = if (ciRun != null) "$appVersion+$ciRun" else appVersion
+        // 시험용: `-Psoksak.idSuffix=.lab` 로 지으면 폰에 쓰는 앱 옆에 따로 깔린다(설정·모델·권한이 별개).
+        (project.findProperty("soksak.idSuffix") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { applicationIdSuffix = it }
         ndk {
             // Device is arm64; whisper.cpp and onnxruntime (Silero VAD) ship arm64-v8a.
             // Restricting here keeps the APK from bundling unused ABIs.

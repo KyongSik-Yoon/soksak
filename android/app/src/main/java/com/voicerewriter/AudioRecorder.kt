@@ -478,6 +478,9 @@ class AudioRecorder(private val context: Context) {
      * [quiet] (Quiet mode, for whispering): Silero is not used at all. Auto-stop goes by
      * loudness over the room ([QuietSpeechDetector]) and nothing is trimmed, so whispered
      * words at either end are kept.
+     *
+     * [micContext] (API 31+): open the microphone through this context instead of the app's own.
+     * [SoksakRecognitionService] passes one attributed to the app it records for.
      */
     @SuppressLint("MissingPermission")
     fun start(
@@ -491,6 +494,7 @@ class AudioRecorder(private val context: Context) {
         audioFocusMode: String = AUDIO_FOCUS_OFF,
         preferExternalMic: Boolean = false,
         onSilenced: (() -> Unit)? = null,
+        micContext: Context? = null,
     ) {
         if (recording) return
         streamingAttached = false
@@ -581,13 +585,30 @@ class AudioRecorder(private val context: Context) {
             max(frame * 8, SAMPLE_RATE * 2 * 2),
         )
         val rec = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf,
-            )
+            if (micContext != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // 다른 앱 대신 여는 마이크([SoksakRecognitionService]): 그 앱에 귀속된 컨텍스트로 열어야
+                // 시스템이 마이크 사용을 부른 앱의 것으로 기록하고 그 앱의 권한을 확인한다.
+                AudioRecord.Builder()
+                    .setContext(micContext)
+                    .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(SAMPLE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(minBuf)
+                    .build()
+            } else {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf,
+                )
+            }
         } catch (t: Throwable) {
             cleanupStartFailure()
             throw t

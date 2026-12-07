@@ -1,0 +1,269 @@
+package com.voicerewriter
+
+import android.content.Context
+import android.content.ContextParams
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Process
+import android.os.RemoteException
+import android.os.SystemClock
+import android.speech.RecognitionService
+import android.speech.SpeechRecognizer
+import android.util.Log
+import androidx.annotation.RequiresApi
+import com.voicerewriter.textproc.VocabCorrector
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** 인식 요청 하나를 어떻게 다룰지 정하는 규칙. 안드로이드 없이 시험할 수 있게 따로 둔다. */
+internal object RecognitionPolicy {
+    /** 부르는 앱이 마이크 여는 방식을 고르는 extra. 없으면 [MIC_ATTRIBUTED]. */
+    const val EXTRA_MIC_MODE = "io.github.kyongsikyoon.soksak.extra.MIC_MODE"
+
+    /** 부른 앱에 귀속된 컨텍스트로 연다(문서가 권하는 방식): 시스템이 부른 앱의 마이크 권한·상태를 확인한다. */
+    const val MIC_ATTRIBUTED = "attributed"
+
+    /** 속삭 자신의 마이크로 연다. 속삭이 마이크를 쓸 수 있는 상태면 부른 앱의 상태와 무관하게 열린다. */
+    const val MIC_PLAIN = "plain"
+
+    /**
+     * 귀속 컨텍스트로 열지. [MIC_PLAIN]은 속삭의 마이크 자격을 빌려주는 것이라 — 백그라운드라서 마이크를 못 여는 앱도
+     * 속삭을 거치면 듣게 된다 — 속삭과 같은 키로 서명한 앱([sameSigner])에게만 들어준다. API 31 미만에는 귀속 방식이 없다.
+     */
+    fun attributed(requested: String?, sameSigner: Boolean, sdk: Int): Boolean =
+        sdk >= Build.VERSION_CODES.S && !(requested == MIC_PLAIN && sameSigner)
+
+    /** 글이 나오지 않은 요청에 돌려줄 오류: 화자 게이트가 남의 목소리로 본 말은 "못 알아들음", 말이 없었으면 "말 없음". */
+    fun emptyError(gateRejected: Boolean): Int =
+        if (gateRejected) SpeechRecognizer.ERROR_NO_MATCH else SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+
+    /** 마이크 최고 진폭(0..32767)을 듣는 쪽에 알리는 dB 값으로. 무음은 -90. */
+    fun rmsDb(peak: Int): Float =
+        (20.0 * kotlin.math.log10(peak.coerceIn(1, 32767) / 32768.0)).toFloat().coerceAtLeast(-90f)
+}
+
+/**
+ * 다른 앱이 [SpeechRecognizer]로 부르는 속삭의 음성 인식. 버블 받아쓰기와 같은 녹음기·모델·단어장을 쓰고,
+ * 받아쓴 글을 **부른 앱에만** 돌려준다 — 입력창에 넣지 않고, PC 로 보내지 않고, 기록에 남기지 않는다.
+ *
+ * 한 번에 하나만 듣는다. 버블 받아쓰기가 진행 중이면 바쁘다고 답한다.
+ */
+class SoksakRecognitionService : RecognitionService() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var take: Take? = null
+
+    private class Take(val callback: Callback, val attributed: Boolean) {
+        var recorder: AudioRecorder? = null
+        var settings: Settings? = null
+        var job: Job? = null
+        var finishing = false
+        val startedAt = SystemClock.elapsedRealtime()
+    }
+
+    override fun onStartListening(intent: Intent, callback: Callback) {
+        if (take != null || HeadlessDictation.active || BubbleService.recordingStopper != null) {
+            Log.i(TAG, "busy: another take is running")
+            callback.safely { error(SpeechRecognizer.ERROR_RECOGNIZER_BUSY) }
+            return
+        }
+        val uid = callback.callingUid
+        val sameSigner = packageManager.checkSignatures(Process.myUid(), uid) == PackageManager.SIGNATURE_MATCH
+        val attributed = RecognitionPolicy.attributed(
+            intent.getStringExtra(RecognitionPolicy.EXTRA_MIC_MODE), sameSigner, Build.VERSION.SDK_INT,
+        )
+        // 귀속 컨텍스트는 이 콜백 안에서 만들어야 한다: 기반 클래스가 이 콜백이 끝나는 순간 그것을 만들었는지 보고,
+        // 만들지 않았으면 부른 앱의 마이크 사용을 스스로 기록한다(그러면 마이크를 여는 쪽은 속삭 자신이어야 한다).
+        val micContext = if (attributed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) attributionContext(callback) else null
+        val t = Take(callback, attributed)
+        take = t
+        Log.i(TAG, "start: caller uid $uid, mic ${t.micLabel()}, same signer $sameSigner")
+        t.job = scope.launch { listen(t, micContext) }
+    }
+
+    override fun onStopListening(callback: Callback) {
+        take?.takeIf { it.callback === callback }?.let { finish(it) }
+    }
+
+    override fun onCancel(callback: Callback) {
+        take?.takeIf { it.callback === callback }?.let { drop(it, "cancelled by the caller") }
+    }
+
+    override fun onDestroy() {
+        take?.let { drop(it, "service destroyed") }
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun attributionContext(callback: Callback): Context =
+        createContext(ContextParams.Builder().setNextAttributionSource(callback.callingAttributionSource).build())
+
+    private suspend fun listen(t: Take, micContext: Context?) {
+        val app = applicationContext
+        val s = SettingsRepository(app).get().forDictation()
+        if (take !== t) return
+        if (!OnDeviceStt.isReady(app, s.sttModel)) {
+            fail(t, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE, "model ${s.sttModel} is not downloaded")
+            return
+        }
+        t.settings = s
+        val rec = AudioRecorder(app)
+        val started = withContext(Dispatchers.IO) {
+            runCatching {
+                rec.start(
+                    // 부른 앱은 말이 끝나면 결과를 기다린다: 사용자의 자동 중지 설정이 꺼져 있어도 여기서는 켠다.
+                    vadAutoStop = true,
+                    hangoverSeconds = s.autoStopSeconds,
+                    quiet = s.quietMode,
+                    speakerGate = s.speakerGate,
+                    voiceIsolation = s.voiceIsolation,
+                    onAutoStop = { finish(t) },
+                    audioFocusMode = s.audioFocusMode,
+                    preferExternalMic = s.preferExternalMic,
+                    onSilenced = { scope.launch { fail(t, SpeechRecognizer.ERROR_AUDIO, "another app took the microphone") } },
+                    micContext = micContext,
+                )
+            }.onFailure { Log.w(TAG, "recorder failed to start (mic ${t.micLabel()})", it) }.isSuccess
+        }
+        if (take !== t) {
+            if (rec.isRecording) withContext(Dispatchers.Default) { rec.cancel() }
+            return
+        }
+        if (!started) {
+            fail(t, SpeechRecognizer.ERROR_AUDIO, "the microphone did not open")
+            return
+        }
+        t.recorder = rec
+        OnDeviceStt.warmAsync(app, s)
+        t.callback.safely { readyForSpeech(Bundle()) }
+
+        var spoke = false
+        while (currentCoroutineContext().isActive && take === t && rec.isRecording) {
+            val peak = rec.amplitude()
+            t.callback.safely { rmsChanged(RecognitionPolicy.rmsDb(peak)) }
+            if (!spoke && rec.micDeliveredNonZero && peak >= SPEECH_PEAK) {
+                spoke = true
+                t.callback.safely { beginningOfSpeech() }
+            }
+            // 살아 있는 마이크는 이만큼 오래 디지털 0 일 수 없다. 백그라운드라 막힌 마이크는 0 만 준다.
+            if (!rec.micDeliveredNonZero && rec.openForMs > SILENT_PROBE_MS) {
+                fail(t, SpeechRecognizer.ERROR_AUDIO, "the microphone delivered only zeros (silenced by another app: ${rec.isClientSilenced})")
+                return
+            }
+            delay(POLL_MS)
+        }
+    }
+
+    /** 듣기를 끝내고 받아쓴다. 자동 중지와 부른 앱의 stopListening 이 여기로 온다. */
+    private fun finish(t: Take) {
+        if (take !== t || t.finishing) return
+        val rec = t.recorder
+        val s = t.settings
+        if (rec == null || s == null) {
+            drop(t, "stopped before the microphone opened")
+            return
+        }
+        t.finishing = true
+        t.recorder = null
+        t.job?.cancel()
+        t.callback.safely { endOfSpeech() }
+        val app = applicationContext
+        val stoppedAt = SystemClock.elapsedRealtime()
+        t.job = scope.launch {
+            try {
+                val samples = withContext(Dispatchers.Default) { rec.stop() }
+                if (take !== t) return@launch
+                if (samples == null) {
+                    val rejected = rec.gateRejection != null
+                    fail(t, RecognitionPolicy.emptyError(rejected), if (rejected) "the speaker gate matched none of the speech" else "no speech")
+                    return@launch
+                }
+                val vocab = VocabRepository(app).get()
+                val bias = if (vocab.isEmpty()) null else VocabCorrector.biasPrompt(vocab).ifBlank { null }
+                val raw = OnDeviceStt.transcribe(app, s, WavIo.toFloats(samples), bias)
+                val text = if (vocab.isEmpty()) raw else VocabCorrector.correct(raw, vocab)
+                if (take !== t) return@launch
+                if (text.isBlank()) {
+                    fail(t, SpeechRecognizer.ERROR_NO_MATCH, "empty transcript")
+                    return@launch
+                }
+                take = null
+                // 받아쓴 글은 로그에 남기지 않는다. 길이만.
+                Log.i(
+                    TAG,
+                    "done: mic ${t.micLabel()}, ${"%.1f".format(samples.size / AudioRecorder.SAMPLE_RATE.toFloat())}s audio, " +
+                        "${text.length} chars, ${SystemClock.elapsedRealtime() - stoppedAt} ms after stop, model ${s.sttModel}",
+                )
+                t.callback.safely {
+                    results(
+                        Bundle().apply {
+                            putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(text))
+                            putFloatArray(SpeechRecognizer.CONFIDENCE_SCORES, floatArrayOf(1f))
+                        },
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "transcription failed", e)
+                fail(t, SpeechRecognizer.ERROR_SERVER, "transcription failed: ${e.message}")
+            }
+        }
+    }
+
+    /** 요청을 오류로 끝낸다. 부른 쪽에 알리고 마이크를 닫는다. */
+    private fun fail(t: Take, error: Int, why: String) {
+        if (take !== t) return
+        take = null
+        Log.w(TAG, "error $error: $why (mic ${t.micLabel()}, ${SystemClock.elapsedRealtime() - t.startedAt} ms in)")
+        closeRecorder(t)
+        t.callback.safely { error(error) }
+    }
+
+    /** 요청을 결과 없이 버린다(부른 쪽이 취소했거나 서비스가 내려간다). */
+    private fun drop(t: Take, why: String) {
+        if (take !== t) return
+        take = null
+        Log.i(TAG, "dropped: $why")
+        t.job?.cancel()
+        closeRecorder(t)
+    }
+
+    private fun closeRecorder(t: Take) {
+        val rec = t.recorder ?: return
+        t.recorder = null
+        // cancel() 은 녹음 스레드가 끝나기를 기다린다. 서비스가 내려간 뒤에도 끝까지 돌아야 해서 scope 밖에서 돌린다.
+        Thread({ runCatching { rec.cancel() } }, "soksak-recognition-close").start()
+    }
+
+    private fun Take.micLabel(): String = if (attributed) RecognitionPolicy.MIC_ATTRIBUTED else RecognitionPolicy.MIC_PLAIN
+
+    private inline fun Callback.safely(block: Callback.() -> Unit) {
+        try {
+            block()
+        } catch (e: RemoteException) {
+            Log.w(TAG, "the caller is gone: ${e.message}")
+        }
+    }
+
+    private companion object {
+        const val TAG = "SoksakRecognition"
+        const val POLL_MS = 60L
+        const val SILENT_PROBE_MS = 700L
+
+        /** 이 진폭을 넘으면 말이 시작된 것으로 알린다. 듣는 쪽 표시용이고 자동 중지와는 무관하다. */
+        const val SPEECH_PEAK = 1500
+    }
+}

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SoksakRecognitionService 의 정보. 시스템의 기본 음성 인식기로도 고를 수 있다. -->
+<recognition-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:selectableAsDefault="true" />

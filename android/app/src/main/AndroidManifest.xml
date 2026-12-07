@@ -161,6 +161,20 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <!-- 다른 앱이 SpeechRecognizer 로 속삭의 온디바이스 Whisper 를 부르는 입구. 글만 돌려준다.
+             부른 앱의 RECORD_AUDIO 는 RecognitionService 기반 클래스가 확인한다. -->
+        <service
+            android:name=".SoksakRecognitionService"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.speech"
+                android:resource="@xml/recognition_service" />
+        </service>
+
         <!-- Restores the bubble after a reboot / app update, if the user had it on -->
         <provider
             android:name="androidx.core.content.FileProvider"
