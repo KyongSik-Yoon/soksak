@@ -3,6 +3,10 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-08 — 블루투스 SCO/BLE 마이크 녹음 권한·통신 모드·링크 대기 보강 (`9cf04c6`, build-211)
+- 실기기에서 `bt_sco(soundcore C50i)` 연결 시에도 내장 마이크로 폴백되던 근본 원인을 수정했다: `AndroidManifest.xml`에 `MODIFY_AUDIO_SETTINGS`·`BLUETOOTH_CONNECT` 권한을 추가하고, `AudioRecorder`·`VoiceLockManager.startLiveTest`가 블루투스(SCO/BLE) 마이크 녹음 전에 `MODE_IN_COMMUNICATION` 전환 + `setCommunicationDevice()` 링크 성립 대기(최대 1.5초) + `AudioSource.VOICE_COMMUNICATION` 사용 후 종료 시 오디오 모드·통신 장치를 원복하도록 고쳤다.
+- `SettingsActivity`에 `BLUETOOTH_CONNECT` 런타임 권한 요청과 IO 스레드 비동기 녹음 시작을 연결했다. 매니페스트 권한 추가가 포함돼 전체 APK 업데이트 1회가 필요하다. 폰 확인 전.
+
 ## 2026-12-08 — 블루투스·외부 마이크 전용 Voice Lock 프로필 슬롯 분리 및 자동 전환 (`0526545`, build-210)
 - `VoiceLockManager.ProfileSlot` (`BUILTIN` = 기존 `speaker_emb.bin`/`voxlock_voice.bin`, `EXTERNAL` = 전용 `speaker_emb_ext.bin`/`voxlock_voice_ext.bin`)을 분리해 협대역 블루투스 SCO/BLE·외부 마이크 음성이 내장 마이크 프로필 정밀도를 해치지 않도록 했다.
 - `AudioRecorder.start()` 순서를 재정렬해 마이크 라우팅(`routedDevice`/`preferredExt`) 직후 `BLUETOOTH_SCO`·`BLE_HEADSET`·`USB`/`WIRED_HEADSET` 여부에 따라 Voice Lock 화자 게이트와 VoxLock 스트림 슬롯을 자동 전환한다(외부 슬롯 미등록 시 내장 프로필 자동 폴백).
