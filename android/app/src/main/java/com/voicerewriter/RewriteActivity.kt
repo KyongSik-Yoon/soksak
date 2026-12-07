@@ -555,6 +555,8 @@ class RewriteActivity : ComponentActivity() {
             }
             catch (e: Exception) { error = e.message ?: tr("Couldn't start the mic."); stage = Stage.ERROR; return }
             stage = Stage.RECORDING
+            // 10분 유휴·메모리 압박으로 내려간 모델을 발화 도중 백그라운드로 미리 올린다.
+            OnDeviceStt.warmAsync(applicationContext, s)
             // 시트/리뷰 폴백 경로에서도 온디바이스 스트리밍 디코딩으로 대기 지연을 줄인다.
             val host = dictationHostPkg
             streaming = if (s.pipelinedWhisper && OnDeviceStt.isReady(applicationContext, s.sttModel)) {

@@ -37,8 +37,10 @@ object OnDeviceStt {
 
     private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val scheduleLock = Any()
+    private val warmLock = Any()
     @Volatile private var activeEngine: SpeechEngine? = null
     @Volatile private var idleUnloadJob: Job? = null
+    private val inFlightWarmKeys = HashSet<String>()
 
     /**
      * Resolve a stored [Settings.sttModel] to a known on-device model id. A blank or unrecognized
@@ -165,13 +167,72 @@ object OnDeviceStt {
     suspend fun warm(context: Context, modelId: String) {
         val id = resolveModel(context, modelId)
         val engine = WhisperModelManager.model(id).engine
+        val settings = if (engine == SpeechEngine.WHISPER) {
+            Settings(sttModel = id)
+        } else {
+            SettingsRepository(context.applicationContext).get().copy(sttModel = id)
+        }
+        warm(context, settings)
+    }
+
+    /**
+     * 이미 확보한 [settings]로 STT 모델을 동기 예열한다(DataStore 재조회 생략).
+     * 모델이 미설치 상태면 조용히 건너뛴다.
+     */
+    suspend fun warm(context: Context, settings: Settings) {
+        val app = context.applicationContext
+        val id = resolveModel(app, settings.sttModel)
+        if (!WhisperModelManager.isReady(app, id)) return
+        val effective = if (id != settings.sttModel) settings.copy(sttModel = id) else settings
+        val engine = WhisperModelManager.model(id).engine
         activateEngine(engine)
         try {
-            if (engine == SpeechEngine.WHISPER) LocalWhisperStt.warm(context, id)
-            else LocalSherpaStt.warm(context, SettingsRepository(context.applicationContext).get().copy(sttModel = id))
+            if (engine == SpeechEngine.WHISPER) LocalWhisperStt.warm(app, id)
+            else LocalSherpaStt.warm(app, effective)
         } finally {
             scheduleIdleUnload()
         }
+    }
+
+    /**
+     * 녹음 시작 직후 백그라운드에서 STT 모델을 비동기 예열한다.
+     * 10분 유휴·메모리 압박으로 내려간 모델이 발화 중에 미리 올라오므로, 짧은 발화 종료 후
+     * 변환 대기를 줄인다. 이미 로드돼 있으면 즉시 끝나며, 같은 키 예열이 진행 중이면 중복 실행하지 않는다.
+     */
+    fun warmAsync(context: Context, settings: Settings) {
+        val app = context.applicationContext
+        val key = warmKeyFor(settings)
+        launchWarmDedup(key, maintenanceScope) {
+            runCatching { warm(app, settings) }
+                .onFailure { Log.w(TAG, "background warm failed", it) }
+        }
+    }
+
+    internal fun warmKeyFor(settings: Settings): String =
+        "${settings.sttModel}|${DictationLanguage.normalize(settings.sttLanguage)}|${settings.npuDiagnostics}"
+
+    internal fun launchWarmDedup(
+        key: String,
+        scope: CoroutineScope,
+        block: suspend () -> Unit,
+    ): Boolean {
+        synchronized(warmLock) {
+            if (!inFlightWarmKeys.add(key)) return false
+        }
+        scope.launch {
+            try {
+                block()
+            } finally {
+                synchronized(warmLock) {
+                    inFlightWarmKeys.remove(key)
+                }
+            }
+        }
+        return true
+    }
+
+    internal fun resetWarmStateForTest() {
+        synchronized(warmLock) { inFlightWarmKeys.clear() }
     }
 
     /**

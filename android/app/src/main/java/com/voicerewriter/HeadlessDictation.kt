@@ -141,6 +141,8 @@ object HeadlessDictation {
             return false
         }
         recorder = rec
+        // 10분 유휴·메모리 압박으로 내려간 모델을 발화 도중 백그라운드로 미리 올려 말 끝난 뒤 대기를 줄인다.
+        OnDeviceStt.warmAsync(app, s)
         // Whisper: start decoding at each pause while the user is still talking.
         val pkgSnapshot = hostPkg.ifBlank { null }
         streaming = if (s.pipelinedWhisper) {
