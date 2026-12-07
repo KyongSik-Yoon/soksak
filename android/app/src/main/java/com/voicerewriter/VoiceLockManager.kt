@@ -3,14 +3,17 @@ package com.voicerewriter
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.EnumMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -36,9 +39,19 @@ object VoiceLockManager {
     const val ENROLL_FILE = "voxlock_enroll.onnx"
     const val CHUNK_FILE = "voxlock_chunk_int8.onnx"
 
-    private const val PROFILE_EMB_FILE = "speaker_emb.bin"
-    private const val PROFILE_VOX_FILE = "voxlock_voice.bin"
-    private const val PROFILE_RAW_FILE = "enroll_raw.wav"
+    /**
+     * 내장 마이크와 블루투스·외부 마이크(협대역 SCO/BLE·헤드셋 등)의 스펙트럼 차이를 분리 보관하기 위한 프로필 슬롯.
+     * [BUILTIN]은 기존 파일명을 그대로 유지해 하위 호환을 보장한다.
+     */
+    enum class ProfileSlot(
+        val id: String,
+        val embFile: String,
+        val voxFile: String,
+        val rawFile: String,
+    ) {
+        BUILTIN("builtin", "speaker_emb.bin", "voxlock_voice.bin", "enroll_raw.wav"),
+        EXTERNAL("external", "speaker_emb_ext.bin", "voxlock_voice_ext.bin", "enroll_raw_ext.wav"),
+    }
 
     private const val MIN_MODEL_BYTES = 1_000_000L
     private const val MAGIC_EMB = 0x534B4531 // "SKE1"
@@ -95,8 +108,8 @@ object VoiceLockManager {
     @Volatile private var cachedEmbedder: CampPlusEmbedder? = null
     @Volatile private var cachedChunkModel: VoxLockEngine.ChunkModel? = null
     @Volatile private var cachedQnnModel: VoxLockQnn.Model? = null
-    @Volatile private var cachedEmbedding: FloatArray? = null
-    @Volatile private var cachedVoice: VoxLockEngine.VoiceTensors? = null
+    private val cachedEmbeddings = EnumMap<ProfileSlot, FloatArray>(ProfileSlot::class.java)
+    private val cachedVoices = EnumMap<ProfileSlot, VoxLockEngine.VoiceTensors>(ProfileSlot::class.java)
 
     fun modelsDir(context: Context): File =
         File(File(context.filesDir, "models"), "voicelock").apply { mkdirs() }
@@ -112,17 +125,31 @@ object VoiceLockManager {
             f.isFile && f.length() > MIN_MODEL_BYTES
         }
 
-    fun hasProfile(context: Context): Boolean {
+    fun hasProfile(context: Context, slot: ProfileSlot = ProfileSlot.BUILTIN): Boolean {
         val dir = profileDir(context)
-        val emb = File(dir, PROFILE_EMB_FILE)
-        val vox = File(dir, PROFILE_VOX_FILE)
+        val emb = File(dir, slot.embFile)
+        val vox = File(dir, slot.voxFile)
         return emb.isFile && emb.length() >= 8L + CampPlusEmbedder.EMBEDDING_DIM * 4L &&
             vox.isFile && vox.length() > 1_000_000L
     }
 
-    fun canGate(context: Context): Boolean = isModelsReady(context) && hasProfile(context)
+    /** 내장 또는 외부 마이크 슬롯 중 하나 이상 등록돼 있는지 반환한다. */
+    fun hasAnyProfile(context: Context): Boolean =
+        hasProfile(context, ProfileSlot.BUILTIN) || hasProfile(context, ProfileSlot.EXTERNAL)
 
-    fun canIsolate(context: Context): Boolean = isModelsReady(context) && hasProfile(context)
+    /**
+     * 희망 슬롯([preferred])이 준비돼 있으면 우선 선택하고, 미등록 시 반대 슬롯으로 폴백한다.
+     * 둘 다 없으면 null.
+     */
+    internal fun resolveSlot(preferred: ProfileSlot, hasSlot: (ProfileSlot) -> Boolean): ProfileSlot? {
+        if (hasSlot(preferred)) return preferred
+        val fallback = if (preferred == ProfileSlot.EXTERNAL) ProfileSlot.BUILTIN else ProfileSlot.EXTERNAL
+        return if (hasSlot(fallback)) fallback else null
+    }
+
+    fun canGate(context: Context): Boolean = isModelsReady(context) && hasAnyProfile(context)
+
+    fun canIsolate(context: Context): Boolean = isModelsReady(context) && hasAnyProfile(context)
 
     /** 기기에 맞는 Voice Lock 모델(3종)을 순차 다운로드하고 총합 진행률(0..1)을 보고한다. */
     suspend fun downloadModels(context: Context, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
@@ -160,15 +187,22 @@ object VoiceLockManager {
         freed
     }
 
-    /** 등록된 내 목소리 데이터(임베딩, VoxLock 텐서, 원본 녹음)를 지운다. */
-    fun clearProfile(context: Context) {
+    /** 지정 슬롯의 등록된 내 목소리 데이터(임베딩, VoxLock 텐서, 원본 녹음)를 지운다. */
+    fun clearProfile(context: Context, slot: ProfileSlot = ProfileSlot.BUILTIN) {
         synchronized(modelLock) {
-            cachedEmbedding = null
-            cachedVoice = null
+            cachedEmbeddings.remove(slot)
+            cachedVoices.remove(slot)
         }
         val dir = profileDir(context)
-        listOf(PROFILE_EMB_FILE, PROFILE_VOX_FILE, PROFILE_RAW_FILE).forEach { name ->
+        listOf(slot.embFile, slot.voxFile, slot.rawFile).forEach { name ->
             runCatching { File(dir, name).delete() }
+        }
+    }
+
+    /** 내장·외부 모든 슬롯의 등록된 목소리 프로필을 삭제한다. */
+    fun clearAllProfiles(context: Context) {
+        for (slot in ProfileSlot.values()) {
+            clearProfile(context, slot)
         }
     }
 
@@ -178,6 +212,8 @@ object VoiceLockManager {
         val rmsDb: Float,
         val clipped: Boolean,
         val speech: Boolean,
+        val routedDevice: String = "",
+        val routedExternal: Boolean = false,
     )
 
     /** 등록 문구 녹음 하나: 원본, 말소리만 모은 것, 그 CAM++ 임베딩. */
@@ -213,7 +249,11 @@ object VoiceLockManager {
      * VoxLock 조건 텐서(입력이 3초 고정이라 평균을 낼 수 없음)는 그 평균에 가장 가까운 3초 말소리 구간으로 만든다.
      * 한 녹음이 나머지와 덜 닮으면 [InconsistentClipException] — 기존 프로필은 그대로 둔다.
      */
-    suspend fun enrollFromClips(context: Context, clips: List<EnrollClip>) = withContext(Dispatchers.IO) {
+    suspend fun enrollFromClips(
+        context: Context,
+        clips: List<EnrollClip>,
+        slot: ProfileSlot = ProfileSlot.BUILTIN,
+    ) = withContext(Dispatchers.IO) {
         check(isModelsReady(context)) { "Voice lock models are not downloaded yet." }
         require(clips.isNotEmpty()) { "No recordings." }
         val embs = clips.map { it.embedding }
@@ -259,15 +299,15 @@ object VoiceLockManager {
         for (c in clips) { c.raw.copyInto(raw, off); off += c.raw.size }
 
         val dir = profileDir(context)
-        writeEmbedding(File(dir, PROFILE_EMB_FILE), mean)
-        voiceTensors.writeTo(File(dir, PROFILE_VOX_FILE))
-        WavIo.write(File(dir, PROFILE_RAW_FILE), raw)
+        writeEmbedding(File(dir, slot.embFile), mean)
+        voiceTensors.writeTo(File(dir, slot.voxFile))
+        WavIo.write(File(dir, slot.rawFile), raw)
 
         synchronized(modelLock) {
-            cachedEmbedding = mean
-            cachedVoice = voiceTensors
+            cachedEmbeddings[slot] = mean
+            cachedVoices[slot] = voiceTensors
         }
-        Log.i(TAG, "enrolled voice profile from ${clips.size} clips (${voicedLen / VoxLockEngine.SR.toFloat()}s speech)")
+        Log.i(TAG, "enrolled voice profile (slot=${slot.id}) from ${clips.size} clips (${voicedLen / VoxLockEngine.SR.toFloat()}s speech)")
     }
 
     /**
@@ -278,10 +318,11 @@ object VoiceLockManager {
         context: Context,
         pcm: ShortArray,
         weight: Float = 0.25f,
+        slot: ProfileSlot = ProfileSlot.BUILTIN,
     ): Result<Float> = withContext(Dispatchers.IO) {
         runCatching {
             check(isModelsReady(context)) { "Voice lock models are not downloaded yet." }
-            val existing = getEnrolledEmbedding(context)
+            val existing = getEnrolledEmbedding(context, slot)
                 ?: throw IllegalStateException("No enrolled voice profile.")
             val voiced = voicedOf(context, WavIo.toFloats(pcm))
             require(voiced.size >= (VoiceEnrollment.MIN_CLIP_VOICED_S * VoxLockEngine.SR).toInt()) {
@@ -297,14 +338,14 @@ object VoiceLockManager {
             }
             val sim = VoiceEnrollment.cosine(existing, extra)
             val blended = VoiceEnrollment.blendEmbeddings(existing, extra, weight = weight)
-            writeEmbedding(File(profileDir(context), PROFILE_EMB_FILE), blended)
+            writeEmbedding(File(profileDir(context), slot.embFile), blended)
             synchronized(modelLock) {
-                cachedEmbedding = blended
+                cachedEmbeddings[slot] = blended
             }
             Log.i(
                 TAG,
-                "appended profile sample (sim=%.2f, weight=%.2f, voiced=%.1fs)".format(
-                    sim, weight, voiced.size / VoxLockEngine.SR.toFloat(),
+                "appended profile sample (slot=%s, sim=%.2f, weight=%.2f, voiced=%.1fs)".format(
+                    slot.id, sim, weight, voiced.size / VoxLockEngine.SR.toFloat(),
                 ),
             )
             sim
@@ -312,13 +353,15 @@ object VoiceLockManager {
     }
 
     /**
-     * 마이크를 열어 0.3초마다 최근 0.8초 윈도우를 CAM++ 임베딩으로 채점해 등록 프로필과의 코사인 유사도·
-     * RMS dB·클리핑·말소리 여부를 메인 스레드 [onReading]으로 전달한다.
-     * 반환된 람다를 호출하면 녹음기와 모델 참조를 안전하게 정리한다.
+     * 마이크를 열어 0.3초마다 최근 0.8초 윈도우를 CAM++ 임베딩으로 채점해 지정 [slot] 프로필과의
+     * 코사인 유사도·RMS dB·클리핑·말소리 여부를 메인 스레드 [onReading]으로 전달한다.
+     * 반환된 람다를 호출하면 녹음기와 모델 참조·블루투스 통신 장치를 안전하게 정리한다.
      */
     @SuppressLint("MissingPermission")
     fun startLiveTest(
         context: Context,
+        slot: ProfileSlot = ProfileSlot.BUILTIN,
+        preferExternalMic: Boolean = (slot == ProfileSlot.EXTERNAL),
         onReading: (LiveVoiceProbe) -> Unit,
         onError: (String) -> Unit,
     ): () -> Unit {
@@ -329,7 +372,7 @@ object VoiceLockManager {
         var activeRecord: AudioRecord? = null
 
         val thread = Thread({
-            val enrolled = getEnrolledEmbedding(app)
+            val enrolled = getEnrolledEmbedding(app, slot)
             if (enrolled == null) {
                 if (!stopped.get()) mainHandler.post { onError("No enrolled voice profile.") }
                 return@Thread
@@ -340,7 +383,9 @@ object VoiceLockManager {
                 return@Thread
             }
             val vad = SileroVad.create(app)
+            val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             var rec: AudioRecord? = null
+            var commDeviceSet = false
             try {
                 if (stopped.get()) return@Thread
                 val sr = AudioRecorder.SAMPLE_RATE
@@ -362,11 +407,18 @@ object VoiceLockManager {
                     if (!stopped.get()) mainHandler.post { onError("Couldn't initialize the microphone.") }
                     return@Thread
                 }
+                if (preferExternalMic) {
+                    val (_, setComm) = AudioRecorder.applyExternalMicToRecord(audioManager, rec)
+                    commDeviceSet = setComm
+                }
                 synchronized(recordLock) {
                     if (stopped.get()) return@Thread
                     activeRecord = rec
                 }
                 rec.startRecording()
+                var routedInfo = runCatching { rec.routedDevice }.getOrNull()
+                var routedLabel = if (routedInfo != null) AudioRecorder.formatDevice(routedInfo) else ""
+                var routedExternal = AudioRecorder.isExternalInputDevice(routedInfo)
 
                 val ring = FloatArray(winSamples)
                 val windowCopy = FloatArray(winSamples)
@@ -429,11 +481,20 @@ object VoiceLockManager {
                             0f
                         }
 
+                        if (routedLabel.isEmpty()) {
+                            routedInfo = runCatching { rec.routedDevice }.getOrNull()
+                            if (routedInfo != null) {
+                                routedLabel = AudioRecorder.formatDevice(routedInfo)
+                                routedExternal = AudioRecorder.isExternalInputDevice(routedInfo)
+                            }
+                        }
                         val probe = LiveVoiceProbe(
                             similarity = rawSim.coerceIn(0f, 1f),
                             rmsDb = rmsDb,
                             clipped = hopClipped,
                             speech = hopSpeech,
+                            routedDevice = routedLabel,
+                            routedExternal = routedExternal,
                         )
                         if (!stopped.get()) {
                             mainHandler.post {
@@ -458,6 +519,9 @@ object VoiceLockManager {
                 if (rec != null) {
                     runCatching { rec.stop() }
                     runCatching { rec.release() }
+                }
+                if (commDeviceSet && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching { audioManager?.clearCommunicationDevice() }
                 }
                 runCatching { vad?.close() }
                 releaseEmbedder()
@@ -518,18 +582,32 @@ object VoiceLockManager {
         return if (outLen == out.size) out else out.copyOf(outLen)
     }
 
-    fun getEnrolledEmbedding(context: Context): FloatArray? {
-        cachedEmbedding?.let { return it }
-        val loaded = readEmbedding(File(profileDir(context), PROFILE_EMB_FILE)) ?: return null
-        synchronized(modelLock) { cachedEmbedding = loaded }
+    fun getEnrolledEmbedding(context: Context, slot: ProfileSlot = ProfileSlot.BUILTIN): FloatArray? {
+        synchronized(modelLock) { cachedEmbeddings[slot] }?.let { return it }
+        val loaded = readEmbedding(File(profileDir(context), slot.embFile)) ?: return null
+        synchronized(modelLock) { cachedEmbeddings[slot] = loaded }
         return loaded
     }
 
-    fun getVoiceTensors(context: Context): VoxLockEngine.VoiceTensors? {
-        cachedVoice?.let { return it }
-        val loaded = VoxLockEngine.VoiceTensors.readFrom(File(profileDir(context), PROFILE_VOX_FILE)) ?: return null
-        synchronized(modelLock) { cachedVoice = loaded }
+    /** [preferred] 슬롯 임베딩을 우선 반환하고, 미등록 시 반대 슬롯으로 폴백한다. */
+    fun getEnrolledEmbeddingFor(context: Context, preferred: ProfileSlot): Pair<ProfileSlot, FloatArray>? {
+        val chosen = resolveSlot(preferred) { getEnrolledEmbedding(context, it) != null } ?: return null
+        val emb = getEnrolledEmbedding(context, chosen) ?: return null
+        return chosen to emb
+    }
+
+    fun getVoiceTensors(context: Context, slot: ProfileSlot = ProfileSlot.BUILTIN): VoxLockEngine.VoiceTensors? {
+        synchronized(modelLock) { cachedVoices[slot] }?.let { return it }
+        val loaded = VoxLockEngine.VoiceTensors.readFrom(File(profileDir(context), slot.voxFile)) ?: return null
+        synchronized(modelLock) { cachedVoices[slot] = loaded }
         return loaded
+    }
+
+    /** [preferred] 슬롯 VoxLock 조건 텐서를 우선 반환하고, 미등록 시 반대 슬롯으로 폴백한다. */
+    fun getVoiceTensorsFor(context: Context, preferred: ProfileSlot): Pair<ProfileSlot, VoxLockEngine.VoiceTensors>? {
+        val chosen = resolveSlot(preferred) { getVoiceTensors(context, it) != null } ?: return null
+        val voice = getVoiceTensors(context, chosen) ?: return null
+        return chosen to voice
     }
 
     fun acquireEmbedder(context: Context): CampPlusEmbedder? {
@@ -578,8 +656,11 @@ object VoiceLockManager {
         }
     }
 
-    fun openVoxLockStream(context: Context): VoxLockEngine.Stream? {
-        val voice = getVoiceTensors(context) ?: return null
+    fun openVoxLockStream(
+        context: Context,
+        preferredSlot: ProfileSlot = ProfileSlot.BUILTIN,
+    ): VoxLockEngine.Stream? {
+        val (slot, voice) = getVoiceTensorsFor(context, preferredSlot) ?: return null
         val soc = NpuSupport.soc
         if (soc != null && VoxLockQnn.isAvailable) {
             val qnnFile = modelFile(context, qnnChunkFileName(soc))
@@ -589,6 +670,7 @@ object VoiceLockManager {
                     val runner = qnnModel?.createRunner(voice)
                     if (runner != null) {
                         activeStreamUsers.incrementAndGet()
+                        Log.i(TAG, "opened VoxLock QNN stream (slot=${slot.id})")
                         return VoxLockEngine.Stream(trackedRunner(runner))
                     }
                 }
@@ -601,6 +683,7 @@ object VoiceLockManager {
                 ?.also { cachedChunkModel = it } ?: return null
             val runner = model.createRunner(voice)
             activeStreamUsers.incrementAndGet()
+            Log.i(TAG, "opened VoxLock CPU stream (slot=${slot.id})")
             return VoxLockEngine.Stream(trackedRunner(runner))
         }
     }
@@ -620,7 +703,7 @@ object VoiceLockManager {
                 cachedQnnModel = null
                 cachedChunkModel?.close()
                 cachedChunkModel = null
-                cachedVoice = null
+                cachedVoices.clear()
             }
         }
     }

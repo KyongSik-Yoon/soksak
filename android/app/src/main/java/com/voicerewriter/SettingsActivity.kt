@@ -92,6 +92,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -242,11 +243,15 @@ internal fun SettingsScreen(
     var hasPendingDebouncedSave by remember { mutableStateOf(false) }
     var pendingSyncPcProfile by remember { mutableStateOf(false) }
 
-    // Voice lock (내 목소리 학습 · 상시 화자 게이팅 · 수동 VoxLock 분리)
+    // Voice lock (내 목소리 학습 · 상시 화자 게이팅 · 수동 VoxLock 분리 — 내장/외부 마이크 2슬롯)
     var speakerGate by remember { mutableStateOf(true) }
     var voiceIsolation by remember { mutableStateOf(false) }
     var vlModelsReady by remember { mutableStateOf(false) }
-    var vlProfileReady by remember { mutableStateOf(false) }
+    var vlBuiltinReady by remember { mutableStateOf(false) }
+    var vlExternalReady by remember { mutableStateOf(false) }
+    val vlProfileReady = vlBuiltinReady || vlExternalReady
+    var vlSelectedSlot by remember { mutableStateOf(VoiceLockManager.ProfileSlot.BUILTIN) }
+    var vlExtMicName by remember { mutableStateOf<String?>(null) }
     var vlDownloading by remember { mutableStateOf(false) }
     var vlProgress by remember { mutableFloatStateOf(0f) }
     var vlEnrollRecording by remember { mutableStateOf(false) }
@@ -269,6 +274,7 @@ internal fun SettingsScreen(
     var vlLiveRmsDb by remember { mutableFloatStateOf(-60f) }
     var vlLiveClipped by remember { mutableStateOf(false) }
     var vlLiveSpeech by remember { mutableStateOf(false) }
+    var vlLiveRoutedDevice by remember { mutableStateOf("") }
     var vlLiveHasReading by remember { mutableStateOf(false) }
     var vlLiveError by remember { mutableStateOf<String?>(null) }
     var vlAppendRecording by remember { mutableStateOf(false) }
@@ -386,7 +392,9 @@ internal fun SettingsScreen(
         reviewBeforeInsert = s.reviewBeforeInsert
         uiLanguage = s.uiLanguage
         vlModelsReady = withContext(Dispatchers.IO) { VoiceLockManager.isModelsReady(context) }
-        vlProfileReady = withContext(Dispatchers.IO) { VoiceLockManager.hasProfile(context) }
+        vlBuiltinReady = withContext(Dispatchers.IO) { VoiceLockManager.hasProfile(context, VoiceLockManager.ProfileSlot.BUILTIN) }
+        vlExternalReady = withContext(Dispatchers.IO) { VoiceLockManager.hasProfile(context, VoiceLockManager.ProfileSlot.EXTERNAL) }
+        vlExtMicName = AudioRecorder.connectedExternalInputName(context)
         // The screen was composed with whatever language was active before the setting was
         // read; redraw it once if the saved choice differs.
         if (I18n.mode != s.uiLanguage) {
@@ -821,9 +829,10 @@ internal fun SettingsScreen(
                                     runCatching { java.io.File(context.applicationContext.filesDir, "last_dictation.txt").delete() }
                                     PendingAudio.purgeAll(context)
                                     VocabRepository(context).clear()
-                                    VoiceLockManager.clearProfile(context)
+                                    VoiceLockManager.clearAllProfiles(context)
                                 }
-                                vlProfileReady = false
+                                vlBuiltinReady = false
+                                vlExternalReady = false
                                 if (voiceIsolation) {
                                     voiceIsolation = false
                                     persist()
@@ -1106,19 +1115,26 @@ internal fun SettingsScreen(
             // ---------------- VOICE LOCK ----------------
             // Enrollment is one recording per phrase (short, medium, long). The existing profile stays
             // in use until all of them are in and saved.
+            val vlSelectedReady = if (vlSelectedSlot == VoiceLockManager.ProfileSlot.EXTERNAL) vlExternalReady else vlBuiltinReady
+
             fun clearVoiceClips() {
                 for (i in vlClips.indices) vlClips[i] = null
             }
 
-            fun saveVoiceProfile() {
+            fun saveVoiceProfile(slot: VoiceLockManager.ProfileSlot) {
                 vlEnrolling = true
                 launch {
                     try {
-                        VoiceLockManager.enrollFromClips(context, vlClips.filterNotNull())
-                        vlProfileReady = true
+                        VoiceLockManager.enrollFromClips(context, vlClips.filterNotNull(), slot = slot)
+                        if (slot == VoiceLockManager.ProfileSlot.EXTERNAL) vlExternalReady = true else vlBuiltinReady = true
                         vlEnrollActive = false
                         clearVoiceClips()
-                        Toast.makeText(context, tr("Your voice profile is ready."), Toast.LENGTH_SHORT).show()
+                        val readyMsg = if (slot == VoiceLockManager.ProfileSlot.EXTERNAL) {
+                            tr("External voice profile is ready.")
+                        } else {
+                            tr("Your voice profile is ready.")
+                        }
+                        Toast.makeText(context, readyMsg, Toast.LENGTH_SHORT).show()
                     } catch (e: VoiceLockManager.InconsistentClipException) {
                         vlClips[e.index] = null
                         vlErrorMsg = trf("Phrase %s didn't sound like the others. Please read it again.", e.index + 1)
@@ -1135,24 +1151,33 @@ internal fun SettingsScreen(
                 vlEnrollRecording = false
                 vlEnrolling = true
                 vlErrorMsg = null
+                val slot = vlSelectedSlot
                 launch {
                     val samples = withContext(Dispatchers.IO) { enrollRecorder.stop() }
+                    val routedExternal = enrollRecorder.lastRoutedExternal
                     val step = vlClips.indexOfFirst { it == null }
-                    val clip = if (samples == null || step < 0) {
-                        vlErrorMsg = tr("Didn't catch enough of your voice. Please read the phrase again.")
-                        null
-                    } else {
-                        try {
-                            VoiceLockManager.prepareClip(context, samples)
-                        } catch (e: Exception) {
-                            vlErrorMsg = tr(e.message ?: "Failed to save voice profile.")
+                    val clip = when {
+                        slot == VoiceLockManager.ProfileSlot.EXTERNAL && !routedExternal -> {
+                            vlErrorMsg = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
                             null
+                        }
+                        samples == null || step < 0 -> {
+                            vlErrorMsg = tr("Didn't catch enough of your voice. Please read the phrase again.")
+                            null
+                        }
+                        else -> {
+                            try {
+                                VoiceLockManager.prepareClip(context, samples)
+                            } catch (e: Exception) {
+                                vlErrorMsg = tr(e.message ?: "Failed to save voice profile.")
+                                null
+                            }
                         }
                     }
                     vlEnrolling = false
                     if (clip != null) {
                         vlClips[step] = clip
-                        if (vlClips.none { it == null }) saveVoiceProfile()
+                        if (vlClips.none { it == null }) saveVoiceProfile(slot)
                     }
                 }
             }
@@ -1163,6 +1188,16 @@ internal fun SettingsScreen(
                     return
                 }
                 if (vlEnrollRecording || vlEnrolling) return
+                val slot = vlSelectedSlot
+                val requireExternal = slot == VoiceLockManager.ProfileSlot.EXTERNAL
+                if (requireExternal) {
+                    val ext = AudioRecorder.connectedExternalInputName(context)
+                    vlExtMicName = ext
+                    if (ext == null) {
+                        vlErrorMsg = tr("No Bluetooth or external microphone connected. Connect your earphones or headset and try again.")
+                        return
+                    }
+                }
                 vlErrorMsg = null
                 vlEnrollSec = 0f
                 vlEnrollLevel = 0f
@@ -1171,12 +1206,24 @@ internal fun SettingsScreen(
                         vadAutoStop = true,
                         hangoverSeconds = VoiceEnrollment.CLIP_AUTO_STOP_S,
                         rawCaptureOnly = true,
+                        preferExternalMic = requireExternal,
                         onAutoStop = { finishVoiceEnroll() },
                     )
+                    if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                        enrollRecorder.cancel()
+                        vlErrorMsg = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                        return
+                    }
                     vlEnrollRecording = true
                     uiScope.launch {
                         val startedAt = System.currentTimeMillis()
                         while (vlEnrollRecording && enrollRecorder.isRecording) {
+                            if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                                vlEnrollRecording = false
+                                enrollRecorder.cancel()
+                                vlErrorMsg = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                                break
+                            }
                             val sec = (System.currentTimeMillis() - startedAt) / 1000f
                             vlEnrollSec = sec
                             vlEnrollLevel = AudioRecorder.level(enrollRecorder.amplitude())
@@ -1195,6 +1242,7 @@ internal fun SettingsScreen(
 
             fun startVoiceEnroll() {
                 if (vlEnrollRecording || vlEnrolling) return
+                stopLiveVoiceTest()
                 clearVoiceClips()
                 vlEnrollActive = true
                 recordVoiceClip()
@@ -1210,7 +1258,28 @@ internal fun SettingsScreen(
                 vlErrorMsg = null
             }
 
+            fun selectVoiceSlot(slot: VoiceLockManager.ProfileSlot) {
+                if (vlSelectedSlot == slot) {
+                    if (slot == VoiceLockManager.ProfileSlot.EXTERNAL) {
+                        vlExtMicName = AudioRecorder.connectedExternalInputName(context)
+                    }
+                    return
+                }
+                cancelVoiceEnroll()
+                stopLiveVoiceTest()
+                vlSelectedSlot = slot
+                vlErrorMsg = null
+                vlAppendStatus = null
+                vlLiveError = null
+                vlLiveHasReading = false
+                vlLiveRoutedDevice = ""
+                vlExtMicName = AudioRecorder.connectedExternalInputName(context)
+            }
+
             if (shown == SettingsPage.VOICE_LOCK) Section {
+                LaunchedEffect(shown) {
+                    vlExtMicName = AudioRecorder.connectedExternalInputName(context)
+                }
                 Card {
                     Padded {
                         Text(
@@ -1255,6 +1324,64 @@ internal fun SettingsScreen(
 
                         if (vlModelsReady) {
                             Spacer(Modifier.height(12.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(
+                                    Triple(VoiceLockManager.ProfileSlot.BUILTIN, tr("Built-in mic"), vlBuiltinReady),
+                                    Triple(VoiceLockManager.ProfileSlot.EXTERNAL, tr("Bluetooth / external"), vlExternalReady),
+                                ).forEach { (slot, label, ready) ->
+                                    val selected = vlSelectedSlot == slot
+                                    val bg = if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                    }
+                                    val fg = if (selected) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    }
+                                    Column(
+                                        Modifier.weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(bg)
+                                            .clickable { selectVoiceSlot(slot) }
+                                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = fg,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            if (ready) tr("Registered") else tr("Not set"),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (ready) Color(0xFF2E6F4E) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                            if (vlSelectedSlot == VoiceLockManager.ProfileSlot.EXTERNAL) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    tr("Used automatically when dictating with a Bluetooth or external mic. Falls back to the built-in profile if empty."),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    vlExtMicName?.let { trf("Connected external mic: %s", it) } ?: tr("No external mic connected"),
+                                    style = MonoEyebrow,
+                                    color = if (vlExtMicName != null) Color(0xFF2E6F4E) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.height(10.dp))
                             Column(
                                 Modifier.fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
@@ -1265,12 +1392,17 @@ internal fun SettingsScreen(
                                 val vlStep = vlClips.indexOfFirst { it == null }
                                 val activePhrases = VoiceEnrollment.activePhrases()
                                 val phraseCount = activePhrases.size
+                                val registeredText = if (vlSelectedSlot == VoiceLockManager.ProfileSlot.EXTERNAL) {
+                                    tr("External voice profile is registered.")
+                                } else {
+                                    tr("Your voice is registered.")
+                                }
                                 Text(
                                     when {
                                         vlEnrollActive && vlStep >= 0 -> trf("Phrase %s of %s — read it at your normal pace:", vlStep + 1, phraseCount)
                                         vlEnrollActive && vlEnrolling -> tr("Saving voice signature…")
                                         vlEnrollActive -> tr("Failed to save voice profile.")
-                                        vlProfileReady -> tr("Your voice is registered.")
+                                        vlSelectedReady -> registeredText
                                         else -> trf("In a quiet spot, read %s short phrases one at a time. Each recording stops by itself when you pause.", phraseCount)
                                     },
                                     style = MaterialTheme.typography.titleSmall,
@@ -1319,16 +1451,23 @@ internal fun SettingsScreen(
                                     }
                                 } else {
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        PillButton(if (vlProfileReady) tr("Re-record") else tr("Record my voice")) {
+                                        PillButton(if (vlSelectedReady) tr("Re-record") else tr("Record my voice")) {
                                             startVoiceEnroll()
                                         }
-                                        if (vlProfileReady) {
+                                        if (vlSelectedReady) {
                                             PillOutline(tr("Clear voice")) {
-                                                vlProfileReady = false
-                                                val disableIsolation = voiceIsolation
+                                                val targetSlot = vlSelectedSlot
+                                                stopLiveVoiceTest()
+                                                if (targetSlot == VoiceLockManager.ProfileSlot.EXTERNAL) {
+                                                    vlExternalReady = false
+                                                } else {
+                                                    vlBuiltinReady = false
+                                                }
+                                                val anyRemaining = if (targetSlot == VoiceLockManager.ProfileSlot.EXTERNAL) vlBuiltinReady else vlExternalReady
+                                                val disableIsolation = !anyRemaining && voiceIsolation
                                                 if (disableIsolation) voiceIsolation = false
                                                 launch {
-                                                    withContext(Dispatchers.IO) { VoiceLockManager.clearProfile(context) }
+                                                    withContext(Dispatchers.IO) { VoiceLockManager.clearProfile(context, targetSlot) }
                                                     if (disableIsolation) persist()
                                                 }
                                             }
@@ -1368,32 +1507,37 @@ internal fun SettingsScreen(
                     }
                 }
             }
-            if (shown == SettingsPage.VOICE_LOCK && vlModelsReady && vlProfileReady) Section(tr("Voice test & tuning")) {
+            if (shown == SettingsPage.VOICE_LOCK && vlModelsReady && vlSelectedReady) Section(tr("Voice test & tuning")) {
                 fun startLiveVoiceTest() {
                     if (!micGranted) {
                         micLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         return
                     }
                     if (vlEnrollRecording || vlEnrolling || vlAppendRecording || vlAppending) return
+                    val slot = vlSelectedSlot
                     vlLiveError = null
                     vlLiveHasReading = false
                     vlLiveSim = 0f
                     vlLiveRmsDb = -60f
                     vlLiveClipped = false
                     vlLiveSpeech = false
+                    vlLiveRoutedDevice = ""
                     vlLiveActive = true
                     vlLiveStopper = VoiceLockManager.startLiveTest(
-                        context,
-                        { reading ->
+                        context = context,
+                        slot = slot,
+                        preferExternalMic = (slot == VoiceLockManager.ProfileSlot.EXTERNAL),
+                        onReading = { reading ->
                             mainHandler.post {
                                 vlLiveSim = reading.similarity.coerceIn(0f, 1f)
                                 vlLiveRmsDb = reading.rmsDb
                                 vlLiveClipped = reading.clipped
                                 vlLiveSpeech = reading.speech
+                                vlLiveRoutedDevice = reading.routedDevice
                                 vlLiveHasReading = true
                             }
                         },
-                        { err ->
+                        onError = { err ->
                             mainHandler.post {
                                 vlLiveActive = false
                                 vlLiveStopper = null
@@ -1410,17 +1554,39 @@ internal fun SettingsScreen(
                     }
                     if (vlEnrollRecording || vlEnrolling || vlAppendRecording || vlAppending) return
                     stopLiveVoiceTest()
+                    val slot = vlSelectedSlot
+                    val requireExternal = slot == VoiceLockManager.ProfileSlot.EXTERNAL
+                    if (requireExternal) {
+                        val ext = AudioRecorder.connectedExternalInputName(context)
+                        vlExtMicName = ext
+                        if (ext == null) {
+                            vlAppendStatus = tr("No Bluetooth or external microphone connected. Connect your earphones or headset and try again.")
+                            return
+                        }
+                    }
                     vlAppendStatus = null
                     vlAppendSec = 0f
                     try {
                         enrollRecorder.start(
                             vadAutoStop = false,
                             rawCaptureOnly = true,
+                            preferExternalMic = requireExternal,
                         )
+                        if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                            enrollRecorder.cancel()
+                            vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                            return
+                        }
                         vlAppendRecording = true
                         uiScope.launch {
                             val startedAt = System.currentTimeMillis()
                             while (vlAppendRecording && enrollRecorder.isRecording) {
+                                if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                                    vlAppendRecording = false
+                                    enrollRecorder.cancel()
+                                    vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                                    return@launch
+                                }
                                 val sec = (System.currentTimeMillis() - startedAt) / 1000f
                                 vlAppendSec = sec.coerceAtMost(3f)
                                 if (sec >= 3f) break
@@ -1430,11 +1596,14 @@ internal fun SettingsScreen(
                             vlAppendRecording = false
                             vlAppending = true
                             val samples = withContext(Dispatchers.IO) { enrollRecorder.stop() }
-                            if (samples == null || samples.isEmpty()) {
+                            val routedExternal = enrollRecorder.lastRoutedExternal
+                            if (requireExternal && !routedExternal) {
+                                vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                            } else if (samples == null || samples.isEmpty()) {
                                 vlAppendStatus = tr("Didn't catch enough of your voice. Please read the phrase again.")
                             } else {
                                 val result = withContext(Dispatchers.IO) {
-                                    VoiceLockManager.appendProfileSample(context, samples)
+                                    VoiceLockManager.appendProfileSample(context, samples, slot = slot)
                                 }
                                 result.onSuccess { sim ->
                                     vlAppendStatus = trf("Profile updated (similarity %s).", "%.2f".format(sim))
@@ -1552,6 +1721,14 @@ internal fun SettingsScreen(
                                 )
                                 Text(
                                     trf("Threshold %s", "%.2f".format(threshold)),
+                                    style = MonoEyebrow,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (vlLiveRoutedDevice.isNotEmpty()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    trf("Mic: %s", vlLiveRoutedDevice),
                                     style = MonoEyebrow,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

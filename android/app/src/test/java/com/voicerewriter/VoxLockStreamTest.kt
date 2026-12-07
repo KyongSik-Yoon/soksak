@@ -226,4 +226,45 @@ class VoxLockStreamTest {
             tmp.delete()
         }
     }
+
+    @Test fun `voice lock profile slot resolution prefers target slot and falls back safely`() {
+        val builtin = VoiceLockManager.ProfileSlot.BUILTIN
+        val external = VoiceLockManager.ProfileSlot.EXTERNAL
+
+        // 두 슬롯의 저장 파일명은 겹치지 않아야 하며, 내장 슬롯은 기존 파일명을 유지한다.
+        assertEquals("speaker_emb.bin", builtin.embFile)
+        assertEquals("voxlock_voice.bin", builtin.voxFile)
+        assertEquals("speaker_emb_ext.bin", external.embFile)
+        assertEquals("voxlock_voice_ext.bin", external.voxFile)
+        assertTrue(builtin.embFile != external.embFile)
+        assertTrue(builtin.voxFile != external.voxFile)
+        assertTrue(builtin.rawFile != external.rawFile)
+
+        // 외부 마이크 사용 시: 외부 프로필이 있으면 외부 우선, 없으면 내장 폴백
+        assertEquals(external, VoiceLockManager.resolveSlot(external) { true })
+        assertEquals(builtin, VoiceLockManager.resolveSlot(external) { it == builtin })
+        assertEquals(null, VoiceLockManager.resolveSlot(external) { false })
+
+        // 내장 마이크 사용 시: 내장 프로필이 있으면 내장 우선, 내장 미등록 시 외부 폴백
+        assertEquals(builtin, VoiceLockManager.resolveSlot(builtin) { true })
+        assertEquals(external, VoiceLockManager.resolveSlot(builtin) { it == external })
+    }
+
+    @Test fun `audio input device classification routes bluetooth and external mics to external slot`() {
+        val builtin = VoiceLockManager.ProfileSlot.BUILTIN
+        val external = VoiceLockManager.ProfileSlot.EXTERNAL
+
+        assertTrue(AudioRecorder.isExternalInputType(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, sdkInt = 34))
+        assertTrue(AudioRecorder.isExternalInputType(android.media.AudioDeviceInfo.TYPE_BLE_HEADSET, sdkInt = 34))
+        assertTrue(AudioRecorder.isExternalInputType(android.media.AudioDeviceInfo.TYPE_USB_HEADSET, sdkInt = 34))
+        assertTrue(AudioRecorder.isExternalInputType(android.media.AudioDeviceInfo.TYPE_USB_DEVICE, sdkInt = 34))
+        assertTrue(AudioRecorder.isExternalInputType(android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET, sdkInt = 34))
+        assertTrue(!AudioRecorder.isExternalInputType(android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC, sdkInt = 34))
+        assertTrue(!AudioRecorder.isExternalInputType(android.media.AudioDeviceInfo.TYPE_UNKNOWN, sdkInt = 34))
+
+        assertEquals(external, AudioRecorder.profileSlotForType(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, sdkInt = 34))
+        assertEquals(external, AudioRecorder.profileSlotForType(android.media.AudioDeviceInfo.TYPE_BLE_HEADSET, sdkInt = 34))
+        assertEquals(builtin, AudioRecorder.profileSlotForType(android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC, sdkInt = 34))
+        assertEquals(builtin, AudioRecorder.profileSlotForType(null, sdkInt = 34))
+    }
 }

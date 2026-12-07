@@ -95,6 +95,111 @@ class AudioRecorder(private val context: Context) {
             activeSecondVadUsers.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
         }
 
+        /** AudioDeviceInfo 타입이 블루투스·USB·유선 등 외부 마이크인지 판별한다. */
+        internal fun isExternalInputType(type: Int, sdkInt: Int = Build.VERSION.SDK_INT): Boolean = when {
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
+            sdkInt >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET -> true
+            sdkInt >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET -> true
+            type == AudioDeviceInfo.TYPE_USB_DEVICE -> true
+            type == AudioDeviceInfo.TYPE_WIRED_HEADSET -> true
+            type == AudioDeviceInfo.TYPE_LINE_ANALOG -> true
+            type == AudioDeviceInfo.TYPE_LINE_DIGITAL -> true
+            else -> false
+        }
+
+        /** 입력 장치 타입에 맞는 Voice Lock 프로필 슬롯을 결정한다. */
+        internal fun profileSlotForType(
+            type: Int?,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+        ): VoiceLockManager.ProfileSlot =
+            if (type != null && isExternalInputType(type, sdkInt)) {
+                VoiceLockManager.ProfileSlot.EXTERNAL
+            } else {
+                VoiceLockManager.ProfileSlot.BUILTIN
+            }
+
+        fun isExternalInputDevice(dev: AudioDeviceInfo?): Boolean =
+            dev != null && isExternalInputType(dev.type)
+
+        fun findPreferredExternalInput(am: AudioManager): AudioDeviceInfo? {
+            val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull() ?: return null
+            val priority = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+                }
+                add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    add(AudioDeviceInfo.TYPE_USB_HEADSET)
+                }
+                add(AudioDeviceInfo.TYPE_USB_DEVICE)
+                add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
+            }
+            for (type in priority) {
+                val match = inputs.firstOrNull { it.type == type }
+                if (match != null) return match
+            }
+            return null
+        }
+
+        /** 현재 연결된 블루투스·외부 입력 장치 표시명을 반환한다(없으면 null). */
+        fun connectedExternalInputName(context: Context): String? {
+            val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
+            val ext = findPreferredExternalInput(am) ?: return null
+            return formatDevice(ext)
+        }
+
+        /**
+         * 블루투스(BLE/SCO)·USB·유선 헤드셋 입력 장치가 있으면 [rec]에 우선 라우팅한다.
+         * 반환값: `(선택된 외부 장치, communicationDevice 설정 여부)`.
+         */
+        internal fun applyExternalMicToRecord(
+            am: AudioManager?,
+            rec: AudioRecord,
+        ): Pair<AudioDeviceInfo?, Boolean> {
+            if (am == null) return null to false
+            val ext = findPreferredExternalInput(am) ?: return null to false
+            var commSet = false
+            val isBluetooth = ext.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ext.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            if (isBluetooth && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    val commTarget = am.availableCommunicationDevices.firstOrNull {
+                        it.type == ext.type && (ext.address.isEmpty() || it.address == ext.address)
+                    } ?: am.availableCommunicationDevices.firstOrNull { it.type == ext.type }
+                    if (commTarget != null && am.setCommunicationDevice(commTarget)) {
+                        commSet = true
+                    }
+                }.onFailure {
+                    Log.d("AudioRecorder", "setCommunicationDevice failed: ${it.message}")
+                }
+            }
+            runCatching { rec.setPreferredDevice(ext) }.onFailure {
+                Log.d("AudioRecorder", "setPreferredDevice failed: ${it.message}")
+            }
+            return ext to commSet
+        }
+
+        internal fun formatDevice(dev: AudioDeviceInfo?): String {
+            if (dev == null) return "unknown"
+            val typeName = when (dev.type) {
+                AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin_mic"
+                AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired_headset"
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bt_sco"
+                AudioDeviceInfo.TYPE_USB_DEVICE -> "usb_device"
+                AudioDeviceInfo.TYPE_USB_HEADSET -> "usb_headset"
+                AudioDeviceInfo.TYPE_TELEPHONY -> "telephony"
+                AudioDeviceInfo.TYPE_LINE_ANALOG -> "line_analog"
+                AudioDeviceInfo.TYPE_LINE_DIGITAL -> "line_digital"
+                else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                    "ble_headset"
+                } else {
+                    "type_${dev.type}"
+                }
+            }
+            val name = dev.productName?.toString()?.trim().orEmpty()
+            return if (name.isNotEmpty()) "$typeName($name)" else typeName
+        }
+
         /** 메모리 압박 시 녹음에 사용 중이 아닌 보조 Silero VAD 인스턴스를 안전하게 닫고 해제한다. */
         fun trimMemory() {
             val toClose = synchronized(this) {
@@ -121,6 +226,12 @@ class AudioRecorder(private val context: Context) {
         private set
     /** 녹음 시작 시 OS가 실제로 라우팅한 입력 장치 요약(진단 로그용). */
     @Volatile var lastRoutedDevice: String = ""
+        private set
+    /** 녹음이 실제 블루투스·외부 마이크로 라우팅되었는지 여부. */
+    @Volatile var lastRoutedExternal: Boolean = false
+        private set
+    /** 현재/직전 녹음의 Voice Lock 게이트에 실제 적용된 프로필 슬롯. */
+    @Volatile var lastVoiceProfileSlot: VoiceLockManager.ProfileSlot? = null
         private set
     /** 녹음 중 클리핑(|sample| >= 32700) 비율(0..1, 진단 로그용). */
     @Volatile var lastClippedRatio: Float = 0f
@@ -294,9 +405,15 @@ class AudioRecorder(private val context: Context) {
     }
 
     /** The speaker gate over [audio], or null without an enrolled voice. */
-    private fun openGate(vadAutoStop: Boolean, label: String, audio: (Int, Int) -> ShortArray): SpeakerGateSession? {
-        val enrolled = VoiceLockManager.getEnrolledEmbedding(context) ?: return null
+    private fun openGate(
+        vadAutoStop: Boolean,
+        label: String,
+        preferredSlot: VoiceLockManager.ProfileSlot,
+        audio: (Int, Int) -> ShortArray,
+    ): SpeakerGateSession? {
+        val (resolvedSlot, enrolled) = VoiceLockManager.getEnrolledEmbeddingFor(context, preferredSlot) ?: return null
         val embedder = VoiceLockManager.retainEmbedder(context) ?: return null
+        lastVoiceProfileSlot = resolvedSlot
         return SpeakerGateSession(
             scorer = { start, len -> embedder.scoreSimilarity(enrolled, WavIo.toFloats(audio(start, start + len))) },
             vadAutoStop = vadAutoStop,
@@ -516,6 +633,8 @@ class AudioRecorder(private val context: Context) {
         silencedCallbackFired = false
         activeSessionId = 0
         lastRoutedDevice = ""
+        lastRoutedExternal = false
+        lastVoiceProfileSlot = null
         lastClippedRatio = 0f
         startedAtMs = 0L
         totalSamples = 0
@@ -532,51 +651,6 @@ class AudioRecorder(private val context: Context) {
         isolationFellBack = false
         micVadTailLen = 0
         micSpeech = false
-
-        // rawCaptureOnly (voice enrollment) may still ask for the silence auto-stop; the audio is
-        // returned untrimmed either way.
-        val useVad = vadAutoStop && !quiet
-        val isolating = voiceIsolation && !quiet && !rawCaptureOnly
-        // A spoken take runs Silero even with auto-stop off, for [speechFlags].
-        vad = if (useVad || (!quiet && !rawCaptureOnly)) {
-            SileroVad.retainShared(context)?.also {
-                synchronized(lifecycleLock) { holdsSharedVad = true }
-                it.reset()
-            }
-        } else null
-        quietDetector = if (vadAutoStop && quiet && !rawCaptureOnly) {
-            QuietSpeechDetector(hangoverSamples, MIN_SPEECH_SAMPLES)
-        } else null
-
-        voxLockStream = if (isolating) {
-            VoiceLockManager.openVoxLockStream(context)
-        } else null
-        keepSpeechFlags = vad != null && !quiet && !rawCaptureOnly
-        val watching = voxLockStream != null && vad != null
-        isolationWatch = if (watching) IsolationWatch() else null
-        micSound = if (watching) QuietSpeechDetector(Int.MAX_VALUE, Int.MAX_VALUE) else null
-        levelSteps.clear()
-        stepMicSq = 0.0; stepMicN = 0; stepIsoSq = 0.0; stepIsoN = 0
-
-        // 일반 모드에서는 원음에 직접 speakerGateSession을 돌린다.
-        // 내 목소리만(VoxLock) 모드에서는 분리 출력의 음색 변형으로 CAM++ 점수가 흔들리지 않도록
-        // 원음 쪽 micGate 하나만 열어 2차 마스킹·자동 중지·원음 자동 전환을 모두 담당한다.
-        speakerGateSession = if (speakerGate && voxLockStream == null && !quiet && !rawCaptureOnly && vad != null) {
-            openGate(vadAutoStop, "mic") { start, end -> rawCopy(start, end) }
-        } else null
-        micVad = if (watching) {
-            retainSecondVad(context)?.also {
-                synchronized(lifecycleLock) { holdsSecondVad = true }
-                it.reset()
-            }
-        } else null
-        micGate = if (speakerGate && micVad != null) {
-            openGate(vadAutoStop = vadAutoStop, label = "mic-gate") { start, end ->
-                micOrRawCopy(start, end)
-            }
-        } else null
-
-        vadActive = (vad != null && vadAutoStop) || quietDetector != null
 
         val frame = SileroVad.CHUNK // 512 samples; small reads → responsive VAD
         // 2초(64KB) 링 버퍼를 확보해 ONNX 추론 중 커널 오디오 버퍼 오버런을 막는다.
@@ -634,9 +708,9 @@ class AudioRecorder(private val context: Context) {
 
         try {
             requestAudioFocus(audioManager, audioFocusMode)
-            if (preferExternalMic) {
+            val preferredExt = if (preferExternalMic) {
                 applyExternalMicPreference(audioManager, rec)
-            }
+            } else null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 registerSilenceCallback(audioManager, sessionId, onSilenced)
             }
@@ -646,7 +720,6 @@ class AudioRecorder(private val context: Context) {
                 record = rec
                 recording = true
             }
-            startedAtMs = android.os.SystemClock.elapsedRealtime()
 
             // 시작 직후 이미 타 앱에 의해 무음화되어 있는 상태인지 1회 확인한다.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && audioManager != null) {
@@ -658,8 +731,66 @@ class AudioRecorder(private val context: Context) {
             val initialRouted = runCatching { rec.routedDevice }.getOrNull()
             if (initialRouted != null) {
                 lastRoutedDevice = formatDevice(initialRouted)
-                Log.i("AudioRecorder", "routedDevice=$lastRoutedDevice preferExternal=$preferExternalMic focus=$audioFocusMode")
+                lastRoutedExternal = isExternalInputDevice(initialRouted)
             }
+            // 실제 라우팅된 입력 장치(미확정 시 선호 지정한 외부 장치)에 따라 내장/외부 Voice Lock 슬롯을 자동 선택한다.
+            val slotDevice = initialRouted ?: preferredExt
+            val preferredSlot = profileSlotForType(slotDevice?.type)
+
+            // rawCaptureOnly (voice enrollment) may still ask for the silence auto-stop; the audio is
+            // returned untrimmed either way.
+            val useVad = vadAutoStop && !quiet
+            val isolating = voiceIsolation && !quiet && !rawCaptureOnly
+            // A spoken take runs Silero even with auto-stop off, for [speechFlags].
+            vad = if (useVad || (!quiet && !rawCaptureOnly)) {
+                SileroVad.retainShared(context)?.also {
+                    synchronized(lifecycleLock) { holdsSharedVad = true }
+                    it.reset()
+                }
+            } else null
+            quietDetector = if (vadAutoStop && quiet && !rawCaptureOnly) {
+                QuietSpeechDetector(hangoverSamples, MIN_SPEECH_SAMPLES)
+            } else null
+
+            voxLockStream = if (isolating) {
+                VoiceLockManager.openVoxLockStream(context, preferredSlot)
+            } else null
+            keepSpeechFlags = vad != null && !quiet && !rawCaptureOnly
+            val watching = voxLockStream != null && vad != null
+            isolationWatch = if (watching) IsolationWatch() else null
+            micSound = if (watching) QuietSpeechDetector(Int.MAX_VALUE, Int.MAX_VALUE) else null
+            levelSteps.clear()
+            stepMicSq = 0.0; stepMicN = 0; stepIsoSq = 0.0; stepIsoN = 0
+
+            // 일반 모드에서는 원음에 직접 speakerGateSession을 돌린다.
+            // 내 목소리만(VoxLock) 모드에서는 분리 출력의 음색 변형으로 CAM++ 점수가 흔들리지 않도록
+            // 원음 쪽 micGate 하나만 열어 2차 마스킹·자동 중지·원음 자동 전환을 모두 담당한다.
+            speakerGateSession = if (speakerGate && voxLockStream == null && !quiet && !rawCaptureOnly && vad != null) {
+                openGate(vadAutoStop, "mic", preferredSlot) { start, end -> rawCopy(start, end) }
+            } else null
+            micVad = if (watching) {
+                retainSecondVad(context)?.also {
+                    synchronized(lifecycleLock) { holdsSecondVad = true }
+                    it.reset()
+                }
+            } else null
+            micGate = if (speakerGate && micVad != null) {
+                openGate(vadAutoStop = vadAutoStop, label = "mic-gate", preferredSlot = preferredSlot) { start, end ->
+                    micOrRawCopy(start, end)
+                }
+            } else null
+
+            vadActive = (vad != null && vadAutoStop) || quietDetector != null
+
+            if (initialRouted != null) {
+                Log.i(
+                    "AudioRecorder",
+                    "routedDevice=$lastRoutedDevice preferExternal=$preferExternalMic focus=$audioFocusMode voiceSlot=${lastVoiceProfileSlot?.id ?: preferredSlot.id}",
+                )
+            }
+
+            // 모델·게이트 초기화 완료 직후 시작 시각을 찍어야 SILENT_PROBE_MS(700ms)가 로드 시간에 잠식되지 않는다.
+            startedAtMs = android.os.SystemClock.elapsedRealtime()
 
             worker = Thread {
                 val buf = ShortArray(frame)
@@ -673,8 +804,13 @@ class AudioRecorder(private val context: Context) {
                     if (n <= 0) continue
 
                     if (lastRoutedDevice.isEmpty()) {
-                        lastRoutedDevice = formatDevice(runCatching { rec.routedDevice }.getOrNull())
-                        Log.i("AudioRecorder", "routedDevice=$lastRoutedDevice preferExternal=$preferExternalMic focus=$audioFocusMode")
+                        val dev = runCatching { rec.routedDevice }.getOrNull()
+                        lastRoutedDevice = formatDevice(dev)
+                        lastRoutedExternal = isExternalInputDevice(dev)
+                        Log.i(
+                            "AudioRecorder",
+                            "routedDevice=$lastRoutedDevice preferExternal=$preferExternalMic focus=$audioFocusMode voiceSlot=${lastVoiceProfileSlot?.id ?: preferredSlot.id}",
+                        )
                     }
 
                     // 512샘플을 단일 순회로 훑어 무음 감지·제곱합·피크·클리핑을 한 번에 계산한다.
@@ -1305,68 +1441,13 @@ class AudioRecorder(private val context: Context) {
         }
     }
 
-    /** 블루투스(BLE/SCO)·USB·유선 헤드셋 입력 장치가 있으면 우선 라우팅한다. */
-    private fun applyExternalMicPreference(am: AudioManager?, rec: AudioRecord) {
-        if (am == null) return
-        val ext = findPreferredExternalInput(am) ?: return
-        val isBluetooth = ext.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ext.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-        if (isBluetooth && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching {
-                val commTarget = am.availableCommunicationDevices.firstOrNull {
-                    it.type == ext.type && (ext.address.isEmpty() || it.address == ext.address)
-                } ?: am.availableCommunicationDevices.firstOrNull { it.type == ext.type }
-                if (commTarget != null && am.setCommunicationDevice(commTarget)) {
-                    synchronized(platformLock) { communicationDeviceSet = true }
-                }
-            }.onFailure {
-                Log.d("AudioRecorder", "setCommunicationDevice failed: ${it.message}")
-            }
+    /** 블루투스(BLE/SCO)·USB·유선 헤드셋 입력 장치가 있으면 우선 라우팅하고 선택 장치를 반환한다. */
+    private fun applyExternalMicPreference(am: AudioManager?, rec: AudioRecord): AudioDeviceInfo? {
+        val (ext, commSet) = applyExternalMicToRecord(am, rec)
+        if (commSet) {
+            synchronized(platformLock) { communicationDeviceSet = true }
         }
-        runCatching { rec.setPreferredDevice(ext) }.onFailure {
-            Log.d("AudioRecorder", "setPreferredDevice failed: ${it.message}")
-        }
-    }
-
-    private fun findPreferredExternalInput(am: AudioManager): AudioDeviceInfo? {
-        val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull() ?: return null
-        val priority = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(AudioDeviceInfo.TYPE_BLE_HEADSET)
-            }
-            add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                add(AudioDeviceInfo.TYPE_USB_HEADSET)
-            }
-            add(AudioDeviceInfo.TYPE_USB_DEVICE)
-            add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
-        }
-        for (type in priority) {
-            val match = inputs.firstOrNull { it.type == type }
-            if (match != null) return match
-        }
-        return null
-    }
-
-    private fun formatDevice(dev: AudioDeviceInfo?): String {
-        if (dev == null) return "unknown"
-        val typeName = when (dev.type) {
-            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin_mic"
-            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired_headset"
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bt_sco"
-            AudioDeviceInfo.TYPE_USB_DEVICE -> "usb_device"
-            AudioDeviceInfo.TYPE_USB_HEADSET -> "usb_headset"
-            AudioDeviceInfo.TYPE_TELEPHONY -> "telephony"
-            AudioDeviceInfo.TYPE_LINE_ANALOG -> "line_analog"
-            AudioDeviceInfo.TYPE_LINE_DIGITAL -> "line_digital"
-            else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET) {
-                "ble_headset"
-            } else {
-                "type_${dev.type}"
-            }
-        }
-        val name = dev.productName?.toString()?.trim().orEmpty()
-        return if (name.isNotEmpty()) "$typeName($name)" else typeName
+        return ext
     }
 
     /** 녹음 종료·취소·실패 시 무음화 콜백, 오디오 포커스, 블루투스 통신 장치를 일괄 정리한다. */

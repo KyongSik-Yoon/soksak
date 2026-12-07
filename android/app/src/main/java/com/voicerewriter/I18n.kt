@@ -307,6 +307,20 @@ object I18n {
         "Record my voice" to "내 목소리 녹음",
         "Clear voice" to "등록 지우기",
         "Your voice profile is ready." to "내 목소리를 등록했어요.",
+        "Built-in mic" to "내장 마이크",
+        "Bluetooth / external" to "블루투스 · 외부",
+        "Not set" to "미등록",
+        "Connected external mic: %s" to "연결된 외부 마이크: %s",
+        "No external mic connected" to "연결된 외부 마이크 없음",
+        "Used automatically when dictating with a Bluetooth or external mic. Falls back to the built-in profile if empty." to
+            "블루투스·외부 마이크로 받아쓸 때 자동으로 적용돼요. 비어 있으면 내장 마이크 프로필을 대신 써요.",
+        "No Bluetooth or external microphone connected. Connect your earphones or headset and try again." to
+            "연결된 블루투스·외부 마이크가 없어요. 이어폰이나 헤드셋을 연결한 뒤 다시 시도해 주세요.",
+        "Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again." to
+            "외부 마이크 대신 내장 마이크로 녹음돼 취소했어요. 헤드셋 연결 상태를 확인한 뒤 다시 시도해 주세요.",
+        "External voice profile is registered." to "블루투스·외부 마이크 목소리가 등록됐어요.",
+        "External voice profile is ready." to "블루투스·외부 마이크 목소리를 등록했어요.",
+        "Mic: %s" to "마이크: %s",
         "Not enough clear speech captured (need at least 3 seconds of your voice). Please try again in a quiet spot." to
             "또렷한 목소리가 3초 미만으로 잡혔어요. 조용한 곳에서 다시 시도해 주세요.",
         "Failed to save voice profile." to "목소리 프로필을 저장하지 못했어요.",
