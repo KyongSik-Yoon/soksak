@@ -99,7 +99,7 @@ class SoksakRecognitionService : RecognitionService() {
         val s = SettingsRepository(app).get().forDictation()
         if (take !== t) return
         if (!OnDeviceStt.isReady(app, s.sttModel)) {
-            fail(t, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE, "model ${s.sttModel} is not downloaded")
+            fail(t, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE, "no speech model is downloaded")
             return
         }
         t.settings = s
@@ -193,7 +193,7 @@ class SoksakRecognitionService : RecognitionService() {
                 Log.i(
                     TAG,
                     "done: ${"%.1f".format(samples.size / AudioRecorder.SAMPLE_RATE.toFloat())}s audio, " +
-                        "${text.length} chars, ${SystemClock.elapsedRealtime() - stoppedAt} ms after stop, model ${s.sttModel}",
+                        "${text.length} chars, ${SystemClock.elapsedRealtime() - stoppedAt} ms after stop, model ${OnDeviceStt.resolveModel(app, s.sttModel)}",
                 )
                 t.callback.safely {
                     results(

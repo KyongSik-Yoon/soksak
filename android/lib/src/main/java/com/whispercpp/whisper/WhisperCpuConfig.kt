@@ -2,6 +2,7 @@ package com.whispercpp.whisper
 
 import android.util.Log
 import java.io.BufferedReader
+import java.io.File
 import java.io.FileReader
 
 object WhisperCpuConfig {
@@ -40,6 +41,39 @@ object WhisperCpuConfig {
             conservativeThreadCount(Runtime.getRuntime().availableProcessors())
         }
     }
+
+    /**
+     * [preferredThreadCount], capped at the cores this process may run on right now.
+     *
+     * The topology never changes, but the cores Android lets a process use do: a process that is
+     * not the foreground app or its own foreground service is moved into a smaller cpuset (on a
+     * Galaxy SM-S948N the recognition service, bound by the system, got cores 0-1,4-5 of 8).
+     * More threads than cores is far worse than merely "no faster": ggml's threads wait on each
+     * other every layer, so six of them on four cores took 53 s for a 2.4 s clip.
+     */
+    fun threadCount(): Int = capToAllowed(preferredThreadCount, readAllowedCpuList())
+
+    /** [preferred] threads, or as many as [allowedList] (`Cpus_allowed_list`, e.g. "0-1,4-5") has cores. */
+    fun capToAllowed(preferred: Int, allowedList: String?): Int {
+        val allowed = allowedList?.let(::countCpus) ?: return preferred
+        return minOf(preferred, allowed)
+    }
+
+    /** "0-1,4-5" -> 4. Null when the list makes no sense. */
+    fun countCpus(list: String): Int? = runCatching {
+        list.split(',').map { it.trim() }.filter { it.isNotEmpty() }.sumOf { range ->
+            val first = range.substringBefore('-').toInt()
+            val last = range.substringAfter('-').toInt()
+            require(last >= first)
+            last - first + 1
+        }
+    }.getOrNull()?.takeIf { it > 0 }
+
+    private fun readAllowedCpuList(): String? = runCatching {
+        File("/proc/self/status").useLines { lines ->
+            lines.firstOrNull { it.startsWith("Cpus_allowed_list:") }?.substringAfter(':')?.trim()
+        }
+    }.getOrNull()
 
     /** What we shipped before any of this: assume a phone SoC of ~1 prime + 3 big cores. */
     private fun conservativeThreadCount(cores: Int) = cores.coerceIn(2, 4)

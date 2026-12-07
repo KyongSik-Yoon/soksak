@@ -36,7 +36,7 @@ class WhisperContext private constructor(@Volatile private var ptr: Long) {
         audioCtxFloor: Int = 768,
     ): String = withContext(scope.coroutineContext) {
         require(ptr != 0L)
-        val numThreads = WhisperCpuConfig.preferredThreadCount
+        val numThreads = WhisperCpuConfig.threadCount()
         Log.d(LOG_TAG, "Selecting $numThreads threads")
         val rc = WhisperLib.fullTranscribe(ptr, numThreads, data, prompt, language, beamSize, singleSegment, audioCtxFloor)
         if (rc != 0) {
