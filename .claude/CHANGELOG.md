@@ -3,6 +3,11 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-08 — 블루투스·외부 마이크 전용 Voice Lock 프로필 슬롯 분리 및 자동 전환 (`0526545`, build-210)
+- `VoiceLockManager.ProfileSlot` (`BUILTIN` = 기존 `speaker_emb.bin`/`voxlock_voice.bin`, `EXTERNAL` = 전용 `speaker_emb_ext.bin`/`voxlock_voice_ext.bin`)을 분리해 협대역 블루투스 SCO/BLE·외부 마이크 음성이 내장 마이크 프로필 정밀도를 해치지 않도록 했다.
+- `AudioRecorder.start()` 순서를 재정렬해 마이크 라우팅(`routedDevice`/`preferredExt`) 직후 `BLUETOOTH_SCO`·`BLE_HEADSET`·`USB`/`WIRED_HEADSET` 여부에 따라 Voice Lock 화자 게이트와 VoxLock 스트림 슬롯을 자동 전환한다(외부 슬롯 미등록 시 내장 프로필 자동 폴백).
+- 설정 → 내 목소리 학습·차단에 **내장 마이크 / 블루투스 · 외부** 2슬롯 탭과 연결된 외부 마이크 표시를 추가했고, 외부 슬롯 등록·3초 환경 보강 시 외부 마이크 미연결 또는 내장 마이크 폴백을 감지하면 즉시 취소해 오등록을 차단한다. 실시간 목소리 테스트도 선택 슬롯과 외부 마이크 라우팅·현재 마이크명 표시를 지원한다. 순수 Kotlin 변경이라 `build-209`에서 동적 코드 패치로 바로 반영된다. 폰 확인 전.
+
 ## 2026-12-07 — 다른 앱에서 받아쓰기 (`f6cdca5`, build-209)
 - 안드로이드 표준 음성 인식(`SpeechRecognizer`)으로 부르는 다른 앱에 속삭의 온디바이스 받아쓰기를 내주는 인식 서비스(`SoksakRecognitionService`)를 넣었다. 받아쓴 글은 부른 앱에만 돌려주고 입력창·PC·기록에 남기지 않는다. **기본 꺼짐**: 설정 → 녹음과 입력의 "다른 앱에서 받아쓰기" 스위치가 서비스 구성요소를 켜고 끄며(`OtherAppsDictation`), 꺼져 있으면 다른 앱에게는 서비스가 보이지 않는다.
 - Whisper 스레드 수를 프로세스가 지금 쓸 수 있는 코어 수로 제한했다(`WhisperCpuConfig.threadCount`, 버블 받아쓰기에도 적용). 시스템이 묶어 준 서비스가 좁은 cpuset 에서 2.4초 음성에 53초 걸리던 것이 1.4~1.8초가 됐다(SM-S948N). 모든 코어를 쓸 수 있을 때는 값이 같다.
