@@ -1094,7 +1094,7 @@ internal fun SettingsScreen(
                 Card {
                     ToggleRow(
                         tr("Dictation for other apps"),
-                        tr("Let apps that use Android's speech recognizer ask Soksak to transcribe. The text goes only to the app that asked and is not kept in history."),
+                        tr("Let apps that use Android's speech recognizer ask Soksak to transcribe. The text goes only to the app that asked and is not kept in history. If no sound arrives when Soksak is called off screen, turn on Auto-insert."),
                         otherAppsDictation,
                     ) {
                         OtherAppsDictation.set(context, it)

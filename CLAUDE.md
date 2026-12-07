@@ -164,6 +164,23 @@
 
 - 접근성 "켜짐인데 연결 안 됨"(`SetupUtils.accessibilityStuck`, 2026-11-23): 프로세스가 새로 뜬 뒤 시스템이 서비스를 다시 묶지 않으면 설정은 켜짐인데 `instance`가 없어, 링 없이 시트 경로로 돌고 글은 클립보드로만 간다(사용자 폰, 껐다 켜서 복구; 프로세스가 죽은 이유는 로그에 없음). 묶는 건 시스템 몫이라 알리기만 한다: 홈 맨 위 배너(`AccessibilityStuckBanner`, 누르면 접근성 설정; 홈에 돌아오고 1.5초 뒤 판정 — 막 뜬 프로세스는 아직 묶이는 중)와, 그 상태에서 클립보드로 빠졌을 때 버블 알약 "No access"(`showAccessibilityStuck`). 접근성을 아예 안 켠 사용자의 클립보드 폴백에는 여전히 아무것도 안 띄운다.
 
+## 다른 앱에서 받아쓰기 (2026-12-07)
+- 안드로이드 표준 음성 인식(`SpeechRecognizer`)으로 부르는 다른 앱에 속삭의 온디바이스 Whisper 받아쓰기를 내준다(`SoksakRecognitionService.kt`).
+  버블과 같은 녹음기·모델·단어장을 쓰고(`forDictation`), 받아쓴 글은 **부른 앱에만** 돌려준다 — 입력창에 넣지 않고, PC로 보내지 않고, 기록·로그에 남기지 않는다(로그는 길이만).
+  한 번에 하나만 듣는다: 버블 받아쓰기 중이면 `ERROR_RECOGNIZER_BUSY`. 말이 끝나면 결과를 줘야 하므로 사용자의 자동 중지 설정과 무관하게 자동 중지를 켠다.
+- **기본 꺼짐**: 서비스를 매니페스트에서 `android:enabled="false"`로 싣고, 설정 → Recording & inserting 의 "Dictation for other apps" 스위치가 구성요소를 켜고 끈다(`OtherAppsDictation.kt`, `DONT_KILL_APP`).
+  꺼져 있으면 다른 앱에게는 서비스가 없는 것으로 보인다. Settings 필드가 아니라 구성요소 상태가 저장값이다 — 한 번도 고르지 않은 상태는 꺼짐(`OtherAppsDictationTest`).
+- 마이크는 부른 앱에 귀속된 컨텍스트로 연다(`AudioRecorder.start`의 `micContext`, API 31+): 시스템이 사용을 부른 앱의 것으로 기록하고 그 앱의 `RECORD_AUDIO`를 확인한다.
+  귀속 컨텍스트는 `onStartListening` 안에서 만들어야 한다(밖에서 만들면 API 35 에뮬레이터에서 `INSUFFICIENT_PERMISSIONS`).
+- 화면 밖 마이크 자격: 부른 앱과 속삭 양쪽에 있어야 하고, 없으면 마이크는 열리되 0 만 온다 → 700ms 뒤 `ERROR_AUDIO`.
+  속삭 쪽 자격은 (a) 시스템의 기본 음성 인식 서비스로 지정되거나(`recognition_service.xml`의 `selectableAsDefault`; 삼성 설정에는 고르는 화면이 없다)
+  (b) 접근성 서비스가 켜져 있으면 생긴다(시스템이 묶으면서 프로세스에 자격을 얹는다 — `dumpsys activity`에서 `CAPS`, `curCapability`에 M).
+  Galaxy SM-S948N(Android 17)에서 본 것: 지정 없음·부른 앱이 어시스턴트 아님 → 곧바로 무음 / 지정됨·부른 앱이 어시스턴트 아님 → 5초 뒤 무음 / 지정됨·부른 앱이 어시스턴트 → 정상 /
+  지정 없음·접근성 켜짐·부른 앱이 어시스턴트 → 2.6초 듣기 정상(한 번). **보지 못한 것**: 접근성을 끈 대조, 버블(마이크 FGS)만 켠 경우, 접근성만으로 긴 듣기.
+- Whisper 스레드 수는 프로세스가 지금 쓸 수 있는 코어 수로 제한한다(`WhisperCpuConfig.kt`의 `threadCount`, `/proc/self/status`의 `Cpus_allowed_list`) — 버블 받아쓰기에도 적용된다.
+  시스템이 묶어 준 서비스는 좁은 cpuset(SM-S948N 에서 8코어 중 4개)에 들어가는데, 스레드가 코어보다 많으면 2.4초 음성에 53초가 걸렸다(제한 후 1.4~1.8초).
+- 시험 빌드: `./gradlew :app:assembleDebug -Psoksak.idSuffix=.lab` — 앱 ID 뒤에 `.lab`을 붙여 폰의 속삭 옆에 따로 깔린다(설정·모델·권한이 별개).
+
 ## PC로 보내기 (2026-11-11)
 - 받아쓴 글을 사용자 PC의 클립보드로 보낸다. 폰 쪽 `PcLink.kt`, PC 쪽 `daemon/`(Rust, 의존 크레이트 없음, `daemon/src/qr.rs` 순수 Rust UTF-8 QR 포함, `daemon/README.md`).
   설정 `pcSend`(`off`/`both`/`pc`)·`pcHost`·`pcCode`·`pcType`·`pcEnter`·멀티 PC 프로필(`Settings.pcProfiles`, 버블 메뉴에서 원탭 전환), 기본 꺼짐. 주소와 코드가 모두 있어야 동작하며 `soksak-daemon pair --qr`과 `soksak://pair` 딥링크로 간편 연동할 수 있다. 버블 메뉴에도 행이 있다(설정된 경우만).

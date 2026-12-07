@@ -76,8 +76,8 @@ object I18n {
         "Auto-stop on pause" to "쉬면 자동 중지",
         "End recording when you stop talking" to "말을 멈추면 녹음을 끝내요",
         "Dictation for other apps" to "다른 앱에서 받아쓰기",
-        "Let apps that use Android's speech recognizer ask Soksak to transcribe. The text goes only to the app that asked and is not kept in history." to
-            "안드로이드 음성 인식을 쓰는 다른 앱이 속삭에 받아쓰기를 맡길 수 있어요. 받아쓴 글은 맡긴 앱에만 돌려주고 기록에 남기지 않아요.",
+        "Let apps that use Android's speech recognizer ask Soksak to transcribe. The text goes only to the app that asked and is not kept in history. If no sound arrives when Soksak is called off screen, turn on Auto-insert." to
+            "안드로이드 음성 인식을 쓰는 다른 앱이 속삭에 받아쓰기를 맡길 수 있어요. 받아쓴 글은 맡긴 앱에만 돌려주고 기록에 남기지 않아요. 화면 밖에서 불렸을 때 소리가 들어오지 않으면 자동 입력을 켜 보세요.",
         "Auto-stop wait" to "자동 중지 대기",
         "Stops after %ss of silence · tap to change" to "%s초 동안 조용하면 멈춰요 · 탭해서 변경",
         "Auto Enter" to "자동 엔터",
