@@ -138,6 +138,18 @@ class AudioRecorder(private val context: Context) {
                 PackageManager.PERMISSION_GRANTED
 
         /**
+         * 블루투스 통신 세션 종료 시 복구할 [AudioManager] 모드를 결정한다.
+         * 실제 전화 통화 중(`MODE_IN_CALL`/`MODE_RINGTONE`/`MODE_CALL_SCREENING`)이 아니라면,
+         * 진입 시 이미 `MODE_IN_COMMUNICATION`이었더라도 반드시 `MODE_NORMAL`로 복구해 고착을 막는다.
+         */
+        internal fun restoreAudioModeFor(savedMode: Int?, sdkInt: Int = Build.VERSION.SDK_INT): Int? = when {
+            savedMode == AudioManager.MODE_IN_CALL -> null
+            savedMode == AudioManager.MODE_RINGTONE -> null
+            sdkInt >= Build.VERSION_CODES.R && savedMode == AudioManager.MODE_CALL_SCREENING -> null
+            else -> AudioManager.MODE_NORMAL
+        }
+
+        /**
          * 블루투스(SCO/BLE) 외부 마이크가 연결돼 있으면 `AudioRecord` 생성 전에 통신 오디오 모드와
          * 통신 장치를 활성화하고 링크 성립까지 최대 [BT_COMM_CONNECT_TIMEOUT_MS] 대기한다.
          * USB/유선 헤드셋은 통신 모드 전환 없이 장치 정보만 돌려준다.
@@ -153,20 +165,23 @@ class AudioRecorder(private val context: Context) {
                 return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
             }
             val savedMode = runCatching { am.mode }.getOrNull()
+            val restoreMode = restoreAudioModeFor(savedMode)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                var modeChanged = false
+                var touchedMode = false
                 var commSet = false
                 try {
-                    if (savedMode != null && savedMode != AudioManager.MODE_IN_COMMUNICATION) {
-                        am.mode = AudioManager.MODE_IN_COMMUNICATION
-                        modeChanged = true
+                    if (restoreMode != null) {
+                        if (savedMode != AudioManager.MODE_IN_COMMUNICATION) {
+                            am.mode = AudioManager.MODE_IN_COMMUNICATION
+                        }
+                        touchedMode = true
                     }
                     val commTarget = am.availableCommunicationDevices.firstOrNull {
                         it.type == ext.type && (ext.address.isEmpty() || it.address == ext.address)
                     } ?: am.availableCommunicationDevices.firstOrNull { it.type == ext.type }
                     if (commTarget == null) {
                         Log.w("AudioRecorder", "no matching communication device for ${formatDevice(ext)}")
-                        if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                        if (touchedMode && restoreMode != null) runCatching { am.mode = restoreMode }
                         return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
                     }
                     val latch = CountDownLatch(1)
@@ -180,7 +195,7 @@ class AudioRecorder(private val context: Context) {
                         val accepted = am.setCommunicationDevice(commTarget)
                         if (!accepted) {
                             Log.w("AudioRecorder", "setCommunicationDevice(${formatDevice(commTarget)}) returned false")
-                            if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                            if (touchedMode && restoreMode != null) runCatching { am.mode = restoreMode }
                             return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
                         }
                         commSet = true
@@ -197,27 +212,29 @@ class AudioRecorder(private val context: Context) {
                             "BT communication device did not become active in ${BT_COMM_CONNECT_TIMEOUT_MS}ms (active=$activeType, want=${commTarget.type})",
                         )
                         if (commSet) runCatching { am.clearCommunicationDevice() }
-                        if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                        if (touchedMode && restoreMode != null) runCatching { am.mode = restoreMode }
                         return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
                     }
                     return ExternalMicSession(
                         device = ext,
                         btCommActive = true,
-                        previousAudioMode = if (modeChanged) savedMode else null,
+                        previousAudioMode = if (touchedMode) restoreMode else null,
                     )
                 } catch (t: Throwable) {
                     Log.w("AudioRecorder", "prepareExternalMicSession failed: ${t.message}")
                     if (commSet) runCatching { am.clearCommunicationDevice() }
-                    if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                    if (touchedMode && restoreMode != null) runCatching { am.mode = restoreMode }
                     return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
                 }
             } else {
-                var modeChanged = false
+                var touchedMode = false
                 var scoStarted = false
                 try {
-                    if (savedMode != null && savedMode != AudioManager.MODE_IN_COMMUNICATION) {
-                        am.mode = AudioManager.MODE_IN_COMMUNICATION
-                        modeChanged = true
+                    if (restoreMode != null) {
+                        if (savedMode != AudioManager.MODE_IN_COMMUNICATION) {
+                            am.mode = AudioManager.MODE_IN_COMMUNICATION
+                        }
+                        touchedMode = true
                     }
                     @Suppress("DEPRECATION")
                     am.startBluetoothSco()
@@ -227,7 +244,7 @@ class AudioRecorder(private val context: Context) {
                     return ExternalMicSession(
                         device = ext,
                         btCommActive = true,
-                        previousAudioMode = if (modeChanged) savedMode else null,
+                        previousAudioMode = if (touchedMode) restoreMode else null,
                         legacyScoStarted = true,
                     )
                 } catch (t: Throwable) {
@@ -236,7 +253,7 @@ class AudioRecorder(private val context: Context) {
                         @Suppress("DEPRECATION")
                         runCatching { am.isBluetoothScoOn = false; am.stopBluetoothSco() }
                     }
-                    if (modeChanged && savedMode != null) runCatching { am.mode = savedMode }
+                    if (touchedMode && restoreMode != null) runCatching { am.mode = restoreMode }
                     return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
                 }
             }
@@ -385,6 +402,8 @@ class AudioRecorder(private val context: Context) {
     private val platformLock = Any()
     private var record: AudioRecord? = null
     private var worker: Thread? = null
+    private var starting = false
+    private var cancelDuringStart = false
     @Volatile private var recording = false
     @Volatile private var lastPeak = 0 // most recent buffer peak, for the waveform
     /** 원시 마이크에서 0이 아닌 샘플을 한 번이라도 받았는지 여부 (배경 무음 차단 감지용). */
@@ -784,7 +803,12 @@ class AudioRecorder(private val context: Context) {
         onSilenced: (() -> Unit)? = null,
         micContext: Context? = null,
     ) {
-        if (recording) return
+        synchronized(lifecycleLock) {
+            if (recording || starting) return
+            starting = true
+            cancelDuringStart = false
+        }
+        fun isCancelledDuringStart(): Boolean = synchronized(lifecycleLock) { cancelDuringStart }
         streamingAttached = false
         hangoverSamples = (hangoverSeconds.coerceIn(0.5, 10.0) * SAMPLE_RATE).toInt()
         synchronized(pcmLock) {
@@ -834,6 +858,10 @@ class AudioRecorder(private val context: Context) {
             }
         } else {
             ExternalMicSession(null, false, null)
+        }
+        if (isCancelledDuringStart()) {
+            cleanupStartFailure()
+            return
         }
         val audioSource = audioSourceForExternalDevice(extSession.device?.type, extSession.btCommActive)
 
@@ -900,6 +928,10 @@ class AudioRecorder(private val context: Context) {
             }
 
             rec.startRecording()
+            if (isCancelledDuringStart()) {
+                cleanupStartFailure(rec)
+                return
+            }
             synchronized(lifecycleLock) {
                 record = rec
                 recording = true
@@ -976,6 +1008,11 @@ class AudioRecorder(private val context: Context) {
             // 모델·게이트 초기화 완료 직후 시작 시각을 찍어야 SILENT_PROBE_MS(700ms)가 로드 시간에 잠식되지 않는다.
             startedAtMs = android.os.SystemClock.elapsedRealtime()
 
+            if (isCancelledDuringStart()) {
+                cleanupStartFailure(rec)
+                return
+            }
+
             worker = Thread {
                 val buf = ShortArray(frame)
                 val voxFloatBuf = FloatArray(frame)
@@ -983,9 +1020,22 @@ class AudioRecorder(private val context: Context) {
                 val quietInst = quietDetector
                 var vox = voxLockStream
                 var gate = speakerGateSession
+                var readError = false
                 while (recording) {
                     val n = rec.read(buf, 0, frame)
-                    if (n <= 0) continue
+                    if (n < 0) {
+                        Log.w("AudioRecorder", "AudioRecord.read failed ($n); stopping capture")
+                        readError = true
+                        break
+                    }
+                    if (n == 0) {
+                        try {
+                            Thread.sleep(10)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
 
                     if (lastRoutedDevice.isEmpty()) {
                         val dev = runCatching { rec.routedDevice }.getOrNull()
@@ -1121,7 +1171,19 @@ class AudioRecorder(private val context: Context) {
                         )
                     }
                 }
-            }.also { it.start() }
+                if (readError && recording) {
+                    // 블루투스 기기 해제·오디오 라우트 파괴 시 통신 모드와 오디오 포커스를 즉시 반납한다.
+                    recording = false
+                    cleanupAudioPlatform()
+                    if (!autoStopFired) {
+                        autoStopFired = true
+                        onAutoStop?.let { cb -> mainHandler.post { cb() } }
+                    }
+                }
+            }.also {
+                synchronized(lifecycleLock) { starting = false }
+                it.start()
+            }
         } catch (t: Throwable) {
             runCatching { rec.stop() }
             cleanupStartFailure(rec)
@@ -1151,13 +1213,18 @@ class AudioRecorder(private val context: Context) {
 
     private fun cleanupStartFailure(rec: AudioRecord? = null) {
         synchronized(lifecycleLock) {
+            starting = false
+            cancelDuringStart = false
             recording = false
             record = null
             worker = null
         }
         vadActive = false
         streamingAttached = false
-        if (rec != null) runCatching { rec.release() }
+        if (rec != null) {
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
+        }
         cleanupAudioPlatform()
         voxLockStream?.let { runCatching { it.close() } }
         voxLockStream = null
@@ -1299,7 +1366,11 @@ class AudioRecorder(private val context: Context) {
         val r: AudioRecord?
         val w: Thread?
         synchronized(lifecycleLock) {
-            if (!recording && record == null && worker == null) return null
+            if (starting) cancelDuringStart = true
+            if (!recording && record == null && worker == null) {
+                cleanupAudioPlatform()
+                return null
+            }
             recording = false
             r = record
             record = null
@@ -1511,6 +1582,7 @@ class AudioRecorder(private val context: Context) {
         val r: AudioRecord?
         val w: Thread?
         synchronized(lifecycleLock) {
+            if (starting) cancelDuringStart = true
             recording = false
             r = record
             record = null

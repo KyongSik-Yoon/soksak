@@ -283,5 +283,31 @@ class VoxLockStreamTest {
             android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION,
             AudioRecorder.audioSourceForExternalDevice(android.media.AudioDeviceInfo.TYPE_USB_HEADSET, btCommActive = true, sdkInt = 34),
         )
+
+        // 블루투스 통신 세션 종료 시 실제 통화 중이 아니면 이미 MODE_IN_COMMUNICATION이었더라도 MODE_NORMAL로 복구한다.
+        assertEquals(
+            android.media.AudioManager.MODE_NORMAL,
+            AudioRecorder.restoreAudioModeFor(android.media.AudioManager.MODE_NORMAL, sdkInt = 34),
+        )
+        assertEquals(
+            android.media.AudioManager.MODE_NORMAL,
+            AudioRecorder.restoreAudioModeFor(android.media.AudioManager.MODE_IN_COMMUNICATION, sdkInt = 34),
+        )
+        assertEquals(
+            android.media.AudioManager.MODE_NORMAL,
+            AudioRecorder.restoreAudioModeFor(null, sdkInt = 34),
+        )
+        assertEquals(
+            null,
+            AudioRecorder.restoreAudioModeFor(android.media.AudioManager.MODE_IN_CALL, sdkInt = 34),
+        )
+        assertEquals(
+            null,
+            AudioRecorder.restoreAudioModeFor(android.media.AudioManager.MODE_RINGTONE, sdkInt = 34),
+        )
+        assertEquals(
+            null,
+            AudioRecorder.restoreAudioModeFor(android.media.AudioManager.MODE_CALL_SCREENING, sdkInt = 34),
+        )
     }
 }

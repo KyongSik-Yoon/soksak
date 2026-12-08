@@ -104,6 +104,8 @@ object HeadlessDictation {
             }
         }
         val rec = AudioRecorder(app)
+        // start() 내부 블루투스 연결 대기 중 cancel()이 호출돼도 즉시 정리되도록 선등록한다.
+        recorder = rec
         hostPkg = OpenWisprAccessibilityService.lastHostPackage.orEmpty()
         startMs = System.currentTimeMillis()
         val started = try {
@@ -128,19 +130,21 @@ object HeadlessDictation {
             }
         } catch (e: CancellationException) {
             if (startGeneration == gen) active = false
-            if (rec.isRecording) scope.launch(Dispatchers.Default) { rec.cancel() }
+            if (recorder === rec) recorder = null
+            withContext(NonCancellable + Dispatchers.Default) { runCatching { rec.cancel() } }
             throw e
         }
         // 녹음기 초기화 도중 cancel()이 호출된 경우 시트 폴백 없이 즉시 녹음기를 정리한다.
         if (!active || startGeneration != gen) {
-            if (started || rec.isRecording) scope.launch(Dispatchers.Default) { rec.cancel() }
+            if (recorder === rec) recorder = null
+            withContext(NonCancellable + Dispatchers.Default) { runCatching { rec.cancel() } }
             return true
         }
-        if (!started) {
+        if (!started || !rec.isRecording) {
+            if (recorder === rec) recorder = null
             active = false
             return false
         }
-        recorder = rec
         // 10분 유휴·메모리 압박으로 내려간 모델을 발화 도중 백그라운드로 미리 올려 말 끝난 뒤 대기를 줄인다.
         OnDeviceStt.warmAsync(app, s)
         // Whisper: start decoding at each pause while the user is still talking.

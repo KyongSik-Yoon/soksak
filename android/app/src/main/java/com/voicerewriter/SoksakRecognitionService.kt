@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -111,36 +112,42 @@ class SoksakRecognitionService : RecognitionService() {
         }
         t.settings = s
         val rec = AudioRecorder(app)
-        val started = withContext(Dispatchers.IO) {
-            runCatching {
-                rec.start(
-                    // 부른 앱은 말이 끝나면 결과를 기다린다: 사용자의 자동 중지 설정이 꺼져 있어도 여기서는 켠다.
-                    vadAutoStop = true,
-                    hangoverSeconds = s.autoStopSeconds,
-                    quiet = s.quietMode,
-                    speakerGate = s.speakerGate,
-                    voiceIsolation = s.voiceIsolation,
-                    onAutoStop = { finish(t) },
-                    audioFocusMode = s.audioFocusMode,
-                    preferExternalMic = s.preferExternalMic,
-                    onSilenced = {
-                        scope.launch {
-                            fail(t, SpeechRecognizer.ERROR_AUDIO, "the system silenced the microphone: another app took it, or Soksak or the caller may not record right now")
-                        }
-                    },
-                    micContext = micContext,
-                )
-            }.onFailure { Log.w(TAG, "recorder failed to start", it) }.isSuccess
+        // start() 내부 블루투스 SCO 연결 대기 중 onCancel/onDestroy가 와도 cancel()이 전달되도록 선등록한다.
+        t.recorder = rec
+        val started = try {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    rec.start(
+                        // 부른 앱은 말이 끝나면 결과를 기다린다: 사용자의 자동 중지 설정이 꺼져 있어도 여기서는 켠다.
+                        vadAutoStop = true,
+                        hangoverSeconds = s.autoStopSeconds,
+                        quiet = s.quietMode,
+                        speakerGate = s.speakerGate,
+                        voiceIsolation = s.voiceIsolation,
+                        onAutoStop = { finish(t) },
+                        audioFocusMode = s.audioFocusMode,
+                        preferExternalMic = s.preferExternalMic,
+                        onSilenced = {
+                            scope.launch {
+                                fail(t, SpeechRecognizer.ERROR_AUDIO, "the system silenced the microphone: another app took it, or Soksak or the caller may not record right now")
+                            }
+                        },
+                        micContext = micContext,
+                    )
+                }.onFailure { Log.w(TAG, "recorder failed to start", it) }.isSuccess
+            }
+        } catch (e: CancellationException) {
+            withContext(NonCancellable + Dispatchers.Default) { runCatching { rec.cancel() } }
+            throw e
         }
         if (take !== t) {
-            if (rec.isRecording) withContext(Dispatchers.Default) { rec.cancel() }
+            withContext(NonCancellable + Dispatchers.Default) { runCatching { rec.cancel() } }
             return
         }
-        if (!started) {
+        if (!started || !rec.isRecording) {
             fail(t, SpeechRecognizer.ERROR_AUDIO, "the microphone did not open")
             return
         }
-        t.recorder = rec
         OnDeviceStt.warmAsync(app, s)
         t.callback.safely { readyForSpeech(Bundle()) }
 

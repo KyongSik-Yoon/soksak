@@ -1214,8 +1214,21 @@ class BubbleService : Service() {
         railRight?.visibility = View.GONE
     }
 
+    /** 현재 표시 중인 COPIED 알약이 "권한 끊김"(접근성 미연결) 안내인지 여부 — 탭 시 접근성 설정으로 이동. */
+    private var accessibilityStuckPill = false
+
     /** [fromWidget]: see [widgetTake]. */
     private fun onTap(fromWidget: Boolean = false) {
+        if (!fromWidget && accessibilityStuckPill && bubble?.state == BubbleView.State.COPIED) {
+            accessibilityStuckPill = false
+            holdUntil = 0L
+            showIdle()
+            hapticStart()
+            runCatching {
+                startActivity(SetupUtils.accessibilitySettingsIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            return
+        }
         val stop = recordingStopper
         if (stop != null) {
             hapticEnd()
@@ -1391,6 +1404,7 @@ class BubbleService : Service() {
         mainHandler.post {
             // Held like the working state: by now the dictation is over, so without this the
             // gate could hide the bubble before the user has seen where their text went.
+            accessibilityStuckPill = false
             recording = true
             ensureVisible()
             bubble?.pillShowIcon = true
@@ -1402,12 +1416,15 @@ class BubbleService : Service() {
 
     /**
      * The text went to the clipboard because Accessibility is on but not connected
-     * ([SetupUtils.accessibilityStuck]); Home explains what to do.
+     * ([SetupUtils.accessibilityStuck]); tapping the pill opens Android Accessibility settings directly.
      */
     fun showAccessibilityStuck() {
         android.util.Log.w("BubbleService", "accessibility is on but not connected; text went to the clipboard")
         showClipboardFallback()
-        mainHandler.post { bubble?.pillLabel = tr("No access") }
+        mainHandler.post {
+            accessibilityStuckPill = true
+            bubble?.pillLabel = tr("No access")
+        }
     }
 
     /**
@@ -1577,6 +1594,7 @@ class BubbleService : Service() {
         mainHandler.post {
             // A confirmation is on screen and owns the bubble until it expires; see [holdUntil].
             if (holdUntil > SystemClock.uptimeMillis()) return@post
+            accessibilityStuckPill = false
             holdUntil = 0L
             recording = false
             DictationStatus.phase.value = DictationStatus.Phase.IDLE

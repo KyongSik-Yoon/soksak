@@ -347,6 +347,11 @@ internal fun SettingsScreen(
             flushPendingPersist()
             if (page == SettingsPage.VOICE_LOCK) {
                 stopLiveVoiceTest()
+                if (vlEnrollRecording || vlAppendRecording) {
+                    vlEnrollRecording = false
+                    vlAppendRecording = false
+                    enrollRecorder.cancel()
+                }
             }
         }
     }
@@ -496,9 +501,14 @@ internal fun SettingsScreen(
                     // rather than reading back a flag that is still false.
                     bubbleOn = BubbleService.isRunning || wanted
                 }
-                // 백그라운드 전환·화면 꺼짐 시 실시간 음성 테스트(마이크+CAM++)를 즉시 중지하고 미저장 입력을 flush한다.
+                // 백그라운드 전환·화면 꺼짐 시 실시간 음성 테스트·등록 녹음을 즉시 중지해 블루투스 통신 모드 잔류를 막는다.
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     stopLiveVoiceTest()
+                    if (vlEnrollRecording || vlAppendRecording) {
+                        vlEnrollRecording = false
+                        vlAppendRecording = false
+                        enrollRecorder.cancel()
+                    }
                     flushPendingPersist()
                 }
                 else -> Unit
