@@ -3,6 +3,7 @@ package com.voicerewriter
 import android.content.Context
 import android.util.Log
 import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OfflineCohereTranscribeModelConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
@@ -36,6 +37,24 @@ object LocalSherpaStt {
     // QNN Whisper bundles (npu-model.yml): SM8850 context binaries plus the tokenizer.
     private const val QNN_ENCODER = "encoder.bin"
     private const val QNN_DECODER = "decoder.bin"
+
+    // Cohere Transcribe 2.0 Nano (sherpa-onnx layout, int4 external data).
+    private val COHERE_FILES = listOf(
+        "encoder.onnx",
+        "encoder.onnx.data",
+        "decoder.onnx",
+        "decoder.onnx.data",
+        "tokens.txt",
+    )
+
+    /** Cohere Transcribe 2.0가 지원하는 14개 언어 코드. */
+    internal val COHERE_LANGUAGES = setOf(
+        "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+    )
+
+    /** Cohere 2.0 최대 청크(~35s) 안에서 끊기도록 28s 상한으로 분할한다. */
+    internal const val COHERE_WINDOW_S = 28.0
+    private const val COHERE_MIN_WINDOW_S = 18.0
 
     /**
      * sherpa's QNN Whisper stops decoding at (input seconds × 6) tokens, 4 of them the start
@@ -85,9 +104,21 @@ object LocalSherpaStt {
             else -> emptyList()
         }
 
+    /**
+     * sherpa-onnx Cohere 인식기는 미지원 언어나 빈/auto 코드에서 빈 결과를 반환하므로,
+     * 지원 14개국 코드로 정규화하고 미지원·auto일 때는 기본 언어("ko")로 폴백한다.
+     */
+    internal fun cohereLanguage(language: String): String {
+        val raw = language.trim().lowercase()
+        if (raw in COHERE_LANGUAGES) return raw
+        val base = raw.substringBefore('-').substringBefore('_')
+        return if (base in COHERE_LANGUAGES) base else "ko"
+    }
+
     /** Files a bundle must contain to be usable. */
     fun requiredFiles(m: WhisperModelManager.WhisperModel): List<String> = when (m.engine) {
         SpeechEngine.QNN_WHISPER -> listOf(QNN_ENCODER, QNN_DECODER, "tokens.txt")
+        SpeechEngine.SHERPA_COHERE -> COHERE_FILES
         SpeechEngine.WHISPER -> emptyList()
     }
 
@@ -179,10 +210,25 @@ object LocalSherpaStt {
                     debug = diagnostics, // every tensor at load, QNN profiling on each NPU execution
                 )
             }
+            SpeechEngine.SHERPA_COHERE -> OfflineModelConfig(
+                cohereTranscribe = OfflineCohereTranscribeModelConfig(
+                    encoder = File(dir, "encoder.onnx").absolutePath,
+                    decoder = File(dir, "decoder.onnx").absolutePath,
+                    language = cohereLanguage(language),
+                    usePunct = true,
+                    // Sporer sherpa-onnx 래퍼 그래프는 useItn=true를 Cohere 2.0의 <|clean|> 모드로 매핑한다.
+                    useItn = true,
+                ),
+                tokens = File(dir, "tokens.txt").absolutePath,
+                numThreads = WhisperCpuConfig.preferredThreadCount.coerceIn(2, 4),
+                provider = "cpu",
+                debug = diagnostics,
+            )
             SpeechEngine.WHISPER -> error("Whisper runs in LocalWhisperStt")
         }
+        val featDim = if (m.engine == SpeechEngine.SHERPA_COHERE) 128 else 80
         return OfflineRecognizer(
-            config = OfflineRecognizerConfig(featConfig = FeatureConfig(sampleRate = 16_000, featureDim = 80), modelConfig = model),
+            config = OfflineRecognizerConfig(featConfig = FeatureConfig(sampleRate = 16_000, featureDim = featDim), modelConfig = model),
         )
     }
 
@@ -222,8 +268,13 @@ object LocalSherpaStt {
                 val t0 = System.nanoTime()
                 val rec = ensureLoaded(context, settings)
                 val loadMs = (System.nanoTime() - t0) / 1_000_000
-                val qnn = WhisperModelManager.model(settings.sttModel).engine == SpeechEngine.QNN_WHISPER
-                val parts = if (qnn) windows(samples) else listOf(0 until samples.size)
+                val engine = WhisperModelManager.model(settings.sttModel).engine
+                val qnn = engine == SpeechEngine.QNN_WHISPER
+                val parts = when (engine) {
+                    SpeechEngine.QNN_WHISPER -> windows(samples)
+                    SpeechEngine.SHERPA_COHERE -> windows(samples, maxWindowSec = COHERE_WINDOW_S, minWindowSec = COHERE_MIN_WINDOW_S)
+                    SpeechEngine.WHISPER -> listOf(0 until samples.size)
+                }
                 val hint = qnnHint(settings.sttModel, DictationLanguage.normalize(settings.sttLanguage))
                 // Silero doesn't hear whispers, so Quiet mode judges silence by loudness instead.
                 val dropEchoes = hint.isNotEmpty()
@@ -339,12 +390,17 @@ object LocalSherpaStt {
     }
 
     /**
-     * Split [samples] into windows of at most [QNN_WINDOW_S], cutting each at its quietest 0.2s
-     * between [QNN_MIN_WINDOW_S] and [QNN_WINDOW_S] so a word is rarely split.
+     * Split [samples] into windows of at most [maxWindowSec], cutting each at its quietest 0.2s
+     * between [minWindowSec] and [maxWindowSec] so a word is rarely split.
      */
-    internal fun windows(samples: FloatArray, sr: Int = 16_000): List<IntRange> {
-        val max = (QNN_WINDOW_S * sr).toInt()
-        val min = (QNN_MIN_WINDOW_S * sr).toInt()
+    internal fun windows(
+        samples: FloatArray,
+        sr: Int = 16_000,
+        maxWindowSec: Double = QNN_WINDOW_S,
+        minWindowSec: Double = QNN_MIN_WINDOW_S,
+    ): List<IntRange> {
+        val max = (maxWindowSec * sr).toInt()
+        val min = (minWindowSec * sr).toInt()
         val out = mutableListOf<IntRange>()
         var start = 0
         while (samples.size - start > max) {

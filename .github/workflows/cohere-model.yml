@@ -1,0 +1,76 @@
+name: Package Cohere 2.0 Nano (sherpa-onnx)
+
+# Packages Sporer/sherpa-onnx-cohere-transcribe-2.0-nano-int4 (Apache 2.0) into a single
+# tar.bz2 bundle attached to a GitHub pre-release so the app downloads it via LocalSherpaStt.
+on:
+  workflow_dispatch:
+    inputs:
+      hf_repo:
+        description: Hugging Face repo carrying the sherpa-onnx Cohere 2.0 Nano files
+        default: Sporer/sherpa-onnx-cohere-transcribe-2.0-nano-int4
+      bundle_name:
+        description: Bundle directory and archive stem
+        default: sherpa-onnx-cohere-transcribe-2.0-nano-int4
+      tag:
+        description: Release tag to attach the tarball to
+        default: model-cohere-transcribe-2.0-nano-int4
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install tools
+        run: pip install --quiet huggingface_hub "sherpa-onnx>=2.0.1" numpy
+
+      - name: Download Hugging Face files
+        env:
+          HF_REPO: ${{ inputs.hf_repo }}
+          BUNDLE: ${{ inputs.bundle_name }}
+        run: |
+          hf download "$HF_REPO" --local-dir "$BUNDLE" \
+            --include 'encoder.onnx' --include 'encoder.onnx.data' \
+            --include 'decoder.onnx' --include 'decoder.onnx.data' \
+            --include 'tokens.txt' --include 'LICENSE' --include 'NOTICE.md'
+          ls -lh "$BUNDLE"
+
+      - name: Sanity check with sherpa-onnx
+        env:
+          BUNDLE: ${{ inputs.bundle_name }}
+        run: |
+          python - <<'EOF'
+          import os, numpy as np, sherpa_onnx
+          d = os.environ["BUNDLE"]
+          rec = sherpa_onnx.OfflineRecognizer.from_cohere_transcribe(
+              encoder=f"{d}/encoder.onnx", decoder=f"{d}/decoder.onnx",
+              tokens=f"{d}/tokens.txt", language="ko", use_punct=True, use_itn=True, num_threads=4)
+          s = rec.create_stream()
+          s.accept_waveform(16000, np.zeros(16000 * 2, dtype=np.float32))
+          rec.decode_stream(s)
+          assert s.result.text == "", repr(s.result.text)
+          print("sherpa-onnx load + silence check OK")
+          EOF
+
+      - name: Pack tar.bz2
+        env:
+          BUNDLE: ${{ inputs.bundle_name }}
+        run: |
+          tar -cjf "${BUNDLE}.tar.bz2" \
+            "${BUNDLE}/encoder.onnx" "${BUNDLE}/encoder.onnx.data" \
+            "${BUNDLE}/decoder.onnx" "${BUNDLE}/decoder.onnx.data" \
+            "${BUNDLE}/tokens.txt" "${BUNDLE}/LICENSE" "${BUNDLE}/NOTICE.md"
+          ls -lh "${BUNDLE}.tar.bz2"
+          sha256sum "${BUNDLE}.tar.bz2"
+
+      - name: Publish pre-release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ inputs.bundle_name }}
+        run: |
+          gh release view "${{ inputs.tag }}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "${{ inputs.tag }}" -R "$GITHUB_REPOSITORY" --prerelease \
+              --title "Cohere Transcribe 2.0 Nano (int4, sherpa-onnx)" \
+              --notes "Repackaged from ${{ inputs.hf_repo }} (Apache 2.0) as a tar.bz2 bundle for Soksak."
+          gh release upload "${{ inputs.tag }}" "${BUNDLE}.tar.bz2" -R "$GITHUB_REPOSITORY" --clobber

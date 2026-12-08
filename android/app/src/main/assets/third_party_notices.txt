@@ -70,6 +70,9 @@ Speech models (downloaded when you choose them; not inside the app)
 Small ACFT — FUTO's audio-context fine-tune of OpenAI Whisper small.
   Apache License 2.0 (FUTO). FUTO's q8_0 file, unchanged, from this
   project's GitHub release.
+Cohere Transcribe 2.0 Nano — Cohere / Cohere Labs (CohereLabs/cohere-transcribe-2.0-nano),
+  Apache License 2.0. 4-bit ONNX conversion by whisperian (republished by melser) and
+  repackaged into the sherpa-onnx layout by Sporer, Apache License 2.0.
 Large v3 Turbo ACFT (q4_0) — by Mahmoud Ashraf, Apache License 2.0.
   Converted to ggml and quantized to q4_0 for this app.
 Medium (NPU) — OpenAI Whisper medium, MIT License, Copyright (c) 2022 OpenAI.

@@ -106,28 +106,35 @@ object OnDeviceStt {
         val engine = WhisperModelManager.model(id).engine
         activateEngine(engine)
         return try {
-            if (engine == SpeechEngine.WHISPER) {
-                lastFallbackModel = null
-                LocalWhisperStt.transcribe(context, s, samples, biasPrompt, previousText = previousText)
-            } else {
-                transcribeWithNpuFallback(
-                    modelId = id,
-                    runNpu = { LocalSherpaStt.transcribe(context, s, samples, biasPrompt = biasPrompt) },
-                    findCpuFallback = { findCpuFallbackModel(context) },
-                    runCpuFallback = { cpuId ->
-                        activateEngine(SpeechEngine.WHISPER)
-                        LocalWhisperStt.transcribe(
-                            context,
-                            s.copy(sttModel = cpuId),
-                            samples,
-                            biasPrompt = biasPrompt,
-                            previousText = previousText,
-                        )
-                    },
-                    onFallback = { from, to, cause ->
-                        Log.w(TAG, "NPU 전사 실패($from) → CPU 모델($to)로 1회 자동 폴백: ${cause.message}", cause)
-                    },
-                )
+            when (engine) {
+                SpeechEngine.WHISPER -> {
+                    lastFallbackModel = null
+                    LocalWhisperStt.transcribe(context, s, samples, biasPrompt, previousText = previousText)
+                }
+                SpeechEngine.SHERPA_COHERE -> {
+                    lastFallbackModel = null
+                    LocalSherpaStt.transcribe(context, s, samples, biasPrompt = null)
+                }
+                SpeechEngine.QNN_WHISPER -> {
+                    transcribeWithNpuFallback(
+                        modelId = id,
+                        runNpu = { LocalSherpaStt.transcribe(context, s, samples, biasPrompt = biasPrompt) },
+                        findCpuFallback = { findCpuFallbackModel(context) },
+                        runCpuFallback = { cpuId ->
+                            activateEngine(SpeechEngine.WHISPER)
+                            LocalWhisperStt.transcribe(
+                                context,
+                                s.copy(sttModel = cpuId),
+                                samples,
+                                biasPrompt = biasPrompt,
+                                previousText = previousText,
+                            )
+                        },
+                        onFallback = { from, to, cause ->
+                            Log.w(TAG, "NPU 전사 실패($from) → CPU 모델($to)로 1회 자동 폴백: ${cause.message}", cause)
+                        },
+                    )
+                }
             }
         } finally {
             scheduleIdleUnload()
@@ -276,7 +283,7 @@ object OnDeviceStt {
                         runCatching { LocalSherpaStt.releaseIfIdle() }
                         runCatching { LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS) }
                     }
-                    SpeechEngine.QNN_WHISPER -> {
+                    SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> {
                         runCatching { LocalWhisperStt.releaseIfIdle() }
                         runCatching { LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS) }
                     }
@@ -293,16 +300,16 @@ object OnDeviceStt {
         val prev = activeEngine
         activeEngine = engine
         if (prev != null && prev != engine) {
-            // 엔진 전환(CPU ↔ NPU): 새 모델을 올리기 전에 비활성 엔진 메모리를 먼저 반납한다.
+            // 엔진 전환(whisper.cpp ↔ sherpa-onnx): 새 모델을 올리기 전에 비활성 엔진 메모리를 먼저 반납한다.
             when (engine) {
                 SpeechEngine.WHISPER -> LocalSherpaStt.release()
-                SpeechEngine.QNN_WHISPER -> LocalWhisperStt.release()
+                SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> LocalWhisperStt.release()
             }
         } else {
             // echoRetry 등으로 임시 로드됐던 반대 엔진이 유휴 상태면 정리한다.
             when (engine) {
                 SpeechEngine.WHISPER -> LocalSherpaStt.releaseIfIdle()
-                SpeechEngine.QNN_WHISPER -> LocalWhisperStt.releaseIfIdle()
+                SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> LocalWhisperStt.releaseIfIdle()
             }
         }
     }

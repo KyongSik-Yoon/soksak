@@ -635,3 +635,21 @@ index ab5948a..8ea5bb5 100644
    SHERPA_ONNX_JNI_READ_BOOL(ans.model_config.whisper.enable_token_timestamps,
                              enableTokenTimestamps, whisper_config_cls,
                              whisper_config);
+diff --git i/sherpa-onnx/csrc/offline-cohere-transcribe-greedy-search-decoder.cc w/sherpa-onnx/csrc/offline-cohere-transcribe-greedy-search-decoder.cc
+index 2e59f28..0000000 100644
+--- i/sherpa-onnx/csrc/offline-cohere-transcribe-greedy-search-decoder.cc
++++ w/sherpa-onnx/csrc/offline-cohere-transcribe-greedy-search-decoder.cc
+@@ -62,8 +62,10 @@ OfflineCohereTranscribeGreedySearchDecoder::Decode(
+ 
+   std::vector<int32_t> predicted_tokens;
+ 
+-  // assume at most 6 tokens per second
+-  int32_t num_possible_tokens = num_feature_frames / 100.0 * 6;
+-  num_possible_tokens = std::min<int32_t>(num_possible_tokens, max_seq_len);
++  // 한국어 등 음절 밀도가 높은 짧은 발화 잘림을 막기 위해 초당 12토큰(최소 32토큰)까지 허용하고 캐시 상한을 넘지 않게 클램프한다.
++  int32_t num_possible_tokens =
++      std::max<int32_t>(32, static_cast<int32_t>(num_feature_frames / 100.0 * 12));
++  num_possible_tokens = std::min<int32_t>(
++      num_possible_tokens, max_seq_len - static_cast<int32_t>(prompt.size()));
+ 
+   token_shape = {1, 1};

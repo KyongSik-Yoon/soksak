@@ -48,6 +48,7 @@ object WhisperModelManager {
     }
 
     const val SMALL_ACFT_MODEL = "small-acft"
+    const val COHERE_NANO_MODEL = "cohere-transcribe-2-nano"
     const val TURBO_ACFT_Q4_MODEL = "turbo-acft-q4"
     const val TURBO_NPU_MODEL = "turbo-acft-npu"
     const val MEDIUM_NPU_MODEL = "medium-npu"
@@ -69,6 +70,21 @@ object WhisperModelManager {
             sizeLabel = "~264MB · tuned for short clips",
             acft = true,
             badge = "SA",
+        ),
+        // Cohere Transcribe 2.0 Nano (450M, Apache 2.0, HuggingFace CohereLabs/cohere-transcribe-2.0-nano),
+        // 4-bit quantized ONNX repackaged into sherpa-onnx's cohere_transcribe layout
+        // (whisperian / melser / Sporer). Fast CPU inference (~4x Small ACFT on x86), strong noise
+        // robustness and zero silence hallucinations, 14 languages (no prompt biasing; English dev
+        // terms tend to be transliterated to Hangul).
+        WhisperModel(
+            id = COHERE_NANO_MODEL,
+            label = "Cohere 2 Nano",
+            fileName = "sherpa-onnx-cohere-transcribe-2.0-nano-int4",
+            url = "",
+            sizeLabel = "~274MB · fast CPU (14 langs)",
+            releaseTag = "model-cohere-transcribe-2.0-nano-int4",
+            engine = SpeechEngine.SHERPA_COHERE,
+            badge = "CN",
         ),
         // whisper-large-v3-turbo with FUTO's audio-context fine-tune, by Mahmoud Ashraf
         // (Apache 2.0, huggingface.co/MahmoudAshraf/acft-whisper-large-v3-turbo). Stock turbo
@@ -287,4 +303,6 @@ enum class SpeechEngine {
     WHISPER,
     /** OpenAI Whisper on the Qualcomm NPU through sherpa-onnx's QNN runtime ([NpuSupport]). */
     QNN_WHISPER,
+    /** Cohere Transcribe 2.0 Nano on CPU through sherpa-onnx's ONNX Runtime. */
+    SHERPA_COHERE,
 }
