@@ -3,6 +3,10 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-08 — 외부 마이크 제외 기기 목록 및 현재 연결 기기 원탭 제외 (`2274fbf`, build-213)
+- `Settings.externalMicExcludeDevices`(백업 포함)와 `AudioRecorder.isDeviceExcluded()`(기기명 공백 보존·대소문자 무시 부분 일치)를 추가해, "블루투스·외부 마이크 우선"이 켜져 있어도 제외 목록에 등록된 차량 블루투스 등에서는 HFP 통화 모드 전환 없이 바로 폰 내장 마이크를 사용하도록 했다(`HeadlessDictation`·`RewriteActivity`·`SoksakRecognitionService` 일괄 적용).
+- 설정 → 녹음과 입력에서 `블루투스·외부 마이크 우선`을 켜면 바로 아래에 **외부 마이크 제외 기기** 입력란과 **현재 연결된 외부 기기 원탭 제외 버튼**(`%s 제외`)이 표시된다. 순수 Kotlin 변경이라 `build-211`/`212`에서 동적 코드 패치로 바로 반영된다. 폰 확인 전.
+
 ## 2026-12-08 — 블루투스 통신 모드 고착 누수 수정 및 "권한 끊김" 알약 원탭 이동 (`18dbd37`, build-212)
 - 회사 블루투스 이어폰 해제 후 차 블루투스 전환 시 소리가 먹통이 되고 속삭 재시작으로 풀리던 현상의 원인 4건을 수정했다:
   1) `AudioRecorder.start()` 내부 블루투스 SCO 연결 대기(최대 1.5초) 중 취소 시 고아 세션이 남지 않도록 `starting`/`cancelDuringStart` 가드를 추가하고, `SoksakRecognitionService`·`HeadlessDictation`이 `start()` 전 `recorder` 선등록 및 `NonCancellable` `rec.cancel()`을 보장하도록 수정했다.
