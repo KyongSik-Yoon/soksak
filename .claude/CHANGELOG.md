@@ -3,6 +3,14 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-08 — 블루투스 통신 모드 고착 누수 수정 및 "권한 끊김" 알약 원탭 이동 (`18dbd37`, build-212)
+- 회사 블루투스 이어폰 해제 후 차 블루투스 전환 시 소리가 먹통이 되고 속삭 재시작으로 풀리던 현상의 원인 4건을 수정했다:
+  1) `AudioRecorder.start()` 내부 블루투스 SCO 연결 대기(최대 1.5초) 중 취소 시 고아 세션이 남지 않도록 `starting`/`cancelDuringStart` 가드를 추가하고, `SoksakRecognitionService`·`HeadlessDictation`이 `start()` 전 `recorder` 선등록 및 `NonCancellable` `rec.cancel()`을 보장하도록 수정했다.
+  2) `AudioRecorder.restoreAudioModeFor()`로 실제 전화 통화(`MODE_IN_CALL`/`MODE_RINGTONE`/`MODE_CALL_SCREENING`) 중이 아니면 진입 시 이미 `MODE_IN_COMMUNICATION`이었더라도 종료·실패 시 항상 `MODE_NORMAL` + `clearCommunicationDevice()`로 복구하게 고쳤다(`stop()` 조기 반환 경로 포함).
+  3) 녹음 중 블루투스 끊김 등으로 `AudioRecord.read() < 0`이 발생하면 무한 루프를 도는 대신 즉시 루프를 탈출해 통신 모드·오디오 포커스를 선제 반납하고 자동 종료를 호출하도록 수정했다.
+  4) `SettingsActivity`의 `ON_PAUSE`/`ON_STOP` 및 페이지 이탈 시에도 `enrollRecorder.cancel()`이 호출되도록 보강했다.
+- `BubbleService`에서 접근성 미연결(`accessibilityStuck`)로 `"권한 끊김"` 알약이 떴을 때 탭하면 바로 Android 접근성 설정 화면으로 이동하도록 개선했다. 순수 Kotlin 변경이라 `build-211`에서 동적 코드 패치로 바로 반영된다. 폰 확인 전.
+
 ## 2026-12-08 — 블루투스 SCO/BLE 마이크 녹음 권한·통신 모드·링크 대기 보강 (`9cf04c6`, build-211)
 - 실기기에서 `bt_sco(soundcore C50i)` 연결 시에도 내장 마이크로 폴백되던 근본 원인을 수정했다: `AndroidManifest.xml`에 `MODIFY_AUDIO_SETTINGS`·`BLUETOOTH_CONNECT` 권한을 추가하고, `AudioRecorder`·`VoiceLockManager.startLiveTest`가 블루투스(SCO/BLE) 마이크 녹음 전에 `MODE_IN_COMMUNICATION` 전환 + `setCommunicationDevice()` 링크 성립 대기(최대 1.5초) + `AudioSource.VOICE_COMMUNICATION` 사용 후 종료 시 오디오 모드·통신 장치를 원복하도록 고쳤다.
 - `SettingsActivity`에 `BLUETOOTH_CONNECT` 런타임 권한 요청과 IO 스레드 비동기 녹음 시작을 연결했다. 매니페스트 권한 추가가 포함돼 전체 APK 업데이트 1회가 필요하다. 폰 확인 전.
