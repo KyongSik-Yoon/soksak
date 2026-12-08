@@ -127,6 +127,7 @@ class SoksakRecognitionService : RecognitionService() {
                         onAutoStop = { finish(t) },
                         audioFocusMode = s.audioFocusMode,
                         preferExternalMic = s.preferExternalMic,
+                        excludedExternalMics = s.excludedExternalMicSet(),
                         onSilenced = {
                             scope.launch {
                                 fail(t, SpeechRecognizer.ERROR_AUDIO, "the system silenced the microphone: another app took it, or Soksak or the caller may not record right now")

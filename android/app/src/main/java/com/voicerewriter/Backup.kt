@@ -61,6 +61,7 @@ object Backup {
             .put("voiceIsolation", s.voiceIsolation)
             .put("audioFocusMode", s.audioFocusMode)
             .put("preferExternalMic", s.preferExternalMic)
+            .put("externalMicExcludeDevices", s.externalMicExcludeDevices)
             .put("autoEnterExcludePackages", s.autoEnterExcludePackages)
         val root = JSONObject()
             .put("format", FORMAT)
@@ -119,6 +120,7 @@ object Backup {
             voiceIsolation = bool("voiceIsolation", current.voiceIsolation),
             audioFocusMode = rawFocus.takeIf { it in AUDIO_FOCUS_MODES } ?: current.audioFocusMode,
             preferExternalMic = bool("preferExternalMic", current.preferExternalMic),
+            externalMicExcludeDevices = str("externalMicExcludeDevices", current.externalMicExcludeDevices),
             autoEnterExcludePackages = str("autoEnterExcludePackages", current.autoEnterExcludePackages),
         )
         val vocabArr = if (root.has("vocab")) root.optJSONArray("vocab") else null

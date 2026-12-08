@@ -310,4 +310,18 @@ class VoxLockStreamTest {
             AudioRecorder.restoreAudioModeFor(android.media.AudioManager.MODE_CALL_SCREENING, sdkInt = 34),
         )
     }
+
+    @Test fun `external mic exclusion matches car bluetooth names case-insensitively while preserving spaces`() {
+        val settings = Settings(externalMicExcludeDevices = "KIA MOTORS,\nGenesis_GV70 ;  ")
+        assertEquals(setOf("kia motors", "genesis_gv70"), settings.excludedExternalMicSet())
+
+        assertTrue(settings.isExternalMicExcluded("KIA MOTORS"))
+        assertTrue(settings.isExternalMicExcluded("kia motors handsfree"))
+        assertTrue(settings.isExternalMicExcluded("My Genesis_GV70"))
+        assertTrue(!settings.isExternalMicExcluded("soundcore C50i"))
+        assertTrue(!settings.isExternalMicExcluded(null))
+        assertTrue(!settings.isExternalMicExcluded(""))
+
+        assertTrue(!Settings().isExternalMicExcluded("KIA MOTORS"))
+    }
 }

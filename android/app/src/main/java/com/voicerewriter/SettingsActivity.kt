@@ -227,6 +227,7 @@ internal fun SettingsScreen(
     var audioKeepDays by remember { mutableStateOf(PendingAudio.keepDays(context)) }
     var audioFocusMode by remember { mutableStateOf(AUDIO_FOCUS_OFF) }
     var preferExternalMic by remember { mutableStateOf(false) }
+    var externalMicExcludeDevices by remember { mutableStateOf("") }
     var autoEnterExcludePackages by remember { mutableStateOf("") }
 
     // download tracking (a single in-flight download at a time)
@@ -298,6 +299,7 @@ internal fun SettingsScreen(
         speakerGate = speakerGate, voiceIsolation = voiceIsolation,
         audioFocusMode = audioFocusMode,
         preferExternalMic = preferExternalMic,
+        externalMicExcludeDevices = externalMicExcludeDevices,
         autoEnterExcludePackages = autoEnterExcludePackages,
     )
 
@@ -398,7 +400,7 @@ internal fun SettingsScreen(
         sttLanguage = DictationLanguage.normalize(s.sttLanguage)
         vadAutoStop = s.vadAutoStop; autoStopSeconds = s.autoStopSeconds; autoEnterSeconds = s.autoEnterSeconds; headlessRecording = s.headlessRecording; promptExample = s.promptExample; pipelinedWhisper = s.pipelinedWhisper; quietMode = s.quietMode; quietModel = s.quietModel; npuDiagnostics = s.npuDiagnostics; bubbleOnlyOnFields = s.bubbleOnlyOnFields
         speakerGate = s.speakerGate; voiceIsolation = s.voiceIsolation
-        audioFocusMode = s.audioFocusMode; preferExternalMic = s.preferExternalMic; autoEnterExcludePackages = s.autoEnterExcludePackages
+        audioFocusMode = s.audioFocusMode; preferExternalMic = s.preferExternalMic; externalMicExcludeDevices = s.externalMicExcludeDevices; autoEnterExcludePackages = s.autoEnterExcludePackages
         pcSend = s.pcSend; pcHost = s.pcHost; pcCode = s.pcCode; pcType = s.pcType; pcEnter = s.pcEnter
         pcProfiles = s.pcProfiles; pcActiveProfile = s.pcActiveProfile
         reviewBeforeInsert = s.reviewBeforeInsert
@@ -1086,6 +1088,56 @@ internal fun SettingsScreen(
                         persist()
                         if (on && !btConnectGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                             btConnectLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                        }
+                    }
+                    if (preferExternalMic) {
+                        Divider()
+                        Padded {
+                            val excludedMics = remember(externalMicExcludeDevices) {
+                                Settings(externalMicExcludeDevices = externalMicExcludeDevices).excludedExternalMicSet()
+                            }
+                            val connectedExtProduct = remember(shown, preferExternalMic, btConnectGranted) {
+                                AudioRecorder.connectedExternalInputProductName(context)
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Label(tr("Excluded external mics"))
+                                if (excludedMics.isNotEmpty()) {
+                                    Badge(
+                                        trf("%s excluded", excludedMics.size),
+                                        MaterialTheme.colorScheme.primary,
+                                        MaterialTheme.colorScheme.primaryContainer,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                tr("Devices listed here (e.g. car Bluetooth name) skip call-mode routing and use the phone mic instead (comma or newline separated)."),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            KeyField(
+                                value = externalMicExcludeDevices,
+                                placeholder = "MY CAR, Genesis",
+                                singleLine = false,
+                            ) {
+                                externalMicExcludeDevices = it
+                                persistDebounced()
+                            }
+                            if (connectedExtProduct != null && !AudioRecorder.isDeviceExcluded(connectedExtProduct, excludedMics)) {
+                                Spacer(Modifier.height(8.dp))
+                                PillOutline(trf("Exclude %s", connectedExtProduct)) {
+                                    externalMicExcludeDevices = if (externalMicExcludeDevices.isBlank()) {
+                                        connectedExtProduct
+                                    } else {
+                                        "${externalMicExcludeDevices.trimEnd()}, $connectedExtProduct"
+                                    }
+                                    persist()
+                                }
+                            }
                         }
                     }
                     Divider()

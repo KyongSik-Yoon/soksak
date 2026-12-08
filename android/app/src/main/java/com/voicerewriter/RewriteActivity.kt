@@ -550,6 +550,7 @@ class RewriteActivity : ComponentActivity() {
                     voiceIsolation = s.voiceIsolation,
                     audioFocusMode = s.audioFocusMode,
                     preferExternalMic = s.preferExternalMic,
+                    excludedExternalMics = s.excludedExternalMicSet(),
                     onAutoStop = { stopRecording(s) },
                 )
             }

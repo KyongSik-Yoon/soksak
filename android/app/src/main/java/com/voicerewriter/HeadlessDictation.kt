@@ -120,6 +120,7 @@ object HeadlessDictation {
                         onAutoStop = { stop(app, s) },
                         audioFocusMode = s.audioFocusMode,
                         preferExternalMic = s.preferExternalMic,
+                        excludedExternalMics = s.excludedExternalMicSet(),
                         onSilenced = { handleMicSilenced(rec) },
                     )
                     true

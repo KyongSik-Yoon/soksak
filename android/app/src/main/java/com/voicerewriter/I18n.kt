@@ -322,6 +322,10 @@ object I18n {
         "External voice profile is ready." to "블루투스·외부 마이크 목소리를 등록했어요.",
         "Bluetooth permission is required to record from a Bluetooth mic." to
             "블루투스 마이크로 녹음하려면 근처 기기(블루투스) 권한이 필요해요.",
+        "Excluded external mics" to "외부 마이크 제외 기기",
+        "Devices listed here (e.g. car Bluetooth name) skip call-mode routing and use the phone mic instead (comma or newline separated)." to
+            "여기에 적은 기기(예: 차량 블루투스 이름)는 통화 모드로 전환하지 않고 폰 내장 마이크를 써요(쉼표나 줄바꿈으로 구분).",
+        "Exclude %s" to "%s 제외",
         "Mic: %s" to "마이크: %s",
         "Not enough clear speech captured (need at least 3 seconds of your voice). Please try again in a quiet spot." to
             "또렷한 목소리가 3초 미만으로 잡혔어요. 조용한 곳에서 다시 시도해 주세요.",

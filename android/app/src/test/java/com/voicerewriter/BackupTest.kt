@@ -20,7 +20,9 @@ class BackupTest {
         uiLanguage = "ko",
         speakerGate = false, voiceIsolation = true,
         pcSend = PcLink.BOTH, pcHost = "100.68.1.2", pcType = true, pcEnter = true, pcCode = "SECRETCODE",
-        audioFocusMode = AUDIO_FOCUS_DUCK, preferExternalMic = true, autoEnterExcludePackages = "com.kakao.talk, com.Slack",
+        audioFocusMode = AUDIO_FOCUS_DUCK, preferExternalMic = true,
+        externalMicExcludeDevices = "KIA MOTORS, My Car",
+        autoEnterExcludePackages = "com.kakao.talk, com.Slack",
     )
 
     @Test fun `round trip keeps settings and the dictionary`() {
@@ -47,6 +49,7 @@ class BackupTest {
         assertEquals(true, r.settings.pcEnter)
         assertEquals(AUDIO_FOCUS_DUCK, r.settings.audioFocusMode)
         assertEquals(true, r.settings.preferExternalMic)
+        assertEquals("KIA MOTORS, My Car", r.settings.externalMicExcludeDevices)
         assertEquals("com.kakao.talk, com.Slack", r.settings.autoEnterExcludePackages)
         assertEquals(extra, r.extraPrefs)
         val arr = JSONArray(r.vocabJson)
@@ -62,6 +65,7 @@ class BackupTest {
             remove("voiceIsolation")
             remove("audioFocusMode")
             remove("preferExternalMic")
+            remove("externalMicExcludeDevices")
             remove("autoEnterExcludePackages")
         }
         val r = Backup.decode(encoded.toString(), Settings())
@@ -69,6 +73,7 @@ class BackupTest {
         assertEquals(false, r.settings.voiceIsolation)
         assertEquals(AUDIO_FOCUS_OFF, r.settings.audioFocusMode)
         assertEquals(false, r.settings.preferExternalMic)
+        assertEquals("", r.settings.externalMicExcludeDevices)
         assertEquals("", r.settings.autoEnterExcludePackages)
     }
 
@@ -143,6 +148,7 @@ class BackupTest {
             voiceIsolation = !defaults.voiceIsolation,
             audioFocusMode = AUDIO_FOCUS_PAUSE,
             preferExternalMic = !defaults.preferExternalMic,
+            externalMicExcludeDevices = "KIA MOTORS",
             autoEnterExcludePackages = "com.kakao.talk, com.Slack",
         )
         val encoded = Backup.encode(customized, "[]")

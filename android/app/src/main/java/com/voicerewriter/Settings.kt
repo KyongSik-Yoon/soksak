@@ -82,6 +82,8 @@ data class Settings(
     val audioFocusMode: String = AUDIO_FOCUS_OFF,
     /** 블루투스/유선 외부 마이크가 연결돼 있으면 우선 라우팅. */
     val preferExternalMic: Boolean = false,
+    /** 외부 마이크 우선 라우팅에서 제외할 기기명 목록(차량 블루투스 등, 쉼표·줄바꿈 구분). */
+    val externalMicExcludeDevices: String = "",
     /** 자동 엔터를 적용하지 않을 앱 패키지 목록(줄바꿈·쉼표 구분). */
     val autoEnterExcludePackages: String = "",
 ) {
@@ -138,6 +140,17 @@ data class Settings(
         .map { it.trim().lowercase() }
         .filter { it.isNotEmpty() }
         .toSet()
+
+    /** 외부 마이크 제외 기기 목록을 소문자 정규화 집합으로 파싱한다(기기명 내 공백 보존). */
+    fun excludedExternalMicSet(): Set<String> = externalMicExcludeDevices
+        .split(',', '\n', ';')
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+        .toSet()
+
+    /** [deviceName]이 외부 마이크 제외 기기 목록에 대소문자 무시로 매칭되는지 판정한다. */
+    fun isExternalMicExcluded(deviceName: String?): Boolean =
+        AudioRecorder.isDeviceExcluded(deviceName, excludedExternalMicSet())
 }
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
@@ -178,6 +191,7 @@ class SettingsRepository(context: Context) {
         val VOICE_ISOLATION = booleanPreferencesKey("voiceIsolation")
         val AUDIO_FOCUS_MODE = stringPreferencesKey("audioFocusMode")
         val PREFER_EXTERNAL_MIC = booleanPreferencesKey("preferExternalMic")
+        val EXTERNAL_MIC_EXCLUDE_DEVICES = stringPreferencesKey("externalMicExcludeDevices")
         val AUTO_ENTER_EXCLUDE_PACKAGES = stringPreferencesKey("autoEnterExcludePackages")
 
         /**
@@ -224,6 +238,7 @@ class SettingsRepository(context: Context) {
             audioFocusMode = (p[Keys.AUDIO_FOCUS_MODE] ?: defaults.audioFocusMode)
                 .takeIf { it in AUDIO_FOCUS_MODES } ?: defaults.audioFocusMode,
             preferExternalMic = p[Keys.PREFER_EXTERNAL_MIC] ?: defaults.preferExternalMic,
+            externalMicExcludeDevices = p[Keys.EXTERNAL_MIC_EXCLUDE_DEVICES] ?: defaults.externalMicExcludeDevices,
             autoEnterExcludePackages = p[Keys.AUTO_ENTER_EXCLUDE_PACKAGES] ?: defaults.autoEnterExcludePackages,
         )
     }
@@ -258,6 +273,7 @@ class SettingsRepository(context: Context) {
             p[Keys.VOICE_ISOLATION] = s.voiceIsolation
             p[Keys.AUDIO_FOCUS_MODE] = s.audioFocusMode.takeIf { it in AUDIO_FOCUS_MODES } ?: AUDIO_FOCUS_OFF
             p[Keys.PREFER_EXTERNAL_MIC] = s.preferExternalMic
+            p[Keys.EXTERNAL_MIC_EXCLUDE_DEVICES] = s.externalMicExcludeDevices
             p[Keys.AUTO_ENTER_EXCLUDE_PACKAGES] = s.autoEnterExcludePackages
             Keys.RETIRED_STRINGS.forEach { p.remove(it) }
             Keys.RETIRED_BOOLEANS.forEach { p.remove(it) }

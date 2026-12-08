@@ -154,9 +154,13 @@ class AudioRecorder(private val context: Context) {
          * 통신 장치를 활성화하고 링크 성립까지 최대 [BT_COMM_CONNECT_TIMEOUT_MS] 대기한다.
          * USB/유선 헤드셋은 통신 모드 전환 없이 장치 정보만 돌려준다.
          */
-        internal fun prepareExternalMicSession(context: Context, am: AudioManager?): ExternalMicSession {
+        internal fun prepareExternalMicSession(
+            context: Context,
+            am: AudioManager?,
+            excludedDevices: Set<String> = emptySet(),
+        ): ExternalMicSession {
             if (am == null) return ExternalMicSession(null, false, null)
-            val ext = findPreferredExternalInput(am) ?: return ExternalMicSession(null, false, null)
+            val ext = findPreferredExternalInput(am, excludedDevices) ?: return ExternalMicSession(null, false, null)
             if (!isBluetoothInputType(ext.type, Build.VERSION.SDK_INT)) {
                 return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
             }
@@ -338,7 +342,21 @@ class AudioRecorder(private val context: Context) {
         fun isExternalInputDevice(dev: AudioDeviceInfo?): Boolean =
             dev != null && isExternalInputType(dev.type)
 
-        fun findPreferredExternalInput(am: AudioManager): AudioDeviceInfo? {
+        /** 기기 표시명이 제외 토큰 목록 중 하나에 대소문자 무시로 매칭(부분 포함)되는지 판별한다. */
+        internal fun isDeviceExcluded(productName: String?, excludedTokens: Set<String>): Boolean {
+            if (excludedTokens.isEmpty()) return false
+            val name = productName?.trim()?.lowercase().orEmpty()
+            if (name.isEmpty()) return false
+            return excludedTokens.any { token ->
+                val t = token.trim().lowercase()
+                t.isNotEmpty() && name.contains(t)
+            }
+        }
+
+        fun findPreferredExternalInput(
+            am: AudioManager,
+            excludedDevices: Set<String> = emptySet(),
+        ): AudioDeviceInfo? {
             val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull() ?: return null
             val priority = buildList {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -352,7 +370,9 @@ class AudioRecorder(private val context: Context) {
                 add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
             }
             for (type in priority) {
-                val match = inputs.firstOrNull { it.type == type }
+                val match = inputs.firstOrNull {
+                    it.type == type && !isDeviceExcluded(it.productName?.toString(), excludedDevices)
+                }
                 if (match != null) return match
             }
             return null
@@ -363,6 +383,13 @@ class AudioRecorder(private val context: Context) {
             val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
             val ext = findPreferredExternalInput(am) ?: return null
             return formatDevice(ext)
+        }
+
+        /** 현재 연결된 블루투스·외부 입력 장치의 순수 제품명(예: `KIA MOTORS`, `soundcore C50i`)을 반환한다. */
+        fun connectedExternalInputProductName(context: Context): String? {
+            val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
+            val ext = findPreferredExternalInput(am) ?: return null
+            return ext.productName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         }
 
         internal fun formatDevice(dev: AudioDeviceInfo?): String {
@@ -800,6 +827,7 @@ class AudioRecorder(private val context: Context) {
         onAutoStop: (() -> Unit)? = null,
         audioFocusMode: String = AUDIO_FOCUS_OFF,
         preferExternalMic: Boolean = false,
+        excludedExternalMics: Set<String> = emptySet(),
         onSilenced: (() -> Unit)? = null,
         micContext: Context? = null,
     ) {
@@ -849,7 +877,7 @@ class AudioRecorder(private val context: Context) {
 
         val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val extSession = if (preferExternalMic) {
-            prepareExternalMicSession(context, audioManager).also { session ->
+            prepareExternalMicSession(context, audioManager, excludedExternalMics).also { session ->
                 synchronized(platformLock) {
                     communicationDeviceSet = session.btCommActive
                     previousAudioMode = session.previousAudioMode
