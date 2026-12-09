@@ -149,6 +149,30 @@ class AudioRecorder(private val context: Context) {
             else -> AudioManager.MODE_NORMAL
         }
 
+        /** [AudioManager.getMode] 값을 읽기 쉬운 진단 문자열로 변환한다. */
+        internal fun formatAudioMode(mode: Int?, sdkInt: Int = Build.VERSION.SDK_INT): String = when {
+            mode == null -> "null"
+            mode == AudioManager.MODE_NORMAL -> "NORMAL(0)"
+            mode == AudioManager.MODE_RINGTONE -> "RINGTONE(1)"
+            mode == AudioManager.MODE_IN_CALL -> "IN_CALL(2)"
+            mode == AudioManager.MODE_IN_COMMUNICATION -> "IN_COMM(3)"
+            sdkInt >= Build.VERSION_CODES.R && mode == AudioManager.MODE_CALL_SCREENING -> "CALL_SCREEN(4)"
+            else -> "MODE($mode)"
+        }
+
+        /** 현재 [AudioManager]의 오디오 모드·통신 장치·레거시 SCO 상태를 한 줄 요약한다. */
+        private fun audioCommState(am: AudioManager): String {
+            val mode = formatAudioMode(runCatching { am.mode }.getOrNull())
+            val comm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                formatDevice(runCatching { am.communicationDevice }.getOrNull())
+            } else {
+                "n/a"
+            }
+            @Suppress("DEPRECATION")
+            val sco = runCatching { am.isBluetoothScoOn }.getOrNull()
+            return "mode=$mode comm=$comm sco=$sco"
+        }
+
         /**
          * 블루투스(SCO/BLE) 외부 마이크가 연결돼 있으면 `AudioRecord` 생성 전에 통신 오디오 모드와
          * 통신 장치를 활성화하고 링크 성립까지 최대 [BT_COMM_CONNECT_TIMEOUT_MS] 대기한다.
@@ -168,11 +192,13 @@ class AudioRecorder(private val context: Context) {
                 Log.w("AudioRecorder", "BLUETOOTH_CONNECT permission not granted; cannot route BT mic")
                 return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
             }
+            val beforeState = audioCommState(am)
             val savedMode = runCatching { am.mode }.getOrNull()
             val restoreMode = restoreAudioModeFor(savedMode)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 var touchedMode = false
                 var commSet = false
+                val t0 = android.os.SystemClock.elapsedRealtime()
                 try {
                     if (restoreMode != null) {
                         if (savedMode != AudioManager.MODE_IN_COMMUNICATION) {
@@ -184,7 +210,7 @@ class AudioRecorder(private val context: Context) {
                         it.type == ext.type && (ext.address.isEmpty() || it.address == ext.address)
                     } ?: am.availableCommunicationDevices.firstOrNull { it.type == ext.type }
                     if (commTarget == null) {
-                        Log.w("AudioRecorder", "no matching communication device for ${formatDevice(ext)}")
+                        Log.w("AudioRecorder", "no matching communication device for ${formatDevice(ext)} before=[$beforeState]")
                         if (touchedMode && restoreMode != null) runCatching { am.mode = restoreMode }
                         return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
                     }
@@ -198,7 +224,7 @@ class AudioRecorder(private val context: Context) {
                     try {
                         val accepted = am.setCommunicationDevice(commTarget)
                         if (!accepted) {
-                            Log.w("AudioRecorder", "setCommunicationDevice(${formatDevice(commTarget)}) returned false")
+                            Log.w("AudioRecorder", "setCommunicationDevice(${formatDevice(commTarget)}) returned false before=[$beforeState]")
                             if (touchedMode && restoreMode != null) runCatching { am.mode = restoreMode }
                             return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
                         }
@@ -210,22 +236,27 @@ class AudioRecorder(private val context: Context) {
                         runCatching { am.removeOnCommunicationDeviceChangedListener(listener) }
                     }
                     val activeType = runCatching { am.communicationDevice?.type }.getOrNull()
+                    val waitMs = android.os.SystemClock.elapsedRealtime() - t0
                     if (activeType != commTarget.type) {
                         Log.w(
                             "AudioRecorder",
-                            "BT communication device did not become active in ${BT_COMM_CONNECT_TIMEOUT_MS}ms (active=$activeType, want=${commTarget.type})",
+                            "BT communication device did not become active in ${waitMs}ms (active=$activeType, want=${commTarget.type}) before=[$beforeState] after=[${audioCommState(am)}]",
                         )
                         if (commSet) runCatching { am.clearCommunicationDevice() }
                         if (touchedMode && restoreMode != null) runCatching { am.mode = restoreMode }
                         return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
                     }
+                    Log.i(
+                        "AudioRecorder",
+                        "bt-comm acquire: target=${formatDevice(commTarget)} wait=${waitMs}ms before=[$beforeState] after=[${audioCommState(am)}]",
+                    )
                     return ExternalMicSession(
                         device = ext,
                         btCommActive = true,
                         previousAudioMode = if (touchedMode) restoreMode else null,
                     )
                 } catch (t: Throwable) {
-                    Log.w("AudioRecorder", "prepareExternalMicSession failed: ${t.message}")
+                    Log.w("AudioRecorder", "prepareExternalMicSession failed: ${t.message} before=[$beforeState]")
                     if (commSet) runCatching { am.clearCommunicationDevice() }
                     if (touchedMode && restoreMode != null) runCatching { am.mode = restoreMode }
                     return ExternalMicSession(ext, btCommActive = false, previousAudioMode = null)
@@ -245,6 +276,10 @@ class AudioRecorder(private val context: Context) {
                     @Suppress("DEPRECATION")
                     am.isBluetoothScoOn = true
                     scoStarted = true
+                    Log.i(
+                        "AudioRecorder",
+                        "bt-comm acquire(legacy): target=${formatDevice(ext)} before=[$beforeState] after=[${audioCommState(am)}]",
+                    )
                     return ExternalMicSession(
                         device = ext,
                         btCommActive = true,
@@ -252,7 +287,7 @@ class AudioRecorder(private val context: Context) {
                         legacyScoStarted = true,
                     )
                 } catch (t: Throwable) {
-                    Log.w("AudioRecorder", "legacy startBluetoothSco failed: ${t.message}")
+                    Log.w("AudioRecorder", "legacy startBluetoothSco failed: ${t.message} before=[$beforeState]")
                     if (scoStarted) {
                         @Suppress("DEPRECATION")
                         runCatching { am.isBluetoothScoOn = false; am.stopBluetoothSco() }
@@ -269,21 +304,37 @@ class AudioRecorder(private val context: Context) {
             btCommActive: Boolean,
             previousAudioMode: Int?,
             legacyScoStarted: Boolean,
+            postCheck: ((Runnable) -> Unit)? = null,
         ) {
             if (am == null) return
+            if (!btCommActive && !legacyScoStarted && previousAudioMode == null) return
+            val beforeState = audioCommState(am)
             if (btCommActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching { am.clearCommunicationDevice() }
+                runCatching { am.clearCommunicationDevice() }.onFailure {
+                    Log.w("AudioRecorder", "bt-comm clearCommunicationDevice failed: ${it.message}")
+                }
             }
             if (legacyScoStarted) {
                 @Suppress("DEPRECATION")
                 runCatching {
                     am.isBluetoothScoOn = false
                     am.stopBluetoothSco()
+                }.onFailure {
+                    Log.w("AudioRecorder", "bt-comm stopBluetoothSco failed: ${it.message}")
                 }
             }
             if (previousAudioMode != null) {
-                runCatching { am.mode = previousAudioMode }
+                runCatching { am.mode = previousAudioMode }.onFailure {
+                    Log.w("AudioRecorder", "bt-comm restore mode(${formatAudioMode(previousAudioMode)}) failed: ${it.message}")
+                }
             }
+            Log.i(
+                "AudioRecorder",
+                "bt-comm release: btComm=$btCommActive legacySco=$legacyScoStarted restore=${formatAudioMode(previousAudioMode)} before=[$beforeState] after=[${audioCommState(am)}]",
+            )
+            postCheck?.invoke(Runnable {
+                Log.i("AudioRecorder", "bt-comm post-release(+1s): ${audioCommState(am)}")
+            })
         }
 
         /**
@@ -1759,6 +1810,12 @@ class AudioRecorder(private val context: Context) {
             @Suppress("DEPRECATION")
             runCatching { am.abandonAudioFocus(legacyFocusListener) }
         }
-        releaseExternalMicSession(am, hadCommDevice, prevMode, hadLegacySco)
+        releaseExternalMicSession(
+            am,
+            hadCommDevice,
+            prevMode,
+            hadLegacySco,
+            postCheck = { task -> mainHandler.postDelayed(task, 1_000L) },
+        )
     }
 }

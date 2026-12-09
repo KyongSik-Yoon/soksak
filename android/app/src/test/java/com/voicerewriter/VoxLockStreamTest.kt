@@ -324,4 +324,13 @@ class VoxLockStreamTest {
 
         assertTrue(!Settings().isExternalMicExcluded("KIA MOTORS"))
     }
+
+    @Test fun `formatAudioMode formats standard and unknown AudioManager modes`() {
+        assertEquals("NORMAL(0)", AudioRecorder.formatAudioMode(android.media.AudioManager.MODE_NORMAL, sdkInt = 34))
+        assertEquals("IN_CALL(2)", AudioRecorder.formatAudioMode(android.media.AudioManager.MODE_IN_CALL, sdkInt = 34))
+        assertEquals("IN_COMM(3)", AudioRecorder.formatAudioMode(android.media.AudioManager.MODE_IN_COMMUNICATION, sdkInt = 34))
+        assertEquals("CALL_SCREEN(4)", AudioRecorder.formatAudioMode(android.media.AudioManager.MODE_CALL_SCREENING, sdkInt = 34))
+        assertEquals("null", AudioRecorder.formatAudioMode(null, sdkInt = 34))
+        assertEquals("MODE(99)", AudioRecorder.formatAudioMode(99, sdkInt = 34))
+    }
 }
