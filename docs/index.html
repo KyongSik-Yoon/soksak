@@ -7,14 +7,14 @@
 <meta name="description" content="한국어로 말하면 지금 쓰는 앱의 입력창에 글로 넣어 주는 Android 받아쓰기 앱. 음성 인식은 전부 기기 안에서 돕니다.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://soksak.ksyoon.com/">
-<meta property="og:title" content="Soksak (속삭) — On-device Whisper voice dictation for Android">
-<meta property="og:description" content="Speak into any Android app or straight to your PC. 100% offline Whisper on CPU &amp; Qualcomm NPU. 말하면 글이 됩니다. 소리는 폰 밖으로 나가지 않습니다.">
+<meta property="og:title" content="Soksak (속삭) — On-device Whisper &amp; Cohere 2 voice dictation for Android">
+<meta property="og:description" content="Speak into any Android app or straight to your PC. 100% offline Whisper &amp; Cohere 2 on CPU &amp; Qualcomm NPU. 말하면 글이 됩니다. 소리는 폰 밖으로 나가지 않습니다.">
 <meta property="og:image" content="https://soksak.ksyoon.com/assets/social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Soksak (속삭) — On-device Whisper voice dictation for Android">
-<meta name="twitter:description" content="Floating bubble voice dictation on Android with whisper.cpp, Qualcomm QNN NPU, voice isolation, and Tailscale PC sync. 100% offline.">
+<meta name="twitter:title" content="Soksak (속삭) — On-device Whisper &amp; Cohere 2 voice dictation for Android">
+<meta name="twitter:description" content="Floating bubble voice dictation on Android with whisper.cpp, Cohere 2 Nano (sherpa-onnx), Qualcomm QNN NPU, voice isolation, and Tailscale PC sync. 100% offline.">
 <meta name="twitter:image" content="https://soksak.ksyoon.com/assets/social-preview.png">
 <meta name="theme-color" content="#F5F3F8">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='.1' y1='0' x2='.9' y2='1'%3E%3Cstop offset='0%25' stop-color='%236B52A8'/%3E%3Cstop offset='55%25' stop-color='%233F2E68'/%3E%3Cstop offset='100%25' stop-color='%231E1633'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' rx='24' fill='url(%23bg)'/%3E%3Cpath d='M68,28 H46 C34,28 28,34 28,41.5 C28,49 34,53 45,53 H55' fill='none' stroke='%23F7F5FB' stroke-width='11' stroke-linecap='round'/%3E%3Cpath d='M45,47 H55 C66,47 72,51 72,58.5 C72,66 66,72 54,72 H32' fill='none' stroke='%23C8B6F6' stroke-width='11' stroke-linecap='round'/%3E%3Ccircle cx='50' cy='50' r='4.8' fill='%23322354'/%3E%3C/svg%3E">
@@ -265,7 +265,7 @@ nav a.get { background: var(--plum); color: var(--mark); font-weight: 700; font-
 .btrack { height: 12px; border-radius: 6px; background: rgba(255,255,255,.08); overflow: hidden; }
 .fill { height: 100%; border-radius: 6px; width: calc(var(--v) / 70 * 100%); transform: scaleX(0); transform-origin: left; transition: transform 1.2s cubic-bezier(.2,.7,.2,1); transition-delay: calc(var(--i) * 90ms + 300ms); }
 .on .fill { transform: none; }
-.fill.t { background: #C9B8F5; } .fill.s { background: var(--mint); }
+.fill.t { background: #C9B8F5; } .fill.s { background: var(--mint); } .fill.c { background: var(--sage-soft); }
 .legend { display: flex; gap: 18px; font: 500 12px var(--mono); color: var(--ink-2); margin-top: 6px; flex-wrap: wrap; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; }
 .note { font-size: 14px; color: var(--ink-3); margin-top: 18px; }
@@ -449,6 +449,7 @@ footer a { color: var(--ink-2); }
               <button role="menuitemcheckbox" id="vlockBtn" aria-checked="false"><span class="k"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8L19.2 5.6V11.4C19.2 16.1 16.1 19.7 12 21.2C7.9 19.7 4.8 16.1 4.8 11.4V5.6Z"/><path d="M12 8.5V14.5M9.2 10.3V12.7M14.8 10.3V12.7"/></svg></span>내 목소리만</button>
               <hr>
               <button role="menuitemradio" data-m="SA" aria-checked="true"><span class="k">SA</span>Small ACFT</button>
+              <button role="menuitemradio" data-m="CN" aria-checked="false"><span class="k">CN</span>Cohere 2 Nano</button>
               <button role="menuitemradio" data-m="T" aria-checked="false"><span class="k">T</span>Large v3 Turbo</button>
               <button role="menuitemradio" data-m="MN" aria-checked="false"><span class="k">MN</span>Medium · NPU</button>
               <button role="menuitemradio" data-m="TN" aria-checked="false"><span class="k">TN</span>Large v3 Turbo · NPU</button>
@@ -649,11 +650,11 @@ footer a { color: var(--ink-2); }
   <div class="wrap">
     <p class="eyebrow r">기기 안에서</p>
     <h2 class="r" style="--i:1">소리부터 글까지,<br><em>전부 폰 안.</em></h2>
-    <p class="lede r" style="--i:2">음성 인식 모델(Whisper)이 폰에서 직접 돕니다. 모델을 한 번 받은 뒤에는 비행기 모드에서도 받아씁니다.</p>
+    <p class="lede r" style="--i:2">음성 인식 모델(Whisper · Cohere 2)이 폰에서 직접 돕니다. 모델을 한 번 받은 뒤에는 비행기 모드에서도 받아씁니다.</p>
     <div class="device r" style="--i:3">
       <div class="pipe">
         <div class="step"><b>소리</b>마이크로 들어온 말. 목소리를 등록해 두면 주변 말소리를 폰 안에서 먼저 걸러 냅니다.</div>
-        <div class="step"><b>Whisper</b>지원 Snapdragon은 NPU, 그 밖의 폰은 CPU. NPU에 오류가 나면 설치된 CPU 모델로 자동 폴백하고, 반복이 생기면 구간을 나눠 다시 풉니다. 클라우드 엔진은 없습니다.</div>
+        <div class="step"><b>Whisper · Cohere 2</b>지원 Snapdragon은 NPU, 그 밖의 폰은 CPU(whisper.cpp · sherpa-onnx). NPU에 오류가 나면 설치된 CPU 모델로 자동 폴백하고, 반복이 생기면 구간을 나눠 다시 풉니다. 클라우드 엔진은 없습니다.</div>
         <div class="step"><b>단어장</b>이름과 개발 용어를 가르친 대로 고칩니다.</div>
         <div class="step"><b>글</b>쓰던 앱의 입력창으로 들어갑니다.</div>
       </div>
@@ -671,8 +672,8 @@ footer a { color: var(--ink-2); }
     <div class="cols">
       <div class="r" style="--i:3">
         <div id="chart"></div>
-        <div class="legend"><span><i style="background:#C9B8F5"></i>Large v3 Turbo</span><span><i style="background:#7FD0C8"></i>Small ACFT (기본, Turbo의 1/5 시간)</span></div>
-        <p class="note">소음이 말소리만큼 크면 어느 모델이든 절반 넘게 틀립니다. 낭독 문장에서는 Turbo 3.3%, Small ACFT 5.7%이고, 개발 용어가 섞인 말은 이 숫자에 반영되지 않습니다.</p>
+        <div class="legend"><span><i style="background:#C9B8F5"></i>Large v3 Turbo</span><span><i style="background:#7FD0C8"></i>Small ACFT (기본, Turbo의 1/5 시간)</span><span><i style="background:#88CFAF"></i>Cohere 2 Nano (CPU, Small의 1/4 시간)</span></div>
+        <p class="note">순수 한국어 낭독에서는 Cohere 2 Nano가 3.6%(0dB 소음 43.8%, 무음 환각 0건)로 가장 강하고 Turbo 3.8%, Small ACFT 5.1%입니다. 반대로 영어 개발 용어 원문 표기는 프롬프트를 받는 Whisper 쪽이 강해, Cohere 2 Nano는 단어장 사후 교정과 함께 씁니다.</p>
         <p class="note">속도는 폰(Snapdragon 8 Elite Gen 5)에서 실제 녹음 20개로 쟀습니다. 문장 하나에 Large v3 Turbo (NPU) 0.95초, Small ACFT 1.39초, Medium (NPU) 2.18초가 걸렸습니다.</p>
       </div>
       <div class="dropped r" style="--i:4">
@@ -701,14 +702,15 @@ footer a { color: var(--ink-2); }
 
     <div class="sub2">
       <p class="eyebrow">모델</p>
-      <h2>네 가지 Whisper.</h2>
+      <h2>다섯 가지 온디바이스 모델.</h2>
       <p class="lede">처음에는 이 저장소 Release에서 Small ACFT 하나만 받습니다. 나머지는 설정에서 고를 때 내려받고, 버블을 길게 눌러 바로 바꿉니다. NPU 모델은 지원 Snapdragon 칩용 번들이 있는 경우에만 목록에 보입니다. 최대 500건의 받아쓰기 기록은 기기 안에서 검색·WAV 재생·PC 재전송을 지원하며, Google Drive 자동 백업에서는 빠져 있어 단어장과 설정은 파일 하나로 직접 백업하고 복원합니다.</p>
       <div class="tbl">
         <table>
           <thead><tr><th>모델</th><th>엔진</th><th>쓰임</th></tr></thead>
           <tbody>
             <tr><td><span class="tag">SA</span>Small ACFT (FUTO)</td><td class="dim">whisper.cpp · CPU</td><td class="dim">기본값. 짧은 말에 맞춰 조정된 모델</td></tr>
-            <tr><td><span class="tag">T</span>Large v3 Turbo ACFT q4_0</td><td class="dim">whisper.cpp · CPU</td><td class="dim">CPU에서 가장 정확하고 가장 느림</td></tr>
+            <tr><td><span class="tag">CN</span>Cohere 2 Nano</td><td class="dim">sherpa-onnx · CPU</td><td class="dim">274MB · Small의 약 1/4 시간. 한국어 인식·소음 내성·무음 환각 억제에 강함(14개 언어)</td></tr>
+            <tr><td><span class="tag">T</span>Large v3 Turbo ACFT q4_0</td><td class="dim">whisper.cpp · CPU</td><td class="dim">Whisper CPU 중 가장 정확하고 가장 느림</td></tr>
             <tr><td><span class="tag">MN</span>Medium (NPU)</td><td class="dim">sherpa-onnx · QNN</td><td class="dim">Snapdragon 8 Elite Gen 5 전용. 문장부호를 잘 찍음</td></tr>
             <tr><td><span class="tag">TN</span>Large v3 Turbo (NPU)</td><td class="dim">sherpa-onnx · QNN</td><td class="dim">8 Elite Gen 5와 8 Elite(칩마다 따로 만든 번들), 가장 빠르고 개발 용어에 강함</td></tr>
           </tbody>
@@ -779,7 +781,7 @@ footer a { color: var(--ink-2); }
     ['방금 바꾼 Settings 필드,', 'snapshot에도 들어갔는지 확인해 줘.'],
     ['README 맨 위에', '포크라는 걸 밝혀 줘.'],
   ];
-  const speed = { SA: 1, T: 2.4, MN: .8, TN: .7 }; // relative only
+  const speed = { SA: 1, CN: .45, T: 2.4, MN: .8, TN: .7 }; // relative only
   const RING_LEN = 157;
   let model = 'SA', quiet = false, vlock = false, n = 0, state = 'idle', timers = [], raf = 0, progRaf = 0, stopNow = null;
   const say = t => status.textContent = t;
@@ -1142,10 +1144,11 @@ footer a { color: var(--ink-2); }
   }
 
   // ── numbers ──
-  const rows = [['깨끗한 소리', 12.0, 13.1], ['카페 소음 (말소리의 1/3 크기)', 15.2, 19.5], ['소음이 말소리만큼 클 때', 63.2, 56.4], ['아주 작은 소리', 12.7, 16.3]];
-  $('chart').innerHTML = rows.map(([lab, a, b], i) => `<div class="row-h"><div class="lab">${lab}</div>
-    <div class="bar-l"><div class="btrack"><div class="fill t" style="--v:${a};--i:${i * 2}"></div></div><span>${a.toFixed(1)}%</span></div>
-    <div class="bar-l"><div class="btrack"><div class="fill s" style="--v:${b};--i:${i * 2 + 1}"></div></div><span>${b.toFixed(1)}%</span></div></div>`).join('');
+  const rows = [['깨끗한 소리', 12.0, 13.1, 14.9], ['카페 소음 (말소리의 1/3 크기)', 15.2, 19.5, 15.5], ['소음이 말소리만큼 클 때', 63.2, 56.4, 44.7], ['아주 작은 소리', 12.7, 16.3, 15.4]];
+  $('chart').innerHTML = rows.map(([lab, a, b, c], i) => `<div class="row-h"><div class="lab">${lab}</div>
+    <div class="bar-l"><div class="btrack"><div class="fill t" style="--v:${a};--i:${i * 3}"></div></div><span>${a.toFixed(1)}%</span></div>
+    <div class="bar-l"><div class="btrack"><div class="fill s" style="--v:${b};--i:${i * 3 + 1}"></div></div><span>${b.toFixed(1)}%</span></div>
+    <div class="bar-l"><div class="btrack"><div class="fill c" style="--v:${c};--i:${i * 3 + 2}"></div></div><span>${c.toFixed(1)}%</span></div></div>`).join('');
 })();
 </script>
 </body>

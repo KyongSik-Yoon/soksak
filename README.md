@@ -4,7 +4,7 @@
 
 # Soksak (속삭)
 
-**Private, on-device Whisper voice dictation for Android — floating bubble, Qualcomm NPU acceleration, speaker isolation, and direct PC sync.**
+**Private, on-device Whisper & Cohere 2 voice dictation for Android — floating bubble, Qualcomm NPU acceleration, speaker isolation, and direct PC sync.**
 
 **English** · [한국어](README.ko.md)
 
@@ -27,7 +27,7 @@
 
 ---
 
-Speak into **any Android app** — or straight into your **PC** — using a floating bubble that never steals focus. Everything runs locally on your phone via **whisper.cpp** (CPU) or **Qualcomm Hexagon NPU** (`sherpa-onnx` QNN). No cloud STT, no accounts, no telemetry.
+Speak into **any Android app** — or straight into your **PC** — using a floating bubble that never steals focus. Everything runs locally on your phone via **whisper.cpp** (CPU), **Cohere Transcribe 2 Nano** (`sherpa-onnx` CPU), or **Qualcomm Hexagon NPU** (`sherpa-onnx` QNN). No cloud STT, no accounts, no telemetry.
 
 > **Fork notice:** Soksak is an independent fork of [RohitAg13/openWispr](https://github.com/RohitAg13/openWispr) (MIT), extensively reworked into an Android-only, 100% on-device dictation app and maintained separately from upstream. Many thanks to the original author. Upstream's macOS app, LLM rewrite/polish, and cloud STT providers are not included in this fork.
 
@@ -41,7 +41,7 @@ Speak into **any Android app** — or straight into your **PC** — using a floa
 - **Voice Lock (Speaker Gate & NPU Isolation)** — Enroll your voice once with 3 short phrases, verify match scores with the **real-time Voice Lock test meter**, and reinforce your profile with a 3 s current-room sample:
   - **CAM++ Speaker Gate** *(always-on by default)*: filters out TV and nearby voices during pauses so background chatter never resets auto-stop or leaks into your transcript.
   - **Only My Voice (`VoxLock v2`)** *(toggle from the bubble menu)*: real-time target speaker extraction accelerated on Snapdragon QNN NPU (with INT8 ONNX CPU fallback) for noisy environments and overlapping voices.
-- **Long-Press / Flick-Up Quick Menu** — Long-press or flick up on the bubble to switch models, jump straight to **Models…**, toggle Quiet Mode, Only My Voice, Auto Enter, PC destination/profile, fix the last word, or undo the last insertion. The small badge under the bubble always shows the active model (`SA`, `T`, `MN`, `TN`).
+- **Long-Press / Flick-Up Quick Menu** — Long-press or flick up on the bubble to switch models, jump straight to **Models…**, toggle Quiet Mode, Only My Voice, Auto Enter, PC destination/profile, fix the last word, or undo the last insertion. The small badge under the bubble always shows the active model (`SA`, `CN`, `T`, `MN`, `TN`).
 - **Send to PC over Tailscale (Even Locked)** — Pair via **terminal QR code (`soksak-daemon pair --qr`)** or `soksak://pair` deep link with the zero-dependency Rust [`soksak-daemon`](daemon/README.md) to send finished text straight to your computer's clipboard or active window over your private Tailscale network — triggerable from the lock-screen widget or edge handle without unlocking your phone. Supports **multiple PC profiles** (one-tap switching from the bubble menu), opt-in **PC Auto Enter**, and `soksak-daemon doctor` diagnostics.
 - **Searchable History, Audio Playback & Model Comparison** — Keep up to 500 on-device dictations with instant search, app filters, one-tap resend to PC, and built-in WAV playback for saved recordings. Re-run saved recordings across all downloaded models side by side (`Settings → Compare models`) to measure accuracy and speed on your own voice.
 
@@ -57,7 +57,8 @@ Speak into **any Android app** — or straight into your **PC** — using a floa
 | Model | Badge | Engine | Size | Notes |
 | --- | :---: | --- | :---: | --- |
 | **Small ACFT (FUTO)** | `SA` | `whisper.cpp` (CPU) | ~264 MB | Default; fine-tuned for short audio contexts |
-| **Large v3 Turbo ACFT q4_0** | `T` | `whisper.cpp` (CPU) | ~450 MB | Highest CPU accuracy, slower |
+| **Cohere 2 Nano** | `CN` | `sherpa-onnx` (CPU) | ~274 MB | Fast CPU (~4× Small ACFT); strong Korean, noise robustness & zero silence hallucinations (14 languages) |
+| **Large v3 Turbo ACFT q4_0** | `T` | `whisper.cpp` (CPU) | ~450 MB | Highest Whisper CPU accuracy, slower |
 | **Medium (NPU)** | `MN` | `sherpa-onnx` + QNN | ~1.5 GB | Snapdragon 8 Elite Gen 5 (`SM8850`) |
 | **Large v3 Turbo (NPU)** | `TN` | `sherpa-onnx` + QNN | ~1.6 GB | Snapdragon 8 Elite Gen 5 (`SM8850`) & Snapdragon 8 Elite (`SM8750`) |
 
@@ -84,7 +85,7 @@ cd android
 ```
 
 - Requires the **Android SDK** and **JDK 25** (compiled targeting Java 17).
-- The `sherpa-onnx` QNN JNI (`libsherpa-onnx-jni.so`, `libvoxlock_qnn.so`) is built by CI's `sherpa-qnn` job; local Gradle builds run CPU models without NPU support.
+- The `sherpa-onnx` QNN JNI (`libsherpa-onnx-jni.so`, `libvoxlock_qnn.so`) is built by CI's `sherpa-qnn` job; local Gradle builds run `whisper.cpp` CPU models without `sherpa-onnx` / NPU support.
 - Pushing to `main` builds a signed release APK in CI and publishes it under `build-<run>` (retaining the latest 5 builds).
 
 ## License

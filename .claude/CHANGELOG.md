@@ -3,6 +3,11 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-09 — Cohere 2 Nano 온디바이스 CPU 모델 추가 (`5bf1c55`, build-214)
+- `SpeechEngine.SHERPA_COHERE`와 `WhisperModelManager.COHERE_NANO_MODEL`(`Cohere 2 Nano`, 배지 `CN`, ~274 MB `tar.bz2`, pre-release `model-cohere-transcribe-2.0-nano-int4`)을 추가해 `sherpa-onnx` ONNX Runtime(ORT 1.28.2 `MatMulNBits`)으로 `CohereLabs/cohere-transcribe-2.0-nano` 4-bit 양자화 모델(`Sporer/sherpa-onnx-cohere-transcribe-2.0-nano-int4`, Apache 2.0)을 CPU에서 바로 돌릴 수 있게 했다.
+- `LocalSherpaStt`에 14개 지원 언어 정규화(`auto`/미지원 시 `"ko"` 폴백), `<|clean|>` 모드(`useItn = true`), 128-mel, 28초 창 분할을 구현하고, `.github/patches/sherpa-qnn.patch`에 Cohere 디코더 토큰 상한 완화(`6 → 12 tok/s`, 최소 32토큰, 캐시 상한 클램프)를 추가했다.
+- 로컬 PC 144클립 벤치마크(4스레드): 전체 CER 22.6%(Small 26.6%, Turbo 25.7%), FLEURS 한국어 `clean/10dB/0dB/quiet` = `3.6/4.3/43.8/4.3%`, RTF `0.042`(Small 대비 4.3배 빠름), 무음·방소음 환각 0건. 폰 확인(2026-12-09, build-214): 한국어 인식 매우 우수 확인 → `README.md`·`README.ko.md`·`docs/index.html`에 공식 반영.
+
 ## 2026-12-08 — 외부 마이크 제외 기기 목록 및 현재 연결 기기 원탭 제외 (`2274fbf`, build-213)
 - `Settings.externalMicExcludeDevices`(백업 포함)와 `AudioRecorder.isDeviceExcluded()`(기기명 공백 보존·대소문자 무시 부분 일치)를 추가해, "블루투스·외부 마이크 우선"이 켜져 있어도 제외 목록에 등록된 차량 블루투스 등에서는 HFP 통화 모드 전환 없이 바로 폰 내장 마이크를 사용하도록 했다(`HeadlessDictation`·`RewriteActivity`·`SoksakRecognitionService` 일괄 적용).
 - 설정 → 녹음과 입력에서 `블루투스·외부 마이크 우선`을 켜면 바로 아래에 **외부 마이크 제외 기기** 입력란과 **현재 연결된 외부 기기 원탭 제외 버튼**(`%s 제외`)이 표시된다. 순수 Kotlin 변경이라 `build-211`/`212`에서 동적 코드 패치로 바로 반영된다. 폰 확인 전.

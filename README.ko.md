@@ -4,7 +4,7 @@
 
 # 속삭 (Soksak)
 
-**기기 안에서 전부 돌아가는 Android Whisper 음성 받아쓰기 — 플로팅 버블, Qualcomm NPU 가속, 내 목소리 분리, PC 바로 보내기.**
+**기기 안에서 전부 돌아가는 Android Whisper · Cohere 2 음성 받아쓰기 — 플로팅 버블, Qualcomm NPU 가속, 내 목소리 분리, PC 바로 보내기.**
 
 [English](README.md) · **한국어**
 
@@ -28,7 +28,7 @@
 ---
 
 휴대폰에서 말하면 지금 쓰고 있는 앱의 입력창이나 내 컴퓨터에 글로 넣어 주는 **Android 온디바이스 받아쓰기 앱**입니다.
-음성 인식은 전부 기기 안에서(Whisper, CPU 또는 Qualcomm Snapdragon NPU) 돌고, 소리를 서버로 보내지 않습니다.
+음성 인식은 전부 기기 안에서(Whisper · Cohere 2, CPU 또는 Qualcomm Snapdragon NPU) 돌고, 소리를 서버로 보내지 않습니다.
 
 > **포크 안내:** 이 프로젝트는 [RohitAg13/openWispr](https://github.com/RohitAg13/openWispr)(MIT)를 포크해서 갈라져 나온 프로젝트입니다.
 > 원작의 Android 앱을 바탕으로 온디바이스·한국어/개발 환경·NPU 가속·PC 연동 중심으로 크게 고쳤고, 원작과는 별개로 관리합니다.
@@ -44,7 +44,7 @@
 - **내 목소리 학습 · 차단**: 설정에서 짧은 문구 3개로 내 목소리를 등록하고, **실시간 목소리 테스트 미터**로 일치 점수를 확인하거나 현재 환경 3초 샘플로 프로필을 보강할 수 있습니다:
   - **CAM++ 상시 화자 게이트**(기본 켬): 쉬는 틈의 TV·타인 말소리를 걸러 자동 중지가 풀리지 않게 지킵니다.
   - **내 목소리만(`VoxLock v2`)**(버블 메뉴에서 토글): 시끄러운 곳에서 Snapdragon QNN NPU(미지원 기기는 INT8 CPU)로 겹친 말소리 중 내 말만 실시간 분리합니다.
-- **버블 퀵 메뉴**: 버블을 길게 누르거나 위로 휙 밀면 모델 전환·**모델…** 바로가기·조용히 말하기·내 목소리만·자동 엔터·PC 전송/프로필 전환·방금 말 고치기·직전 입력 되돌리기 메뉴가 뜹니다. 버블 아래 작은 배지(`SA`, `T`, `MN`, `TN`)가 현재 모델을 보여 줍니다.
+- **버블 퀵 메뉴**: 버블을 길게 누르거나 위로 휙 밀면 모델 전환·**모델…** 바로가기·조용히 말하기·내 목소리만·자동 엔터·PC 전송/프로필 전환·방금 말 고치기·직전 입력 되돌리기 메뉴가 뜹니다. 버블 아래 작은 배지(`SA`, `CN`, `T`, `MN`, `TN`)가 현재 모델을 보여 줍니다.
 - **PC로 보내기**(선택): 터미널 **QR 코드(`soksak-daemon pair --qr`)** 또는 `soksak://pair` 링크로 간편 연동해, 받아쓴 글을 Tailscale로 내 컴퓨터 클립보드나 쓰던 입력창에 바로 보냅니다. 잠금화면 위젯이나 잠금화면 가장자리 핸들로 폰을 풀지 않고도 보낼 수 있고, **멀티 PC 프로필** 원탭 전환·PC 자동 엔터(PC 설정 허용 시)·`soksak-daemon doctor` 진단을 지원합니다. 컴퓨터 쪽은 [`daemon/`](daemon/README.md).
 - **기록 검색 · WAV 재생 · 모델 비교**: 기기 안에 최대 500건의 받아쓰기 기록을 보관하며 키워드 검색, 앱 필터, 원탭 PC 재전송, 저장된 녹음(WAV) 내장 재생을 지원합니다. **설정 → 모델 비교**에서 저장된 녹음을 내려받은 모든 모델로 다시 돌려 정확도와 속도를 비교할 수 있습니다.
 
@@ -60,7 +60,8 @@
 | 모델 | 배지 | 엔진 | 크기 | 비고 |
 | --- | :---: | --- | :---: | --- |
 | **Small ACFT (FUTO)** | `SA` | `whisper.cpp` (CPU) | ~264 MB | 기본값, 짧은 클립에 맞춘 미세조정 |
-| **Large v3 Turbo ACFT q4_0** | `T` | `whisper.cpp` (CPU) | ~450 MB | CPU 중 가장 정확, 느림 |
+| **Cohere 2 Nano** | `CN` | `sherpa-onnx` (CPU) | ~274 MB | 빠른 CPU(Small의 약 4배), 한국어·소음·무음 환각 억제 강점 (14개 언어) |
+| **Large v3 Turbo ACFT q4_0** | `T` | `whisper.cpp` (CPU) | ~450 MB | Whisper CPU 중 가장 정확, 느림 |
 | **Medium (NPU)** | `MN` | `sherpa-onnx` + QNN | ~1.5 GB | Snapdragon 8 Elite Gen 5 (`SM8850`) 전용 |
 | **Large v3 Turbo (NPU)** | `TN` | `sherpa-onnx` + QNN | ~1.6 GB | Snapdragon 8 Elite Gen 5 (`SM8850`) · Snapdragon 8 Elite (`SM8750`) |
 
@@ -87,7 +88,7 @@ cd android
 ```
 
 - Android SDK와 JDK 25가 필요합니다(컴파일 대상은 Java 17).
-- NPU용 `sherpa-onnx` JNI와 QNN 런타임은 CI의 `sherpa-qnn` 잡이 만들어 넣습니다. 로컬 빌드에서는 NPU 모델이 동작하지 않습니다.
+- `sherpa-onnx` JNI와 QNN 런타임은 CI의 `sherpa-qnn` 잡이 만들어 넣습니다. 로컬 빌드에서는 NPU 및 Cohere 모델이 동작하지 않습니다.
 - `main`에 push하면 CI가 APK를 만들어 Release `build-<번호>`에 올리고, 앱이 새 빌드를 알려 줍니다.
 
 ## 라이선스

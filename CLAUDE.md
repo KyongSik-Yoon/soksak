@@ -20,7 +20,7 @@
   화면 문구만 바꾸고 저장·등록된 식별자는 유지: `OpenWisprAccessibilityService`(접근성 활성화가 컴포넌트 이름에 묶임), 로그 태그 `OpenWisprA11y`,
   Kotlin 패키지 `com.voicerewriter`. 앱 ID는 공개 준비 때 서명 키와 함께 바꿨다(아래 빌드·배포 절).
 - 확정된 결정
-  - 음성 인식: Whisper만 쓴다 — CPU(whisper.cpp, `android/lib`)와 NPU(sherpa-onnx QNN). 기본 Tiny/Base/Small과 SenseVoice는 쓰지 않아 2026-11-09 제거했다(`ModelDownloader`의 RETIRED 목록이 폰에서 파일을 지운다). Moonshine(tiny→Base Korean)은
+  - 음성 인식: Whisper(CPU `whisper.cpp`, NPU `sherpa-onnx` QNN) + **Cohere 2 Nano**(CPU `sherpa-onnx` ONNX Runtime, 2026-12-09 추가). 기본 Tiny/Base/Small과 SenseVoice는 쓰지 않아 2026-11-09 제거했다(`ModelDownloader`의 RETIRED 목록이 폰에서 파일을 지운다). Moonshine(tiny→Base Korean)은
     2026-11-08 추가했다가 2026-11-09 제거 — 라우팅 벤치에서 소음에 매우 약하고(0dB 97% CER) 다른 모델 대비 장점이 없었다. Parakeet, Hinglish, LLM(AI polish, Rewrite), Smart cleanup(규칙 기반 정리)은 제거 상태 유지.
   - 클라우드 STT(Groq/OpenAI/Custom, 원작에서 물려받음)는 2026-11-11 제거했다. 음성 인식은 온디바이스뿐이다. 저장된 `sttProvider`·`sttEndpoint`·`sttKey`는 다음 설정 저장 때 폰에서 지워진다.
   - 기본 언어 한국어. 한국어+영어 개발 용어가 섞인 발화가 주 사용 사례.
@@ -55,7 +55,7 @@
 - 앱 ID: `io.github.kyongsikyoon.soksak` (2026-11-10, 이전 `com.voicerewriter.dev` — 바꿀 때 폰에서 새 앱으로 설치, 설정 → General 백업/복원으로 단어장·설정을 옮김).
 
 ## 모델
-- 목록: `WhisperModelManager.MODELS` — `small-acft`(FUTO, 기본 — FUTO 서버의 q8_0 파일을 그대로 이 저장소 Release `model-acft-small-q8_0`에 올려 거기서 받는다, 2026-11-13), `turbo-acft-q4`(Large v3 Turbo ACFT q4_0), `medium-npu`, `turbo-acft-npu`.
+- 목록: `WhisperModelManager.MODELS` — `small-acft`(FUTO, 기본 — FUTO 서버의 q8_0 파일을 그대로 이 저장소 Release `model-acft-small-q8_0`에 올려 거기서 받는다, 2026-11-13), `cohere-transcribe-2-nano`(`Cohere 2 Nano`, `SpeechEngine.SHERPA_COHERE`, 배지 `CN`, 2026-12-09 추가 — `Sporer/sherpa-onnx-cohere-transcribe-2.0-nano-int4` Apache 2.0 4-bit ONNX를 `.github/workflows/cohere-model.yml` 경로로 Release `model-cohere-transcribe-2.0-nano-int4`에 `tar.bz2`(274MB)로 패키징; 14개 지원 언어 정규화·28초 창 분할·`<|clean|>` 모드·`.github/patches/sherpa-qnn.patch` 6→12 tok/s 상한 완화. 로컬 144클립 벤치: 전체 CER 22.6% / FLEURS 한국어 3.6·4.3·43.8·4.3% / RTF 0.042로 `small-acft` 대비 4.3배 빠르고 무음 환각 0건; 프롬프트 미지원이라 영어 개발 용어는 한글 음차 경향이 있어 `VocabCorrector`와 병용; 폰 실사용 확인(build-214): 한국어 인식 매우 우수), `turbo-acft-q4`(Large v3 Turbo ACFT q4_0), `medium-npu`, `turbo-acft-npu`.
 - 라우팅 벤치(`route-bench.yml`, 깨끗함/카페소음 10dB/0dB/아주 작은 소리, CER): Turbo 12.0/15.2/63.2/12.7%,
   Small ACFT 13.1/19.5/56.4/16.3%(Turbo의 1/5 시간), SenseVoice 20.6/27.8/51.7/21.4%(가장 빠름), Moonshine Base 21.4/40.9/97.5/38.7%.
   소리 크기·SNR 기반 자동 선택은 아직 검증 안 됨(첫 규칙은 SNR 기준값이 틀려 발동 안 함). 사용자 경험: 속삭임은 Whisper(Small ACFT)가 잘 들음.
@@ -124,7 +124,7 @@
   (FLAG_NOT_FOCUSABLE이라 대상 앱 포커스 유지, 바깥 터치·6초 무동작이면 닫힘). 상단은 2×2 퀵 토글 타일(조용히 말하기·내 목소리만·PC 전송·자동 엔터, ON 시 기능 고유 색 틴트·테두리 강조) + 조건부 1줄 PC 서브 바, 중단은 2열 컴팩트 모델 칩(헤더 우측 `관리 ›` 통합), 하단은 직전 작업 2분할 바(`방금 말 고치기` | `되돌리기`). 고르면 `sttModel` 저장 + 백그라운드 warm.
   길게 누르기는 원래 누르는 동안 녹음(hold-to-talk)이었는데, 조금 오래 누르면 의도치 않게 녹음이 시작돼 2026-11-17 없앴다(사용자 요청). 받아쓰기는 탭으로 시작·중지만 한다.
   모델 탭(배지)을 누르면 메뉴가 열리던 것(2026-11-13, 위로 밀기를 다른 개발자들이 어려워해서 추가)도 같은 날 뺐다 — 실수로 눌렸다. 배지는 표시만 하고, 그 자리를 누르면 버블 탭이다. 메뉴는 길게 누르기(주)와 위로 밀기로만.
-  버블 아래쪽 작은 탭에 현재 모델 약자(`WhisperModel.badge`: SA T MN TN)를 표시. 느린 끌기는 그대로 위치 이동.
+  버블 아래쪽 작은 탭에 현재 모델 약자(`WhisperModel.badge`: SA CN T MN TN)를 표시. 느린 끌기는 그대로 위치 이동.
 - **조용히 말하기**(설정 "Quiet mode", 버블 메뉴 맨 위 행): 받아쓰기 때 `Settings.forDictation()`이 모델을 `quietModel`
   (기본 Small ACFT)로 바꾸고, `AudioRecorder.start(quiet = true)`가 Silero 대신 `QuietSpeechDetector`(500~2500Hz 대역에서 소음 바닥 대비 2.5배·절대 3e-4 이상이 0.1초 이어지면
   말로 봄, 마이크 시작 0.3초는 무시 — 전체 음량으로는 실제 폰에서 한 번도 발동 안 했다: 첫 조각이 0이라 바닥이 -90dB로 잡히고, 500Hz 아래 방 소음이 속삭임보다 15~20dB 큼. 2026-11-11, 속삭임 녹음 20개로 확인)로 자동 중지하며 녹음을 자르지 않는다(속삭임을 Silero가 못 잡아서). 켜져 있으면 배지가 장밋빛(#B4608E, 어두운 테마 #E8A3C6 — 보라 마크와 어울리되 구분됨; 처음엔 청록이었는데 보라와 안 어울려 2026-11-11 변경), 메뉴에서 고른 모델은 quietModel에 저장.
