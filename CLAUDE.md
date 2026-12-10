@@ -8,7 +8,7 @@
 2. `scripts/check-harness-refs.sh` — 실패하면 먼저 `/resync`.
 3. 원본 반영이 필요할 때만: `git remote add upstream https://github.com/RohitAg13/openWispr.git && git fetch upstream`
    후 필요한 커밋만 cherry-pick (제거한 Parakeet/LLM 관련 변경은 가져오지 않는다).
-4. 배포는 `/ship`, 모델 추가는 `/convert-model`.
+4. 배포는 `/release`, 모델 추가는 `/convert-model`.
 
 ## 목적과 결정 사항
 - 목표: 휴대폰만으로 Claude에게 **한국어 음성 프롬프트**를 내려 개발한다. Typeless/Wispr Flow 수준의 인식과

@@ -12,5 +12,5 @@ description: Hugging Face Whisper 체크포인트를 ggml로 변환해 Release�
      안 되면(세션 토큰이 dispatch 권한 없음) 사용자 Chrome에서 Actions → Convert Whisper model → Run workflow.
 3. 로그의 sanity check(jfk.wav를 `-ac 768`로 받아 적은 문장)가 정상인지 확인한다.
 4. `WhisperModelManager.MODELS`에 항목 추가: `url = ""`, `releaseTag = <tag>`, `fileName = <out_name>`, `acft` 설정,
-   `DeviceFit.sttBytes`에 크기 추가. `/ship`.
+   `DeviceFit.sttBytes`에 크기 추가. `/release`.
 5. 사용자에게: 설정의 모델 목록에서 Get → Compare models로 기존 모델과 비교하도록 안내.
