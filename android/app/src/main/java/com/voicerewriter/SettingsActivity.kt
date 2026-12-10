@@ -34,6 +34,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -89,6 +92,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -713,7 +717,9 @@ internal fun SettingsScreen(
         },
         label = "settings page",
     ) { shown ->
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(if (shown == null) indexScroll else rememberScrollState())) {
+    val paneScroll = if (shown == null) indexScroll else rememberScrollState()
+    Box(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(paneScroll)) {
         HeroHeader(shown?.let { tr(it.title) }, onBack = if (shown != null) ({ page = null }) else null)
 
         Column(
@@ -988,7 +994,8 @@ internal fun SettingsScreen(
                         Text(tr("A sentence the way you usually dictate. Whisper copies its style: English terms stay in English, punctuation matches. Leave blank to turn off."),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.height(8.dp))
-                        KeyField(promptExample, tr("e.g. GitLab에 MR 올려줘.")) { promptExample = it; persistDebounced() }
+                        // Wraps: on one line the default sentence was cut off after "…정리한 다음".
+                        KeyField(promptExample, tr("e.g. GitLab에 MR 올려줘."), singleLine = false) { promptExample = it.replace('\n', ' '); persistDebounced() }
                     }
                 }
             }
@@ -2312,6 +2319,8 @@ internal fun SettingsScreen(
             Spacer(Modifier.height(8.dp))
         }
     }
+    StatusBarScrim(paneScroll)
+    } // Box
     } // AnimatedContent
 }
 
@@ -2444,9 +2453,30 @@ internal enum class SettingsPage(val title: String) {
     GENERAL("General"),
 }
 
+/**
+ * The dusk header scrolls with the page, and it is what sits under the status bar. Once it has
+ * gone the rows ran straight under the clock and battery icons and both were unreadable. This
+ * lays the page colour over the status bar as the header leaves: nothing at the top of the page,
+ * solid by the time the first row gets there. Alpha is read in the draw phase, so scrolling
+ * does not recompose.
+ */
+@Composable
+private fun StatusBarScrim(scroll: androidx.compose.foundation.ScrollState) {
+    val bg = MaterialTheme.colorScheme.background
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val startPx = with(density) { 22.dp.toPx() }
+    val spanPx = with(density) { 56.dp.toPx() }
+    Box(
+        Modifier.fillMaxWidth()
+            .windowInsetsTopHeight(WindowInsets.statusBars)
+            .graphicsLayer { alpha = ((scroll.value - startPx) / spanPx).coerceIn(0f, 1f) }
+            .background(bg),
+    )
+}
+
 /** The index shows the mark and "Settings"; a page shows a back arrow and its own name. */
 @Composable
-private fun HeroHeader(pageTitle: String? = null, onBack: (() -> Unit)? = null) {
+internal fun HeroHeader(pageTitle: String? = null, onBack: (() -> Unit)? = null) {
     Column(
         Modifier.fillMaxWidth().background(DuskBrush).statusBarsPadding().padding(24.dp, 22.dp, 24.dp, 24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -2524,8 +2554,13 @@ private fun SetupStatusCard(complete: Boolean, content: @Composable androidx.com
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-            Box(Modifier.size(40.dp).clip(CircleShape).background(Color(0xFFE7F3EA)), contentAlignment = Alignment.Center) {
-                Icon(Icons.Default.Check, null, tint = Color(0xFF3E8E5A), modifier = Modifier.size(20.dp))
+            // The green tick is for "all set" only: it used to sit beside "Finish setup" too.
+            Box(
+                Modifier.size(40.dp).clip(CircleShape).background(if (complete) statusColors().goodContainer else MaterialTheme.colorScheme.surface),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (complete) Icon(Icons.Default.Check, null, tint = statusColors().good, modifier = Modifier.size(20.dp))
+                else Icon(Icons.Outlined.Tune, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
             }
             Column(Modifier.weight(1f)) {
                 Text(if (complete) tr("You're all set") else tr("Finish setup"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
