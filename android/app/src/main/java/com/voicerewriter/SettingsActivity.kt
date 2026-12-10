@@ -2427,7 +2427,7 @@ private data class SttModelOption(val id: String, val name: String, val meta: St
  * large model deliberately, it just isn't told to.
  */
 private fun sttModelOptions(recommendedId: String): List<SttModelOption> =
-    WhisperModelManager.available().map { SttModelOption(it.id, it.label, it.sizeLabel, it.id == recommendedId) }
+    WhisperModelManager.available().map { SttModelOption(it.id, it.label, localizedModelNote(it.sizeLabel), it.id == recommendedId) }
 
 /* ------------------------ reusable pieces ------------------------ */
 

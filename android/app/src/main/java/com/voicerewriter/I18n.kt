@@ -288,6 +288,10 @@ object I18n {
             "이 기기에 내 목소리를 한 번 등록해 두면 TV나 주변 말소리를 걸러 내고, 시끄러운 카페용 내 목소리만 듣기 기능을 쓸 수 있어요.",
         "Voice lock models" to "목소리 인식·분리 모델",
         "%s · speaker gate + voice isolation" to "%s · 화자 게이트 + 음성 분리",
+        // Model notes (WhisperModel.sizeLabel), looked up piece by piece in localizedModelNote.
+        "tuned for short clips" to "짧은 말에 맞춤",
+        "fast CPU (14 langs)" to "빠른 CPU · 14개 언어",
+        "largest, slower" to "가장 크고 느림",
         "Your voice is registered." to "내 목소리가 등록됐어요.",
         "In a quiet spot, read %s short phrases one at a time. Each recording stops by itself when you pause." to
             "조용한 곳에서 짧은 문구 %s개를 하나씩 읽어 주세요. 말을 멈추면 녹음이 저절로 끝나요.",
@@ -687,6 +691,12 @@ object I18n {
 
 /** [en] in the Settings language. */
 fun tr(en: String): String = if (I18n.korean) I18n.KO[en] ?: en else en
+
+/**
+ * A model's "~264MB · tuned for short clips" in the app's language. The model table is data, not
+ * a tr() call, so the note stayed English on a Korean screen; sizes and names pass through.
+ */
+fun localizedModelNote(sizeLabel: String): String = sizeLabel.split(" · ").joinToString(" · ") { tr(it) }
 
 /** [tr] then `String.format` with [args] (templates use `%s`). */
 fun trf(en: String, vararg args: Any?): String = tr(en).format(*args)
