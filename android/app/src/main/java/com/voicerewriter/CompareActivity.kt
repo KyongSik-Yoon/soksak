@@ -269,11 +269,7 @@ class CompareActivity : ComponentActivity() {
             }
         }
 
-        Column(
-            Modifier.fillMaxSize().systemBarsPadding().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(tr("Compare models"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        SubScreen(tr("Compare models")) {
             val sel = selected
             if (sel == null) {
                 Text(

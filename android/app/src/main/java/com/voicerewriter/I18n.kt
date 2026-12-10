@@ -127,6 +127,7 @@ object I18n {
         "Learned from edits" to "수정에서 배운 것",
         "Corrections it remembered" to "기억해 둔 고침",
         "Import from contacts" to "연락처에서 가져오기",
+        "Open app settings" to "앱 설정 열기",
         "Matched on-device · never uploaded" to "기기 안에서만 맞춰요 · 업로드 안 함",
 
         // Reliability
@@ -633,7 +634,6 @@ object I18n {
         "Record again" to "다시 녹음",
 
         // Phase 5: LearnedVocabActivity, ContactsImportActivity, FixDictationActivity
-        "Learned words" to "학습된 단어",
         "When you fix a name while reviewing dictation, Soksak remembers it so it's right next time. Tap ✕ to undo anything it learned by mistake." to
             "받아쓰기를 수정할 때 고친 이름이나 단어를 속삭이 기억해 다음부터 올바르게 써요. 잘못 학습된 항목은 ✕를 눌러 취소할 수 있어요.",
         "No auto-learned words yet." to "아직 자동으로 학습된 단어가 없어요.",

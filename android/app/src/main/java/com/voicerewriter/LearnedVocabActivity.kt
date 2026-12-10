@@ -92,8 +92,7 @@ class LearnedVocabActivity : ComponentActivity() {
         // systemBarsPadding() matches the other list screens (VocabActivity, StyleMemoryActivity):
         // edge-to-edge is enforced with no opt-out from targetSdk 36, so the title would otherwise
         // sit under the status bar and the last row under the nav bar.
-        Column(modifier = Modifier.fillMaxSize().systemBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(tr("Learned words"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        SubScreen(tr("Learned from edits")) {
             Text(
                 tr("When you fix a name while reviewing dictation, Soksak remembers it so it's right next time. Tap ✕ to undo anything it learned by mistake."),
                 style = MaterialTheme.typography.bodySmall,

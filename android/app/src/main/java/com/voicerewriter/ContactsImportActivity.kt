@@ -93,8 +93,22 @@ class ContactsImportActivity : ComponentActivity() {
             else permLauncher.launch(Manifest.permission.READ_CONTACTS)
         }
 
-        Column(modifier = Modifier.fillMaxSize().systemBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(tr("Import from contacts"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        // Back from system settings with the permission now granted.
+        val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+        androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+            val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+                if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME && denied &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    denied = false
+                    scope.launch { load() }
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(obs)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+        }
+
+        SubScreen(tr("Import from contacts")) {
             Text(
                 tr("Names are split into individual words so company/role labels don't get added as one entry. Uncheck anything you don't want."),
                 style = MaterialTheme.typography.bodySmall,
@@ -103,8 +117,16 @@ class ContactsImportActivity : ComponentActivity() {
 
             val list = candidates
             when {
-                denied -> Text(tr("Contacts permission denied. Enable it in system settings to import."),
-                    color = MaterialTheme.colorScheme.error)
+                // The message sends the user to system settings, so it comes with the way there:
+                // it used to be a line of alarm-red text and nothing to press. Coming back with
+                // the permission granted loads the list (the resume check below).
+                denied -> {
+                    Text(tr("Contacts permission denied. Enable it in system settings to import."),
+                        color = com.voicerewriter.ui.statusColors().danger)
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = { runCatching { context.startActivity(SetupUtils.appInfoIntent(context)) } },
+                    ) { Text(tr("Open app settings")) }
+                }
                 list == null -> Text(tr("Reading contacts…"), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 list.isEmpty() -> Text(tr("No new names found."), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 else -> {

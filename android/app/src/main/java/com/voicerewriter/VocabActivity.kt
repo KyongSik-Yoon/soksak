@@ -182,8 +182,7 @@ class VocabActivity : ComponentActivity() {
             }
         }
 
-        Column(modifier = Modifier.fillMaxSize().systemBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(tr("Personal dictionary"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        SubScreen(tr("Personal dictionary")) {
             Text(
                 tr("Names and terms the recognizer gets wrong. We snap near-misses back to the correct spelling after you speak, fully on-device. Add known mishearings as aliases (comma-separated) for the tricky ones."),
                 style = MaterialTheme.typography.bodySmall,

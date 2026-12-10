@@ -55,11 +55,7 @@ class LicensesActivity : ComponentActivity() {
             }
             com.voicerewriter.ui.SoksakTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    Column(
-                        Modifier.fillMaxSize().systemBarsPadding().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text(tr("Open source licenses"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    SubScreen(tr("Open source licenses")) {
                         val loaded = blocks
                         if (loaded == null) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
