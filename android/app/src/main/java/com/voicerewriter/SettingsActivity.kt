@@ -101,6 +101,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import com.voicerewriter.ui.MarkLight
 import com.voicerewriter.ui.MonoEyebrow
+import com.voicerewriter.ui.statusColors
 import com.voicerewriter.ui.trackedFor
 import com.voicerewriter.ui.SoksakTheme
 import com.voicerewriter.ui.DuskBrush
@@ -859,7 +860,7 @@ internal fun SettingsScreen(
                                 }
                                 Toast.makeText(context, tr("All on-device data cleared"), Toast.LENGTH_SHORT).show()
                             }
-                        }) { Text(tr("Clear"), color = Color(0xFFB4502E)) }
+                        }) { Text(tr("Clear"), color = statusColors().danger) }
                     },
                     dismissButton = {
                         TextButton(onClick = { pendingClearAll = false }) { Text(tr("Cancel")) }
@@ -1463,7 +1464,7 @@ internal fun SettingsScreen(
                                         Text(
                                             if (ready) tr("Registered") else tr("Not set"),
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = if (ready) Color(0xFF2E6F4E) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (ready) statusColors().good else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                 }
@@ -1476,10 +1477,11 @@ internal fun SettingsScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Spacer(Modifier.height(4.dp))
+                                val extMicLine = vlExtMicName?.let { trf("Connected external mic: %s", it) } ?: tr("No external mic connected")
                                 Text(
-                                    vlExtMicName?.let { trf("Connected external mic: %s", it) } ?: tr("No external mic connected"),
-                                    style = MonoEyebrow,
-                                    color = if (vlExtMicName != null) Color(0xFF2E6F4E) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    extMicLine,
+                                    style = MonoEyebrow.trackedFor(extMicLine),
+                                    color = if (vlExtMicName != null) statusColors().good else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             Spacer(Modifier.height(10.dp))
@@ -1781,17 +1783,18 @@ internal fun SettingsScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     color = when {
                                         !vlLiveSpeech -> MaterialTheme.colorScheme.onSurfaceVariant
-                                        matched -> Color(0xFF2E6F4E)
-                                        else -> Color(0xFFB4502E)
+                                        matched -> statusColors().good
+                                        else -> statusColors().danger
                                     },
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                     if (vlLiveClipped) {
-                                        Badge(tr("Clipping"), Color(0xFFB4502E), Color(0xFFFDE8E2))
+                                        Badge(tr("Clipping"), statusColors().danger, statusColors().dangerContainer)
                                     }
+                                    val inputLine = trf("Input %s dB", vlLiveRmsDb.toInt())
                                     Text(
-                                        trf("Input %s dB", vlLiveRmsDb.toInt()),
-                                        style = MonoEyebrow,
+                                        inputLine,
+                                        style = MonoEyebrow.trackedFor(inputLine),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
@@ -1800,8 +1803,8 @@ internal fun SettingsScreen(
                             val trackColor = MaterialTheme.colorScheme.surfaceVariant
                             val barColor = when {
                                 !vlLiveSpeech -> MaterialTheme.colorScheme.outline
-                                matched -> Color(0xFF2E6F4E)
-                                else -> Color(0xFFB4502E)
+                                matched -> statusColors().good
+                                else -> statusColors().danger
                             }
                             val markerColor = MaterialTheme.colorScheme.onSurface
                             Canvas(Modifier.fillMaxWidth().height(16.dp)) {
@@ -1842,17 +1845,19 @@ internal fun SettingsScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                val thresholdLine = trf("Threshold %s", "%.2f".format(threshold))
                                 Text(
-                                    trf("Threshold %s", "%.2f".format(threshold)),
-                                    style = MonoEyebrow,
+                                    thresholdLine,
+                                    style = MonoEyebrow.trackedFor(thresholdLine),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             if (vlLiveRoutedDevice.isNotEmpty()) {
                                 Spacer(Modifier.height(4.dp))
+                                val micLine = trf("Mic: %s", vlLiveRoutedDevice)
                                 Text(
-                                    trf("Mic: %s", vlLiveRoutedDevice),
-                                    style = MonoEyebrow,
+                                    micLine,
+                                    style = MonoEyebrow.trackedFor(micLine),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
@@ -2076,7 +2081,7 @@ internal fun SettingsScreen(
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                     )
-                                    if (selected) Badge(tr("Active"), Color(0xFF2E6F4E), Color(0xFFDCEFE2))
+                                    if (selected) Badge(tr("Active"), statusColors().good, statusColors().goodContainer)
                                 }
                                 Text(
                                     profile.host,
@@ -2296,7 +2301,7 @@ internal fun SettingsScreen(
                             maxLines = 1, softWrap = false)
                         Spacer(Modifier.width(16.dp))
                         Text(
-                            prettyInstalledVersion, style = MonoEyebrow, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            prettyInstalledVersion, style = MonoEyebrow.trackedFor(prettyInstalledVersion), color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             textAlign = TextAlign.End, modifier = Modifier.weight(1f),
                         )
@@ -2406,7 +2411,7 @@ private fun DeleteModelDialog(target: DeletableModel, onConfirm: () -> Unit, onD
             )
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(tr("Delete"), color = Color(0xFFB4502E)) }
+            TextButton(onClick = onConfirm) { Text(tr("Delete"), color = statusColors().danger) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Keep")) } },
     )
@@ -2589,13 +2594,13 @@ private fun ModelRow(
                 Text(name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = cs.onSurface)
                 if (recommended) {
                     Spacer(Modifier.height(4.dp))
-                    Badge(tr("Recommended"), Color(0xFF3E8E5A), Color(0xFFE7F3EA))
+                    Badge(tr("Recommended"), statusColors().good, statusColors().goodContainer)
                     Spacer(Modifier.height(4.dp))
                 }
                 Text(meta, style = MonoEyebrow.trackedFor(meta), fontSize = 11.sp, color = cs.onSurfaceVariant)
             }
             when (state) {
-                "active" -> Badge(tr("Active"), Color(0xFF3E8E5A), Color(0xFFE7F3EA))
+                "active" -> Badge(tr("Active"), statusColors().good, statusColors().goodContainer)
                 "downloaded" -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (onDelete != null) {
                         IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
@@ -2643,7 +2648,7 @@ private fun ToggleRow(title: String, subtitle: String, checked: Boolean, onChang
 
 @Composable
 private fun NavRow(title: String, subtitle: String? = null, danger: Boolean = false, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, onClick: () -> Unit) {
-    val color = if (danger) Color(0xFFB4502E) else MaterialTheme.colorScheme.onSurface
+    val color = if (danger) statusColors().danger else MaterialTheme.colorScheme.onSurface
     Row(Modifier.fillMaxWidth().clickable { onClick() }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, color = color)

@@ -5,8 +5,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import com.voicerewriter.I18n
 
 /**
  * Soksak's "dusk" palette: lavender → violet → deep dusk, cool mist surfaces and plum ink, matching
@@ -67,6 +71,44 @@ private val DarkColors = darkColorScheme(
     outlineVariant = Color(0xFF352E42),
 )
 
+/**
+ * "It worked" green and "this deletes / this failed" brick red, which Material's scheme has no
+ * slot for. They were written as light-theme literals at each use, so on the night surface the
+ * mint chips glared and the red sank into the plum. One set per theme, read with [statusColors].
+ */
+class StatusColors(
+    val good: Color,
+    val goodContainer: Color,
+    val goodEdge: Color,
+    val danger: Color,
+    val dangerContainer: Color,
+    val dangerEdge: Color,
+)
+
+internal val LightStatus = StatusColors(
+    good = Color(0xFF3E8E5A),
+    goodContainer = Color(0xFFE7F3EA),
+    goodEdge = Color(0xFFBFE0C9),
+    danger = Color(0xFFB4502E),
+    dangerContainer = Color(0xFFFDE8E2),
+    dangerEdge = Color(0xFFE9C3B2),
+)
+
+internal val DarkStatus = StatusColors(
+    good = Color(0xFF8FD3A6),
+    goodContainer = Color(0xFF26392E),
+    goodEdge = Color(0xFF3D5C49),
+    danger = Color(0xFFEA9A7E),
+    dangerContainer = Color(0xFF46291F),
+    dangerEdge = Color(0xFF6B3F30),
+)
+
+private val LocalStatusColors = staticCompositionLocalOf { LightStatus }
+
+@Composable
+@ReadOnlyComposable
+fun statusColors(): StatusColors = LocalStatusColors.current
+
 @Composable
 fun SoksakTheme(
     dark: Boolean = isSystemInDarkTheme(),
@@ -74,7 +116,8 @@ fun SoksakTheme(
 ) {
     MaterialTheme(
         colorScheme = if (dark) DarkColors else LightColors,
-        typography = SoksakTypography,
-        content = content,
-    )
+        typography = if (I18n.korean) SoksakTypographyKo else SoksakTypography,
+    ) {
+        CompositionLocalProvider(LocalStatusColors provides if (dark) DarkStatus else LightStatus, content = content)
+    }
 }

@@ -5,6 +5,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.voicerewriter.R
@@ -52,21 +53,47 @@ internal fun hasHangul(text: String): Boolean =
 
 private val base = Typography()
 
-val SoksakTypography = Typography(
-    displayLarge = base.displayLarge.copy(fontFamily = Mulish),
-    displayMedium = base.displayMedium.copy(fontFamily = Mulish),
-    displaySmall = base.displaySmall.copy(fontFamily = Mulish),
-    headlineLarge = base.headlineLarge.copy(fontFamily = Mulish),
-    headlineMedium = base.headlineMedium.copy(fontFamily = Mulish),
-    headlineSmall = base.headlineSmall.copy(fontFamily = Mulish),
-    titleLarge = base.titleLarge.copy(fontFamily = Mulish, fontWeight = FontWeight.SemiBold),
-    titleMedium = base.titleMedium.copy(fontFamily = Mulish, fontWeight = FontWeight.SemiBold),
-    titleSmall = base.titleSmall.copy(fontFamily = Mulish, fontWeight = FontWeight.Medium),
-    bodyLarge = base.bodyLarge.copy(fontFamily = Mulish),
-    bodyMedium = base.bodyMedium.copy(fontFamily = Mulish),
-    bodySmall = base.bodySmall.copy(fontFamily = Mulish),
-    // Uppercase eyebrows (section headers / state captions) → IBM Plex Mono, wide tracking.
-    labelLarge = base.labelLarge.copy(fontFamily = PlexMono, fontWeight = FontWeight.Medium, letterSpacing = 0.12.em),
-    labelMedium = base.labelMedium.copy(fontFamily = PlexMono, fontWeight = FontWeight.Medium, letterSpacing = 0.16.em),
-    labelSmall = base.labelSmall.copy(fontFamily = PlexMono, fontWeight = FontWeight.Medium, letterSpacing = 0.16.em),
-)
+/**
+ * Korean wraps between words (어절), not between any two syllables: without this a line ends in
+ * the middle of a word ("들을 수 있게 해 주 / 세요", "보내지 않 / 아서"). Phrase breaking is honoured
+ * from Android 13; older phones keep the platform default. Latin text is unaffected.
+ */
+private val BodyBreak = LineBreak.Simple.copy(wordBreak = LineBreak.WordBreak.Phrase)
+
+/** Headings also balance their lines, so a title never leaves one word alone on the last line. */
+private val HeadingBreak = LineBreak.Heading
+
+/**
+ * [korean] takes the mono caps treatment off the label styles. Material puts the label style on
+ * every button, and there the wide tracking pulled Hangul syllables apart ("나 중 에", "업 데 이 트")
+ * while the mono font's wide space split the words ("앱  설정  열기") — Hangul itself comes from
+ * the system font either way. Same reason as [trackedFor], applied where the text is not ours to
+ * wrap.
+ */
+fun soksakTypography(korean: Boolean): Typography {
+    fun label(style: TextStyle, tracking: Double) = style.copy(
+        fontFamily = if (korean) Mulish else PlexMono, fontWeight = FontWeight.Medium,
+        letterSpacing = if (korean) 0.em else tracking.em, lineBreak = BodyBreak,
+    )
+    return Typography(
+        displayLarge = base.displayLarge.copy(fontFamily = Mulish, lineBreak = HeadingBreak),
+        displayMedium = base.displayMedium.copy(fontFamily = Mulish, lineBreak = HeadingBreak),
+        displaySmall = base.displaySmall.copy(fontFamily = Mulish, lineBreak = HeadingBreak),
+        headlineLarge = base.headlineLarge.copy(fontFamily = Mulish, lineBreak = HeadingBreak),
+        headlineMedium = base.headlineMedium.copy(fontFamily = Mulish, lineBreak = HeadingBreak),
+        headlineSmall = base.headlineSmall.copy(fontFamily = Mulish, lineBreak = HeadingBreak),
+        titleLarge = base.titleLarge.copy(fontFamily = Mulish, fontWeight = FontWeight.SemiBold, lineBreak = BodyBreak),
+        titleMedium = base.titleMedium.copy(fontFamily = Mulish, fontWeight = FontWeight.SemiBold, lineBreak = BodyBreak),
+        titleSmall = base.titleSmall.copy(fontFamily = Mulish, fontWeight = FontWeight.Medium, lineBreak = BodyBreak),
+        bodyLarge = base.bodyLarge.copy(fontFamily = Mulish, lineBreak = BodyBreak),
+        bodyMedium = base.bodyMedium.copy(fontFamily = Mulish, lineBreak = BodyBreak),
+        bodySmall = base.bodySmall.copy(fontFamily = Mulish, lineBreak = BodyBreak),
+        // Uppercase eyebrows (section headers / state captions) → IBM Plex Mono, wide tracking.
+        labelLarge = label(base.labelLarge, 0.12),
+        labelMedium = label(base.labelMedium, 0.16),
+        labelSmall = label(base.labelSmall, 0.16),
+    )
+}
+
+val SoksakTypography = soksakTypography(korean = false)
+val SoksakTypographyKo = soksakTypography(korean = true)
