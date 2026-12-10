@@ -1067,10 +1067,10 @@ class HomeActivity : ComponentActivity() {
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    val entryMeta = "${durationLabel(entry.durationSec)} · ${trf("%s words", entry.words)} · ${clockTime(entry.timestamp)}"
                     Text(
-                        "${durationLabel(entry.durationSec)} · ${trf("%s words", entry.words)} · ${clockTime(entry.timestamp)}",
-                        fontFamily = PlexMono,
-                        fontSize = 10.sp,
+                        entryMeta,
+                        style = TextStyle(fontFamily = PlexMono, fontSize = 10.sp).trackedFor(entryMeta),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         softWrap = false,
@@ -1220,7 +1220,7 @@ class HomeActivity : ComponentActivity() {
                         }.joinToString(" · ")
                         Text(
                             meta,
-                            fontFamily = PlexMono, fontSize = 10.sp,
+                            style = TextStyle(fontFamily = PlexMono, fontSize = 10.sp).trackedFor(meta),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )

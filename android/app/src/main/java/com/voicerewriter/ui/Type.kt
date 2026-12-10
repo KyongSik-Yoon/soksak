@@ -44,9 +44,14 @@ val MonoEyebrow = TextStyle(
 /**
  * Wide tracking is for Latin caps; Korean (the settings screen is translated) falls back to the system
  * font and the tracking pulls syllables apart ("화 자   게 이 트"). Drop it when the text has Hangul.
+ *
+ * The mono face goes with it: it has no Hangul, so on such a label it only supplies the space, and
+ * a mono space is as wide as a letter ("사용  중", "짧은  말에  맞춤" read as two labels). Mulish
+ * gives the ordinary space; Latin-only text keeps the mono look.
  */
 fun TextStyle.trackedFor(text: String): TextStyle =
-    if (hasHangul(text)) copy(letterSpacing = 0.em) else this
+    if (!hasHangul(text)) this
+    else copy(letterSpacing = 0.em, fontFamily = if (fontFamily == PlexMono) Mulish else fontFamily)
 
 internal fun hasHangul(text: String): Boolean =
     text.any { it in '가'..'힣' || it in 'ᄀ'..'ᇿ' || it in '㄰'..'㆏' }

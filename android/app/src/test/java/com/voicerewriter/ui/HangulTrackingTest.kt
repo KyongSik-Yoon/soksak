@@ -20,6 +20,14 @@ class HangulTrackingTest {
         assertEquals(0.18.em, MonoEyebrow.trackedFor("BUBBLE").letterSpacing)
     }
 
+    /** A mono space is a letter wide: "사용  중" read as two labels. Latin text keeps the mono face. */
+    @Test fun hangulLabelsLeaveTheMonoFace() {
+        assertEquals(Mulish, MonoEyebrow.trackedFor("사용 중").fontFamily)
+        assertEquals(Mulish, MonoEyebrow.trackedFor("~264MB · 짧은 말에 맞춤").fontFamily)
+        assertEquals(PlexMono, MonoEyebrow.trackedFor("IN USE").fontFamily)
+        assertEquals(PlexMono, MonoEyebrow.trackedFor("1.0.0 · build 217").fontFamily)
+    }
+
     /** Material puts the label style on every button: "나 중 에", "앱  설정  열기" on a Korean screen. */
     @Test fun koreanButtonsLoseTheMonoCapsTreatment() {
         for (style in listOf(SoksakTypographyKo.labelLarge, SoksakTypographyKo.labelMedium, SoksakTypographyKo.labelSmall)) {
