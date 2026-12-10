@@ -160,9 +160,19 @@ class ModelPicker(
         }
 
         if (toggles.isNotEmpty()) {
+            // 두 칸짜리 타일의 글자 폭: 카드 − 카드 패딩 − 칸 사이, 반으로 나눠 타일 패딩·아이콘을 뺀다.
+            val tileTextPx = (cardWidthPx - dp(10) * 2 - dp(6)) / 2 - dp(10) - dp(8) - dp(18) - dp(8)
+            // 타일마다 따로 줄이면 옆 타일과 글자 크기가 달라진다: 가장 좁게 나온 크기를 모두에 쓴다.
+            val bold = Typeface.create(font, Typeface.BOLD)
+            val tileTextSizePx = toggles.minOf { spec ->
+                minOf(
+                    fittedTextPx(spec.label, font, 11.5f, tileTextPx),
+                    fittedTextPx(spec.value, if (spec.on) bold else font, 11.5f, tileTextPx),
+                )
+            }
             addTwoColumnGrid(card, toggles.size, gapDp = 6) { index ->
                 val spec = toggles[index]
-                toggleTile(spec, dark, ink, sub, font)
+                toggleTile(spec, dark, ink, sub, font, tileTextSizePx)
             }
         }
 
@@ -399,6 +409,7 @@ class ModelPicker(
         ink: Int,
         sub: Int,
         font: Typeface?,
+        textSizePx: Float,
     ): View = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -419,7 +430,7 @@ class ModelPicker(
         }
         col.addView(TextView(context).apply {
             text = spec.label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
             setTextColor(if (spec.on) ink else sub)
             typeface = font
             maxLines = 1
@@ -427,13 +438,27 @@ class ModelPicker(
         })
         col.addView(TextView(context).apply {
             text = spec.value
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
             setTextColor(if (spec.on) spec.tint else withAlpha(sub, 0xCC))
             typeface = if (spec.on) Typeface.create(font, Typeface.BOLD) else font
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })
         addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
+
+    /**
+     * 타일 폭은 dp 고정인데 글자는 sp라, 글꼴을 키운 폰에서는 이름이 "조용히 말…"로 잘렸다(1.3배
+     * 에뮬레이터 캡처; 계산으로는 1.1배부터). 사용자가 고른 크기로 재 보고, 안 들어가면 들어갈
+     * 때까지만 줄인다. 글꼴을 키우지 않은 크기([sp] 그대로의 dp) 아래로는 안 내려간다 — 그래도
+     * 넘치면 전처럼 말줄임.
+     */
+    private fun fittedTextPx(text: String, typeface: Typeface?, sp: Float, maxWidthPx: Int): Float {
+        val dm = context.resources.displayMetrics
+        val wanted = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, dm)
+        val floor = minOf(wanted, sp * dm.density)
+        val width = android.text.TextPaint().apply { this.typeface = typeface; textSize = wanted }.measureText(text)
+        return if (width <= maxWidthPx) wanted else (wanted * maxWidthPx / width).coerceAtLeast(floor)
     }
 
     /** 2열 컴팩트 음성 모델 선택 칩: 배지 + 간결 모델명, 활성 모델은 보라 틴트·테두리 강조. */
