@@ -547,7 +547,7 @@ object I18n {
         "FAILED" to "실패",
         "STARTING" to "시작 중",
         "Let Soksak hear you" to "속삭이 목소리를 들을 수 있게 해 주세요",
-        "This is the one thing it genuinely can't work without. Your audio is turned into text by the model you just downloaded. Never saved to a file, never uploaded." to
+        "This is the one thing it genuinely can't work without. Your audio is turned into text by the model you just downloaded. Never uploaded." to
             "이 권한 없이는 받아쓰기가 동작할 수 없어요. 방금 받은 기기 내 모델이 목소리를 글로 바꾸며, 외부로 업로드하지 않아요.",
         "Microphone allowed" to "마이크 허용됨",
         "Microphone is blocked" to "마이크 권한이 차단되어 있어요",

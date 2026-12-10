@@ -65,6 +65,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.voicerewriter.ui.MonoEyebrow
+import com.voicerewriter.ui.statusColors
+import com.voicerewriter.ui.trackedFor
 import com.voicerewriter.ui.SoksakTheme
 import com.voicerewriter.ui.DuskBrush
 import kotlinx.coroutines.Dispatchers
@@ -368,7 +370,7 @@ private fun SubLink(text: String, onClick: () -> Unit) {
 
 @Composable
 private fun Eyebrow(text: String) {
-    Text(text.uppercase(), style = MonoEyebrow, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(text.uppercase(), style = MonoEyebrow.trackedFor(text), color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
@@ -403,10 +405,10 @@ private fun DownloadStatusChip(pct: Float, label: String) {
 
 @Composable
 private fun SuccessPill(text: String) {
-    val green = Color(0xFF3E8E5A)
+    val green = statusColors().good
     Row(
-        Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0xFFE7F3EA))
-            .border(1.dp, Color(0xFFBFE0C9), RoundedCornerShape(12.dp)).padding(horizontal = 14.dp, vertical = 10.dp),
+        Modifier.clip(RoundedCornerShape(12.dp)).background(statusColors().goodContainer)
+            .border(1.dp, statusColors().goodEdge, RoundedCornerShape(12.dp)).padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(Icons.Filled.Check, null, tint = green, modifier = Modifier.size(16.dp))
@@ -426,11 +428,18 @@ private fun IconTile(icon: ImageVector, size: Int = 72, corner: Int = 20, iconSi
 /** Standard step scaffold: scrollable content area + a fixed bottom action block. */
 @Composable
 private fun StepScaffold(
+    // A step that is one short message sits in the middle of the page. It has to be arranged
+    // here: inside the scroll a child cannot fill the height, so centring it there did nothing
+    // and the message hugged the progress bar.
+    centered: Boolean = false,
     content: @Composable () -> Unit,
     actions: @Composable () -> Unit,
 ) {
     Column(Modifier.fillMaxSize().padding(horizontal = 22.dp)) {
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) { content() }
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = if (centered) Arrangement.Center else Arrangement.Top,
+        ) { content() }
         Column(Modifier.fillMaxWidth().padding(bottom = 26.dp, top = 8.dp)) { actions() }
     }
 }
@@ -503,11 +512,13 @@ private fun PrivacyStep(
             )
             Spacer(Modifier.height(20.dp))
 
-            ModelCard(icon = Icons.Filled.Mic, name = tr("Setting up"), state = dl, pct = dlPct)
+            // Once it is there the card names the thing, not the activity: "Setting up · READY"
+            // read as two states at once.
+            ModelCard(icon = Icons.Filled.Mic, name = if (dl == "done") tr("Speech model") else tr("Setting up"), state = dl, pct = dlPct)
 
             if (dl == "error") {
                 Spacer(Modifier.height(16.dp))
-                Text(dlError ?: tr("Download failed"), style = MaterialTheme.typography.bodySmall, color = Color(0xFFB4502E))
+                Text(dlError ?: tr("Download failed"), style = MaterialTheme.typography.bodySmall, color = statusColors().danger)
             }
             if (fitNote != null) {
                 Spacer(Modifier.height(16.dp))
@@ -541,7 +552,7 @@ private fun ModelCard(icon: ImageVector, name: String, state: String, pct: Float
     val cs = MaterialTheme.colorScheme
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(cs.secondaryContainer)
-            .border(1.5.dp, if (state == "done") Color(0xFFBFE0C9) else cs.primary, RoundedCornerShape(15.dp))
+            .border(1.5.dp, if (state == "done") statusColors().goodEdge else cs.primary, RoundedCornerShape(15.dp))
             .padding(16.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
@@ -552,15 +563,16 @@ private fun ModelCard(icon: ImageVector, name: String, state: String, pct: Float
                 name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                 color = cs.onBackground, modifier = Modifier.weight(1f),
             )
+            val stateLabel = when (state) {
+                "done" -> tr("READY")
+                "downloading" -> "${(pct * 100).toInt()}%"
+                "error" -> tr("FAILED")
+                else -> tr("STARTING")
+            }
             Text(
-                when (state) {
-                    "done" -> tr("READY")
-                    "downloading" -> "${(pct * 100).toInt()}%"
-                    "error" -> tr("FAILED")
-                    else -> tr("STARTING")
-                },
-                style = MonoEyebrow, fontSize = 9.5.sp,
-                color = if (state == "done") Color(0xFF3E8E5A) else cs.onSurfaceVariant,
+                stateLabel,
+                style = MonoEyebrow.trackedFor(stateLabel), fontSize = 9.5.sp,
+                color = if (state == "done") statusColors().good else cs.onSurfaceVariant,
             )
         }
         if (state == "downloading") {
@@ -583,17 +595,17 @@ private fun MicStep(granted: Boolean, blocked: Boolean, onAllow: () -> Unit, onS
             Text(tr("Let Soksak hear you"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
             Spacer(Modifier.height(12.dp))
             Text(
-                tr("This is the one thing it genuinely can't work without. Your audio is turned into text by the model you just downloaded. Never saved to a file, never uploaded."),
+                tr("This is the one thing it genuinely can't work without. Your audio is turned into text by the model you just downloaded. Never uploaded."),
                 style = MaterialTheme.typography.bodyLarge, color = cs.onSurfaceVariant,
             )
             Spacer(Modifier.height(24.dp))
             when {
                 granted -> SuccessPill(tr("Microphone allowed"))
                 blocked -> Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFFFBEAE2))
-                        .border(1.dp, Color(0xFFE9C3B2), RoundedCornerShape(12.dp)).padding(14.dp),
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(statusColors().dangerContainer)
+                        .border(1.dp, statusColors().dangerEdge, RoundedCornerShape(12.dp)).padding(14.dp),
                 ) {
-                    Text(tr("Microphone is blocked"), style = MaterialTheme.typography.titleSmall, color = Color(0xFFB4502E))
+                    Text(tr("Microphone is blocked"), style = MaterialTheme.typography.titleSmall, color = statusColors().danger)
                     Spacer(Modifier.height(4.dp))
                     Text(tr("Android won't ask again. Open App info → Permissions → Microphone and switch it on."), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                 }
@@ -618,10 +630,11 @@ private fun A11yStep(
     val cs = MaterialTheme.colorScheme
     when (phase) {
         "on" -> StepScaffold(
+            centered = true,
             content = {
-                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.size(74.dp).clip(CircleShape).background(Color(0xFFE7F3EA)), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Filled.Check, null, tint = Color(0xFF3E8E5A), modifier = Modifier.size(36.dp))
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.size(74.dp).clip(CircleShape).background(statusColors().goodContainer), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Filled.Check, null, tint = statusColors().good, modifier = Modifier.size(36.dp))
                     }
                     Spacer(Modifier.height(22.dp))
                     Text(tr("Auto-insert is on"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = cs.onBackground)
@@ -636,8 +649,9 @@ private fun A11yStep(
             actions = { Cta(tr("Continue"), onClick = onNext) },
         )
         "skipped" -> StepScaffold(
+            centered = true,
             content = {
-                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(Modifier.size(74.dp).clip(CircleShape).background(cs.surfaceVariant), contentAlignment = Alignment.Center) {
                         Icon(Icons.Filled.ContentPaste, null, tint = cs.onSurfaceVariant, modifier = Modifier.size(32.dp))
                     }
@@ -904,12 +918,12 @@ private fun DoneStep(
 @Composable
 private fun RecapRow(label: String, status: String, on: Boolean, alt: Boolean) {
     val cs = MaterialTheme.colorScheme
-    val green = Color(0xFF3E8E5A)
+    val green = statusColors().good
     Row(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-        Box(Modifier.size(22.dp).clip(CircleShape).background(if (on || alt) Color(0xFFE7F3EA) else cs.surfaceVariant), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(22.dp).clip(CircleShape).background(if (on || alt) statusColors().goodContainer else cs.surfaceVariant), contentAlignment = Alignment.Center) {
             Icon(Icons.Filled.Check, null, tint = if (on || alt) green else cs.onSurfaceVariant, modifier = Modifier.size(13.dp))
         }
         Text(label, style = MaterialTheme.typography.bodyMedium, color = cs.onBackground, modifier = Modifier.weight(1f))
-        Text(status, style = MonoEyebrow, fontSize = 11.sp, color = if (on) green else cs.onSurfaceVariant)
+        Text(status, style = MonoEyebrow.trackedFor(status), fontSize = 11.sp, color = if (on) green else cs.onSurfaceVariant)
     }
 }
