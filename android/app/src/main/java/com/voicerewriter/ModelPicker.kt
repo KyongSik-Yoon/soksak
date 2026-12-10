@@ -314,13 +314,18 @@ class ModelPicker(
         // 더 내려간다. 여유가 사방 8dp + clipToPadding 기본값(true)이던 때는 그림자가 패딩에서 잘려
         // 둥근 모서리 바깥 네 귀퉁이에만 회색 쐐기로 남았고, 클립만 풀면 창 가장자리에서 직선으로
         // 끊겼다(에뮬레이터 캡처, 2026-12-10). 카드와 버블 사이 간격(8dp)은 아래 위치 계산이 지킨다.
-        val padSide = dp(SHADOW_SIDE_DP)
+        val gap = dp(8) // 카드와 버블·화면 가장자리 사이
+        // 버블 쪽 여유는 버블 원에 닿기 직전까지만(기준점이 원에서 4dp 밖이라 gap + 4dp): 창이
+        // 버블을 덮으면 그 자리를 누른 손가락을 메뉴가 가져간다.
+        val padNear = minOf(dp(SHADOW_SIDE_DP), gap + dp(4))
+        val padLeft = if (dockedLeft) padNear else dp(SHADOW_SIDE_DP)
+        val padRight = if (dockedLeft) dp(SHADOW_SIDE_DP) else padNear
         val padTop = dp(SHADOW_TOP_DP)
         val padBottom = dp(SHADOW_BOTTOM_DP)
         val frame = LinearLayout(context).apply {
             clipToPadding = false
             clipChildren = false
-            setPadding(padSide, padTop, padSide, padBottom)
+            setPadding(padLeft, padTop, padRight, padBottom)
             addView(card, LinearLayout.LayoutParams(cardWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT))
             setOnTouchListener { _, e ->
                 // 그림자 여유 자리는 창 안이라 ACTION_OUTSIDE가 안 온다: 거기를 눌러도 바깥처럼 닫는다.
@@ -331,13 +336,12 @@ class ModelPicker(
             }
         }
         frame.measure(
-            View.MeasureSpec.makeMeasureSpec(cardWidthPx + padSide * 2, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(cardWidthPx + padLeft + padRight, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.UNSPECIFIED,
         )
         val w = frame.measuredWidth
         val h = frame.measuredHeight
         val cardH = h - padTop - padBottom
-        val gap = dp(8) // 카드와 버블·화면 가장자리 사이
 
         val p = WindowManager.LayoutParams(
             w,
@@ -353,7 +357,7 @@ class ModelPicker(
             val cardX = (if (dockedLeft) anchorRight + gap else anchorLeft - gap - cardWidthPx)
                 .coerceIn(gap, maxOf(gap, screenW - cardWidthPx - gap))
             val cardY = (anchorCy - cardH / 2).coerceIn(dp(32), maxOf(dp(32), screenH - cardH - dp(32)))
-            x = cardX - padSide
+            x = cardX - padLeft
             y = cardY - padTop
         }
         try {
