@@ -49,6 +49,29 @@ class AudioRecorder(private val context: Context) {
         /** OOM 방지를 위한 단일 녹음 최대 길이(15분 = 14,400,000 샘플). */
         const val MAX_RECORD_SAMPLES = 15 * 60 * SAMPLE_RATE
 
+        /** 말 도중 VoxLock 분리 출력이 무음화됐을 때 원음 전환을 발동하는 기준 샘플 수(1.5~2.0s). */
+        internal fun midSpeechSwitchSamples(hangoverSamples: Int): Int =
+            min(2 * SAMPLE_RATE, max(hangoverSamples, (1.5 * SAMPLE_RATE).toInt()))
+
+        /**
+         * 녹음 중 VoxLock을 닫고 원음+화자 게이트 스트리밍으로 전환할지 판정한다.
+         * - 말 도중 분리 출력만 무음(단발 파편 누출 포함)이 됐고 원음에서 본인 발화가 이어지는 경우
+         * - 또는 초반부터 unheard가 누적되며 원음에서 본인 목소리가 확인된 경우
+         */
+        internal fun shouldSwitchIsolationToMic(
+            speechStarted: Boolean,
+            isoSilenceSamples: Long,
+            hangoverSamples: Int,
+            targetActiveNow: Boolean,
+            unheardSeconds: Double,
+            hasTargetVoice: Boolean,
+        ): Boolean {
+            val midSpeechDrop = speechStarted &&
+                isoSilenceSamples >= midSpeechSwitchSamples(hangoverSamples) &&
+                targetActiveNow
+            return midSpeechDrop || (unheardSeconds >= IsolationWatch.LOST_UNHEARD_S && hasTargetVoice)
+        }
+
         /**
          * Peak sample value treated as "full" by the level meters.
          *
@@ -337,8 +360,24 @@ class AudioRecorder(private val context: Context) {
             })
         }
 
+        /** 내장 마이크 입력 장치([AudioDeviceInfo.TYPE_BUILTIN_MIC])를 찾는다. */
+        fun findBuiltinInput(am: AudioManager?): AudioDeviceInfo? {
+            if (am == null) return null
+            val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrNull() ?: return null
+            return inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        }
+
+        /** 프로필 등록·보강 시 선택한 [slot]과 실제 라우팅된 마이크 종류([routedExternal])가 어긋나는지 판별한다. */
+        internal fun isProfileSlotRoutingMismatch(
+            slot: VoiceLockManager.ProfileSlot,
+            routedExternal: Boolean,
+        ): Boolean = when (slot) {
+            VoiceLockManager.ProfileSlot.EXTERNAL -> !routedExternal
+            VoiceLockManager.ProfileSlot.BUILTIN -> routedExternal
+        }
+
         /**
-         * 블루투스(BLE/SCO)·USB·유선 헤드셋 입력 장치가 있으면 [rec]에 선호 장치를 지정한다.
+         * 블루투스(BLE/SCO)·USB·유선 헤드셋 등 선호 입력 장치가 있으면 [rec]에 지정한다.
          */
         internal fun applyPreferredDevice(rec: AudioRecord, ext: AudioDeviceInfo?) {
             if (ext == null) return
@@ -878,6 +917,7 @@ class AudioRecorder(private val context: Context) {
         onAutoStop: (() -> Unit)? = null,
         audioFocusMode: String = AUDIO_FOCUS_OFF,
         preferExternalMic: Boolean = false,
+        preferBuiltinMic: Boolean = false,
         excludedExternalMics: Set<String> = emptySet(),
         onSilenced: (() -> Unit)? = null,
         micContext: Context? = null,
@@ -1001,6 +1041,8 @@ class AudioRecorder(private val context: Context) {
             requestAudioFocus(audioManager, audioFocusMode)
             if (preferExternalMic) {
                 applyPreferredDevice(rec, extSession.device)
+            } else if (preferBuiltinMic) {
+                applyPreferredDevice(rec, findBuiltinInput(audioManager))
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 registerSilenceCallback(audioManager, sessionId, onSilenced)
@@ -1154,16 +1196,27 @@ class AudioRecorder(private val context: Context) {
                             // voice may not clear the room's floor by the detector's margin.
                             watch?.mic(d.lastFrameSpeech || micSpeech, n)
                         }
-                        // VoxLock이 내 목소리를 지워 unheard가 누적됐거나, 말하는 도중 분리 출력만 2초 이상
-                        // 무음이 됐는데 원음 CAM++는 내 목소리가 계속 이어지고 있음을 확인한 경우
-                        // (2026-11-28 15:58 로그: -26/-41dB로 급감하며 2.2s 자동 중지가 먼저 끊어 끝 2.3s 유실),
-                        // 종료를 기다리지 않고 즉시 원음 + 화자 게이트 스트리밍으로 전환한다.
+                        // VoxLock이 내 목소리를 지워 unheard가 누적됐거나, 말하는 도중 분리 출력만 무음
+                        // (단발 파편 누출 포함)이 됐는데 원음 CAM++는 내 목소리가 계속 이어지고 있음을 확인한 경우
+                        // (2026-11-28, 2026-12-10 로그), 종료를 기다리지 않고 즉시 원음 + 화자 게이트로 전환한다.
                         val mGate = micGate
+                        val isoSilenceSamples = max(
+                            (totalSamples - lastSpeechSample).toLong(),
+                            watch?.silentSamples ?: 0L,
+                        )
+                        val targetActiveNow = mGate?.isTargetActiveNow(micPcmLen) == true
                         val isoDroppedMidSpeech = speechStarted &&
-                            totalSamples - lastSpeechSample >= 2 * SAMPLE_RATE &&
-                            mGate?.isTargetActiveNow(micPcmLen) == true
+                            isoSilenceSamples >= midSpeechSwitchSamples(hangoverSamples) &&
+                            targetActiveNow
                         if (watch != null && mGate != null &&
-                            (isoDroppedMidSpeech || (watch.unheardSeconds >= IsolationWatch.LOST_UNHEARD_S && mGate.hasTargetVoice()))
+                            shouldSwitchIsolationToMic(
+                                speechStarted = speechStarted,
+                                isoSilenceSamples = isoSilenceSamples,
+                                hangoverSamples = hangoverSamples,
+                                targetActiveNow = targetActiveNow,
+                                unheardSeconds = watch.unheardSeconds,
+                                hasTargetVoice = mGate.hasTargetVoice(),
+                            )
                         ) {
                             vox.close()
                             voxLockStream = null
@@ -1193,8 +1246,9 @@ class AudioRecorder(private val context: Context) {
                             vadTailLen = micVadTailLen
                             gate = mGate
                             lastPeak = framePeak
-                            Log.i("AudioRecorder", "isolation switched to microphone + speaker gate at %.1fs (%s)".format(
-                                switchedLen / SAMPLE_RATE.toDouble(), watch.summary()))
+                            val switchReason = if (isoDroppedMidSpeech) "mid-speech drop" else "unheard"
+                            Log.i("AudioRecorder", "isolation switched to microphone + speaker gate at %.1fs (%s; %s)".format(
+                                switchedLen / SAMPLE_RATE.toDouble(), switchReason, watch.summary()))
                             continue
                         }
                         stepMicSq += frameSq

@@ -254,6 +254,80 @@ class SpeakerGateTest {
     }
 
     /**
+     * 2026-12-10 폰 로그(32.6s 발화) 재현: 쉬지 않고 이어지는 본인 세그먼트 끝부분에서 CAM++가
+     * 2.2초 이상 일시 저점수(0.10..0.32)로 떨어져도 isTargetActiveNow는 참을 유지해 VoxLock 탈락 시
+     * 조기 종료를 막고 원음 전환을 허용해야 한다. 반면 0.5s 쉼 뒤에 시작된 타인 세그먼트는 거짓이어야 한다.
+     */
+    @Test fun `단일 연속 세그먼트 끝 저점수는 활성 유지하고 쉼 뒤 타인 세그먼트는 비활성이다`() {
+        val hangover = (2.2 * sr).toInt()
+        val session = SpeakerGateSession(
+            scorer = { start, _ -> if (start < (2.0 * sr).toInt()) 0.50f else 0.15f },
+            vadAutoStop = false,
+            hangoverSamples = hangover,
+            label = "mic-gate",
+        )
+        var end = 0
+        // 0..5.2s: 쉼 없이 이어지는 단일 세그먼트 (2.0s 이후 3.2s 동안 hangover 초과 저점수)
+        while (end < (5.2 * sr).toInt()) {
+            end += chunk
+            session.onVadFrame(0.9f, end)
+            if (end % (8 * chunk) == 0) Thread.sleep(2)
+        }
+        val deadline = System.currentTimeMillis() + 500
+        while (!session.hasTargetVoice() && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        Thread.sleep(50)
+        assertTrue("단일 연속 세그먼트 내 일시 저점수 구간은 활성 유지", session.isTargetActiveNow(end))
+
+        // 0.5s(> MAX_GAP 0.30s) 쉼 뒤 타인 세그먼트 5.7..7.0s 유입
+        while (end < (5.7 * sr).toInt()) {
+            end += chunk
+            session.onVadFrame(0.05f, end)
+        }
+        while (end < (7.0 * sr).toInt()) {
+            end += chunk
+            session.onVadFrame(0.9f, end)
+            if (end % (8 * chunk) == 0) Thread.sleep(2)
+        }
+        Thread.sleep(50)
+        assertFalse("0.30s 초과 쉼 뒤 시작된 별도 타인 세그먼트는 비활성", session.isTargetActiveNow(end))
+        session.discard()
+    }
+
+    @Test fun `AudioRecorder 원음 전환 판정은 말 도중 분리 무음과 대기 시간 경계를 정확히 반영한다`() {
+        assertEquals((2.0 * sr).toInt(), AudioRecorder.midSpeechSwitchSamples((2.2 * sr).toInt()))
+        assertEquals((1.6 * sr).toInt(), AudioRecorder.midSpeechSwitchSamples((1.6 * sr).toInt()))
+        assertEquals((1.5 * sr).toInt(), AudioRecorder.midSpeechSwitchSamples((0.8 * sr).toInt()))
+
+        assertTrue(
+            AudioRecorder.shouldSwitchIsolationToMic(
+                speechStarted = true,
+                isoSilenceSamples = (2.0 * sr).toLong(),
+                hangoverSamples = (2.2 * sr).toInt(),
+                targetActiveNow = true,
+                unheardSeconds = 0.0,
+                hasTargetVoice = true,
+            ),
+        )
+        assertFalse(
+            AudioRecorder.shouldSwitchIsolationToMic(
+                speechStarted = true,
+                isoSilenceSamples = (2.0 * sr).toLong(),
+                hangoverSamples = (2.2 * sr).toInt(),
+                targetActiveNow = false,
+                unheardSeconds = 0.1,
+                hasTargetVoice = true,
+            ),
+        )
+    }
+
+    @Test fun `프로필 슬롯과 실제 라우팅 마이크 종류의 불일치를 양방향으로 감지한다`() {
+        assertFalse(AudioRecorder.isProfileSlotRoutingMismatch(VoiceLockManager.ProfileSlot.BUILTIN, routedExternal = false))
+        assertTrue(AudioRecorder.isProfileSlotRoutingMismatch(VoiceLockManager.ProfileSlot.BUILTIN, routedExternal = true))
+        assertFalse(AudioRecorder.isProfileSlotRoutingMismatch(VoiceLockManager.ProfileSlot.EXTERNAL, routedExternal = true))
+        assertTrue(AudioRecorder.isProfileSlotRoutingMismatch(VoiceLockManager.ProfileSlot.EXTERNAL, routedExternal = false))
+    }
+
+    /**
      * 2026-12-03 폰 로그 재현: 내 목소리만(VoxLock)이 10.3초 전체를 정상 통과시켰는데,
      * 원음 mic-gate가 40창 중 1창(4.9~5.9s, 0.40)만 임계치를 넘긴 경우 trimTails=false로
      * 확인된 본인 세그먼트 전체를 보존하고, 별도 타인 세그먼트만 마스킹해야 한다.

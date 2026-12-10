@@ -417,6 +417,8 @@ object VoiceLockManager {
                 }
                 if (preferExternalMic) {
                     AudioRecorder.applyPreferredDevice(rec, extSession.device)
+                } else if (slot == ProfileSlot.BUILTIN) {
+                    AudioRecorder.applyPreferredDevice(rec, AudioRecorder.findBuiltinInput(audioManager))
                 }
                 synchronized(recordLock) {
                     if (stopped.get()) return@Thread

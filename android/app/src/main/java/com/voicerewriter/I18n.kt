@@ -318,6 +318,8 @@ object I18n {
             "연결된 블루투스·외부 마이크가 없어요. 이어폰이나 헤드셋을 연결한 뒤 다시 시도해 주세요.",
         "Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again." to
             "외부 마이크 대신 내장 마이크로 녹음돼 취소했어요. 헤드셋 연결 상태를 확인한 뒤 다시 시도해 주세요.",
+        "Recording routed to an external mic and was cancelled. Disconnect the external mic and try again." to
+            "내장 마이크 대신 외부 마이크로 녹음돼 취소했어요. 이어폰·헤드셋 연결을 끊은 뒤 다시 시도해 주세요.",
         "External voice profile is registered." to "블루투스·외부 마이크 목소리가 등록됐어요.",
         "External voice profile is ready." to "블루투스·외부 마이크 목소리를 등록했어요.",
         "Bluetooth permission is required to record from a Bluetooth mic." to

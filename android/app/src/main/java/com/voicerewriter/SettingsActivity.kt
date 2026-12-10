@@ -1193,6 +1193,13 @@ internal fun SettingsScreen(
             // in use until all of them are in and saved.
             val vlSelectedReady = if (vlSelectedSlot == VoiceLockManager.ProfileSlot.EXTERNAL) vlExternalReady else vlBuiltinReady
 
+            fun routingMismatchMessage(slot: VoiceLockManager.ProfileSlot): String =
+                if (slot == VoiceLockManager.ProfileSlot.EXTERNAL) {
+                    tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                } else {
+                    tr("Recording routed to an external mic and was cancelled. Disconnect the external mic and try again.")
+                }
+
             fun clearVoiceClips() {
                 for (i in vlClips.indices) vlClips[i] = null
             }
@@ -1233,8 +1240,8 @@ internal fun SettingsScreen(
                     val routedExternal = enrollRecorder.lastRoutedExternal
                     val step = vlClips.indexOfFirst { it == null }
                     val clip = when {
-                        slot == VoiceLockManager.ProfileSlot.EXTERNAL && !routedExternal -> {
-                            vlErrorMsg = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                        AudioRecorder.isProfileSlotRoutingMismatch(slot, routedExternal) -> {
+                            vlErrorMsg = routingMismatchMessage(slot)
                             null
                         }
                         samples == null || step < 0 -> {
@@ -1290,6 +1297,7 @@ internal fun SettingsScreen(
                                 hangoverSeconds = VoiceEnrollment.CLIP_AUTO_STOP_S,
                                 rawCaptureOnly = true,
                                 preferExternalMic = requireExternal,
+                                preferBuiltinMic = !requireExternal,
                                 onAutoStop = { finishVoiceEnroll() },
                             )
                         }.exceptionOrNull()
@@ -1303,18 +1311,22 @@ internal fun SettingsScreen(
                         vlErrorMsg = startErr.message ?: tr("Couldn't start the mic.")
                         return@launch
                     }
-                    if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                    if (enrollRecorder.lastRoutedDevice.isNotEmpty() &&
+                        AudioRecorder.isProfileSlotRoutingMismatch(slot, enrollRecorder.lastRoutedExternal)
+                    ) {
                         vlEnrollRecording = false
                         withContext(Dispatchers.IO) { enrollRecorder.cancel() }
-                        vlErrorMsg = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                        vlErrorMsg = routingMismatchMessage(slot)
                         return@launch
                     }
                     val startedAt = System.currentTimeMillis()
                     while (vlEnrollRecording && enrollRecorder.isRecording) {
-                        if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                        if (enrollRecorder.lastRoutedDevice.isNotEmpty() &&
+                            AudioRecorder.isProfileSlotRoutingMismatch(slot, enrollRecorder.lastRoutedExternal)
+                        ) {
                             vlEnrollRecording = false
                             withContext(Dispatchers.IO) { enrollRecorder.cancel() }
-                            vlErrorMsg = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                            vlErrorMsg = routingMismatchMessage(slot)
                             break
                         }
                         val sec = (System.currentTimeMillis() - startedAt) / 1000f
@@ -1671,6 +1683,7 @@ internal fun SettingsScreen(
                                     vadAutoStop = false,
                                     rawCaptureOnly = true,
                                     preferExternalMic = requireExternal,
+                                    preferBuiltinMic = !requireExternal,
                                 )
                             }.exceptionOrNull()
                         }
@@ -1683,18 +1696,22 @@ internal fun SettingsScreen(
                             vlAppendStatus = startErr.message ?: tr("Couldn't start the mic.")
                             return@launch
                         }
-                        if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                        if (enrollRecorder.lastRoutedDevice.isNotEmpty() &&
+                            AudioRecorder.isProfileSlotRoutingMismatch(slot, enrollRecorder.lastRoutedExternal)
+                        ) {
                             vlAppendRecording = false
                             withContext(Dispatchers.IO) { enrollRecorder.cancel() }
-                            vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                            vlAppendStatus = routingMismatchMessage(slot)
                             return@launch
                         }
                         val startedAt = System.currentTimeMillis()
                         while (vlAppendRecording && enrollRecorder.isRecording) {
-                            if (requireExternal && enrollRecorder.lastRoutedDevice.isNotEmpty() && !enrollRecorder.lastRoutedExternal) {
+                            if (enrollRecorder.lastRoutedDevice.isNotEmpty() &&
+                                AudioRecorder.isProfileSlotRoutingMismatch(slot, enrollRecorder.lastRoutedExternal)
+                            ) {
                                 vlAppendRecording = false
                                 withContext(Dispatchers.IO) { enrollRecorder.cancel() }
-                                vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                                vlAppendStatus = routingMismatchMessage(slot)
                                 return@launch
                             }
                             val sec = (System.currentTimeMillis() - startedAt) / 1000f
@@ -1707,8 +1724,8 @@ internal fun SettingsScreen(
                         vlAppending = true
                         val samples = withContext(Dispatchers.IO) { enrollRecorder.stop() }
                         val routedExternal = enrollRecorder.lastRoutedExternal
-                        if (requireExternal && !routedExternal) {
-                            vlAppendStatus = tr("Recording fell back to the built-in mic and was cancelled. Check your headset connection and try again.")
+                        if (AudioRecorder.isProfileSlotRoutingMismatch(slot, routedExternal)) {
+                            vlAppendStatus = routingMismatchMessage(slot)
                         } else if (samples == null || samples.isEmpty()) {
                             vlAppendStatus = tr("Didn't catch enough of your voice. Please read the phrase again.")
                         } else {

@@ -39,7 +39,7 @@ object SpeakerGate {
      */
     const val STOP_PAUSE_SAMPLES = (0.7 * SR).toInt() // 11200
 
-    private const val MAX_GAP_SAMPLES = (0.30 * SR).toInt() // 4800
+    internal const val MAX_GAP_SAMPLES = (0.30 * SR).toInt() // 4800
     internal const val SEG_PAD_SAMPLES = (0.15 * SR).toInt() // 2400
     /** 이 마진보다 더 이전에서 끝난 세그먼트는 이후 오디오와 절대 병합되지 않는다. */
     internal const val FINALIZED_MARGIN_SAMPLES = SEG_PAD_SAMPLES + MAX_GAP_SAMPLES // 7200
@@ -469,6 +469,8 @@ class SpeakerGateSession(
     private var rawSpeechSamples = 0
     private var rawLastSpeechSample = 0
     private var rawLatestActiveSample = 0
+    /** 현재 끊기지 않고 이어지는 활성 세그먼트의 시작 샘플(패딩 포함). 미시작이면 -1. */
+    private var currentActiveSegStart = -1
     private var autoStopFired = false
 
     @Volatile private var stopped = false
@@ -503,6 +505,10 @@ class SpeakerGateSession(
                 rawLastSpeechSample = endSample
             }
             if (prob >= SpeakerGate.SPEECH_END_PROB) {
+                val frameStart = max(0, endSample - SpeakerGate.VAD_CHUNK)
+                if (currentActiveSegStart < 0 || frameStart - rawLatestActiveSample > SpeakerGate.MAX_GAP_SAMPLES) {
+                    currentActiveSegStart = max(0, frameStart - SpeakerGate.SEG_PAD_SAMPLES)
+                }
                 rawLatestActiveSample = endSample
             }
 
@@ -582,12 +588,21 @@ class SpeakerGateSession(
     /**
      * 지금 이 순간 원음에서 등록된 내 목소리가 이어지고 있는지 여부.
      * VoxLock이 말하는 도중 내 목소리를 지워 분리 출력만 무음이 됐을 때, 분리 출력 VAD가
-     * 조기 자동 중지를 걸지 못하게 막고 원음 스트리밍으로 즉시 전환하는 데 쓴다(2026-11-28 로그).
+     * 조기 자동 중지를 걸지 못하게 막고 원음 스트리밍으로 즉시 전환하는 데 쓴다(2026-11-28, 2026-12-10 로그).
      */
     fun isTargetActiveNow(nowSample: Int): Boolean = synchronized(lock) {
-        targetSpeechStarted &&
-            nowSample - rawLatestActiveSample < SpeakerGate.STOP_PAUSE_SAMPLES &&
-            nowSample - lastTargetSpeechSample < hangoverSamples
+        if (!targetSpeechStarted) return false
+        if (nowSample - rawLatestActiveSample >= SpeakerGate.STOP_PAUSE_SAMPLES) return false
+        val sinceTarget = nowSample - lastTargetSpeechSample
+        if (sinceTarget < hangoverSamples) return true
+        // 최신 말소리 창이 아직 백그라운드 채점 중이면 판정을 잠시 유예한다.
+        if (scoringInFlight && rawLatestActiveSample > scoredUpToSample &&
+            sinceTarget < hangoverSamples + SpeakerGate.WIN_SAMPLES
+        ) return true
+        // 쉬지 않고 이어지는 단일 세그먼트 안에서 이미 본인 목소리가 확인됐다면
+        // 끝부분 CAM++ 점수가 일시적으로 낮아져도(2026-12-10 로그: 0.3-32.6s 중 0.10..0.32) 말 도중 끊지 않는다.
+        // 0.30s 초과 쉼 뒤에 시작된 별도(TV·타인) 세그먼트는 currentActiveSegStart가 갱신되어 false를 유지한다.
+        currentActiveSegStart >= 0 && lastTargetSpeechSample >= currentActiveSegStart
     }
 
     /** [StreamingWhisper]가 녹음 중 조각 `[from, to)`를 읽을 때 확정된 비타겟 세그먼트만 0 마스킹한다. */

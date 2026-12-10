@@ -57,6 +57,9 @@ class IsolationWatch {
     /** Seconds of the take spent [unheard], for the log. */
     val unheardSeconds: Double get() = unheardSamples / SR.toDouble()
 
+    /** 분리 출력에서 정상 연속 말소리([HEARD_RUN_CHUNKS])가 마지막으로 들린 뒤 경과한 샘플 수. */
+    val silentSamples: Long get() = (micSamples - lastSpeechAt).coerceAtLeast(0L)
+
     /** A microphone frame of [n] samples, before isolation: was there sound (over the room's floor, or speech)? */
     fun mic(sound: Boolean, n: Int) {
         micSamples += n

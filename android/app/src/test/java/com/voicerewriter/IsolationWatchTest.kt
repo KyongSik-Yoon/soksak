@@ -92,4 +92,16 @@ class IsolationWatchTest {
         w.run(3.0, micSound = false, isoSpeech = false)
         assertFalse(w.lostVoice())
     }
+
+    @Test fun silentSamplesIgnoresShortIsolatedScrapsAfterSpeechDrops() {
+        val w = IsolationWatch()
+        w.run(10.0, micSound = true, isoSpeech = true)
+        assertEquals(0L, w.silentSamples)
+        // 분리 출력이 무너지며 0.06s짜리 파편만 간헐적으로 새는 2.2s 구간
+        repeat(4) {
+            w.run(0.5, micSound = true, isoSpeech = false)
+            w.run(0.06, micSound = true, isoSpeech = true)
+        }
+        assertTrue("파편 누출로 silentSamples가 리셋되면 안 됨", w.silentSamples >= (2.0 * 16000).toLong())
+    }
 }
