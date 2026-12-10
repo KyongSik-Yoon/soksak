@@ -300,21 +300,34 @@ class ModelPicker(
             card.addView(actionBar)
         }
 
-        // 그림자 여유 패딩.
+        // 그림자 여유. 카드 그림자(elevation 8dp)는 옆으로 13dp쯤 번지고 아래로는 화면 위치에 따라
+        // 더 내려간다. 여유가 사방 8dp + clipToPadding 기본값(true)이던 때는 그림자가 패딩에서 잘려
+        // 둥근 모서리 바깥 네 귀퉁이에만 회색 쐐기로 남았고, 클립만 풀면 창 가장자리에서 직선으로
+        // 끊겼다(에뮬레이터 캡처, 2026-12-10). 카드와 버블 사이 간격(8dp)은 아래 위치 계산이 지킨다.
+        val padSide = dp(SHADOW_SIDE_DP)
+        val padTop = dp(SHADOW_TOP_DP)
+        val padBottom = dp(SHADOW_BOTTOM_DP)
         val frame = LinearLayout(context).apply {
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            clipToPadding = false
+            clipChildren = false
+            setPadding(padSide, padTop, padSide, padBottom)
             addView(card, LinearLayout.LayoutParams(cardWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT))
             setOnTouchListener { _, e ->
-                if (e.action == MotionEvent.ACTION_OUTSIDE) dismiss()
+                // 그림자 여유 자리는 창 안이라 ACTION_OUTSIDE가 안 온다: 거기를 눌러도 바깥처럼 닫는다.
+                val inShadowRoom = e.action == MotionEvent.ACTION_DOWN &&
+                    (e.x < card.left || e.x > card.right || e.y < card.top || e.y > card.bottom)
+                if (e.action == MotionEvent.ACTION_OUTSIDE || inShadowRoom) dismiss()
                 false
             }
         }
         frame.measure(
-            View.MeasureSpec.makeMeasureSpec(cardWidthPx + dp(16), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(cardWidthPx + padSide * 2, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.UNSPECIFIED,
         )
         val w = frame.measuredWidth
         val h = frame.measuredHeight
+        val cardH = h - padTop - padBottom
+        val gap = dp(8) // 카드와 버블·화면 가장자리 사이
 
         val p = WindowManager.LayoutParams(
             w,
@@ -326,8 +339,12 @@ class ModelPicker(
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (if (dockedLeft) anchorRight else anchorLeft - w).coerceIn(0, maxOf(0, screenW - w))
-            y = (anchorCy - h / 2).coerceIn(dp(24), maxOf(dp(24), screenH - h - dp(24)))
+            // 창이 아니라 카드를 기준으로 놓는다: 그림자 여유는 화면 밖으로 나가도 된다(NO_LIMITS).
+            val cardX = (if (dockedLeft) anchorRight + gap else anchorLeft - gap - cardWidthPx)
+                .coerceIn(gap, maxOf(gap, screenW - cardWidthPx - gap))
+            val cardY = (anchorCy - cardH / 2).coerceIn(dp(32), maxOf(dp(32), screenH - cardH - dp(32)))
+            x = cardX - padSide
+            y = cardY - padTop
         }
         try {
             wm.addView(frame, p)
@@ -551,6 +568,10 @@ class ModelPicker(
     internal companion object {
         const val AUTO_CLOSE_MS = 6000L
         const val CARD_WIDTH_DP = 268
+        // Room around the card for its shadow, which falls mostly below it.
+        const val SHADOW_SIDE_DP = 16
+        const val SHADOW_TOP_DP = 10
+        const val SHADOW_BOTTOM_DP = 28
         private val FUTO_TAG_REGEX = Regex("\\s*\\(FUTO\\)\\s*", RegexOption.IGNORE_CASE)
         private val PAREN_TAG_REGEX = Regex("\\s*\\(([^)]+)\\)\\s*")
 
