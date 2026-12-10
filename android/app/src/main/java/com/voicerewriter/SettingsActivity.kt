@@ -198,7 +198,7 @@ internal fun SettingsScreen(
 
     // STT
     var sttModel by remember { mutableStateOf("") }
-    var sttLanguage by remember { mutableStateOf(DictationLanguage.DEFAULT) }
+    var sttLanguage by remember { mutableStateOf(DictationLanguage.forDevice()) }
     var vadAutoStop by remember { mutableStateOf(true) }
     var autoStopSeconds by remember { mutableStateOf(AUTO_STOP_CHOICES.first()) }
     var autoEnterSeconds by remember { mutableStateOf(0.0) }
@@ -874,7 +874,7 @@ internal fun SettingsScreen(
                 fun start(c: Class<*>): () -> Unit = { context.startActivity(Intent(context, c)) }
                 val modelLabel = WhisperModelManager.MODELS.firstOrNull { it.id == sttModel }?.label
                 val modelsSub = if (modelLabel != null) {
-                    "${ModelPicker.compactModelLabel(modelLabel)} · ${DictationLanguage.label(sttLanguage)}"
+                    "${ModelPicker.compactModelLabel(modelLabel)} · ${DictationLanguage.displayLabel(sttLanguage)}"
                 } else {
                     tr("Model, dictation language, style example")
                 }
@@ -2335,7 +2335,7 @@ private fun LanguageRow(current: String, onClick: () -> Unit) {
         }
         Spacer(Modifier.width(8.dp))
         Text(
-            DictationLanguage.label(current),
+            DictationLanguage.displayLabel(current),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -2361,20 +2361,20 @@ private fun LanguageDialog(current: String, onPick: (String) -> Unit, onDismiss:
                 )
                 Spacer(Modifier.height(12.dp))
                 LazyColumn(Modifier.fillMaxWidth().height(320.dp)) {
-                    items(DictationLanguage.ALL) { lang ->
+                    items(DictationLanguage.listed()) { lang ->
                         val selected = lang.code == current
                         Row(
                             Modifier.fillMaxWidth().clickable { onPick(lang.code) }.padding(vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                lang.label,
+                                DictationLanguage.displayLabel(lang.code),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = if (selected) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f),
                             )
-                            if (selected) Badge(tr("Selected"), Color(0xFF2E6F4E), Color(0xFFDCEFE2))
+                            if (selected) Badge(tr("Selected"), statusColors().good, statusColors().goodContainer)
                         }
                     }
                 }

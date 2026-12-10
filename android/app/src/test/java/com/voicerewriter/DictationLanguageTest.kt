@@ -55,4 +55,42 @@ class DictationLanguageTest {
     @Test fun `every offered label is non-blank`() {
         assertTrue(DictationLanguage.ALL.all { it.label.isNotBlank() })
     }
+
+    @Test fun `a fresh install dictates in the phone language when whisper knows it`() {
+        // The first thing onboarding asks a Korean user to do is read a Korean sentence aloud.
+        assertEquals("ko", DictationLanguage.forDevice(java.util.Locale.KOREA))
+        assertEquals("ja", DictationLanguage.forDevice(java.util.Locale.JAPAN))
+        assertEquals("en", DictationLanguage.forDevice(java.util.Locale.US))
+        assertEquals("en", DictationLanguage.forDevice(java.util.Locale.UK))
+    }
+
+    @Test fun `a phone language whisper does not know falls back to english`() {
+        assertEquals("en", DictationLanguage.forDevice(java.util.Locale.forLanguageTag("xx")))
+        assertEquals("en", DictationLanguage.forDevice(java.util.Locale.ROOT))
+    }
+
+    @Test fun `old java language codes still reach their whisper language`() {
+        // Locale reports Hebrew as iw and Indonesian as in on older runtimes.
+        assertEquals("he", DictationLanguage.forDevice(java.util.Locale.forLanguageTag("he")))
+        assertEquals("id", DictationLanguage.forDevice(java.util.Locale.forLanguageTag("id")))
+        assertEquals("no", DictationLanguage.forDevice(java.util.Locale.forLanguageTag("nb")))
+    }
+
+    @Test fun `a korean screen names the languages in korean`() {
+        assertEquals("한국어", DictationLanguage.displayLabel("ko", korean = true))
+        assertEquals("영어", DictationLanguage.displayLabel("en", korean = true))
+        assertEquals("Korean", DictationLanguage.displayLabel("ko", korean = false))
+        // Never blank and never a bare code, whatever the runtime knows about the language.
+        for (lang in DictationLanguage.ALL) {
+            val name = DictationLanguage.displayLabel(lang.code, korean = true)
+            assertTrue("name for ${lang.code}", name.isNotBlank() && !name.equals(lang.code, ignoreCase = true))
+        }
+    }
+
+    @Test fun `the picker keeps english first and loses no language`() {
+        val listed = DictationLanguage.listed(korean = true)
+        assertEquals("en", listed.first().code)
+        assertEquals(DictationLanguage.ALL.map { it.code }.toSet(), listed.map { it.code }.toSet())
+        assertEquals(DictationLanguage.ALL, DictationLanguage.listed(korean = false))
+    }
 }

@@ -212,7 +212,7 @@ class SettingsRepository(context: Context) {
         val defaults = DEFAULT_SETTINGS
         Settings(
             sttModel = p[Keys.STT_MODEL] ?: defaults.sttModel,
-            sttLanguage = DictationLanguage.normalize(p[Keys.STT_LANGUAGE] ?: defaults.sttLanguage),
+            sttLanguage = DictationLanguage.normalize(p[Keys.STT_LANGUAGE] ?: DictationLanguage.forDevice()),
             vadAutoStop = p[Keys.VAD_AUTO_STOP] ?: defaults.vadAutoStop,
             autoStopSeconds = p[Keys.AUTO_STOP_SECONDS] ?: defaults.autoStopSeconds,
             autoEnterSeconds = p[Keys.AUTO_ENTER_SECONDS] ?: defaults.autoEnterSeconds,

@@ -31,6 +31,36 @@ object DictationLanguage {
     fun label(code: String): String =
         ALL.firstOrNull { it.code == normalize(code) }?.label ?: "English"
 
+    /**
+     * What a fresh install dictates in: the phone's language when Whisper knows it, otherwise
+     * English. The default used to be English for everyone, so on a Korean phone the first
+     * dictation — the Korean sentence onboarding asks for — was decoded as English until the
+     * user found the setting. Only read while nothing is stored; once settings are saved the
+     * choice is the user's.
+     */
+    fun forDevice(locale: java.util.Locale = java.util.Locale.getDefault()): String =
+        normalize(LEGACY_CODES[locale.language.lowercase()] ?: locale.language)
+
+    /** Codes Java and Android still report in their old form, or that Whisper spells differently. */
+    private val LEGACY_CODES = mapOf("iw" to "he", "in" to "id", "ji" to "yi", "nb" to "no", "fil" to "tl")
+
+    /**
+     * The language's name in the app's language. The table above is English, so a Korean screen
+     * read "받아쓰기 언어 · Korean"; the platform already knows every name in Korean.
+     */
+    fun displayLabel(code: String, korean: Boolean = I18n.korean): String {
+        val c = normalize(code)
+        val english = label(c)
+        if (!korean) return english
+        val name = java.util.Locale.forLanguageTag(c).getDisplayLanguage(java.util.Locale.KOREAN)
+        return if (name.isBlank() || name.equals(c, ignoreCase = true)) english else name
+    }
+
+    /** The picker's order: English first, the rest by the name shown. */
+    fun listed(korean: Boolean = I18n.korean): List<Lang> =
+        if (!korean) ALL
+        else ALL.take(1) + ALL.drop(1).sortedBy { displayLabel(it.code, true) }
+
     val ALL: List<Lang> = listOf(
         Lang("en", "English"),
         Lang("af", "Afrikaans"),
