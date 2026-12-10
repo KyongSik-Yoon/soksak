@@ -23,7 +23,7 @@
   - 음성 인식: Whisper(CPU `whisper.cpp`, NPU `sherpa-onnx` QNN) + **Cohere 2 Nano**(CPU `sherpa-onnx` ONNX Runtime, 2026-12-09 추가). 기본 Tiny/Base/Small과 SenseVoice는 쓰지 않아 2026-11-09 제거했다(`ModelDownloader`의 RETIRED 목록이 폰에서 파일을 지운다). Moonshine(tiny→Base Korean)은
     2026-11-08 추가했다가 2026-11-09 제거 — 라우팅 벤치에서 소음에 매우 약하고(0dB 97% CER) 다른 모델 대비 장점이 없었다. Parakeet, Hinglish, LLM(AI polish, Rewrite), Smart cleanup(규칙 기반 정리)은 제거 상태 유지.
   - 클라우드 STT(Groq/OpenAI/Custom, 원작에서 물려받음)는 2026-11-11 제거했다. 음성 인식은 온디바이스뿐이다. 저장된 `sttProvider`·`sttEndpoint`·`sttKey`는 다음 설정 저장 때 폰에서 지워진다.
-  - 기본 언어 한국어. 한국어+영어 개발 용어가 섞인 발화가 주 사용 사례. 저장된 받아쓰기 언어가 없는 새 설치는 폰 언어로 받아쓴다(`DictationLanguage.forDevice`, Whisper가 모르는 언어면 영어; 2026-12-10 — 그전엔 코드 기본값이 영어라 한국어 폰의 첫 받아쓰기가 영어였다). 설정을 한 번 저장하면 그 값이 고정된다.
+  - 기본 언어 한국어. 한국어+영어 개발 용어가 섞인 발화가 주 사용 사례. 받아쓰기 언어가 저장돼 있지 않으면(새 설치, 설정을 한 번도 저장하지 않은 설치) 폰 언어로 받아쓴다(`DictationLanguage.forDevice`, Whisper가 모르는 언어면 영어; 2026-12-10 — 그전엔 코드 기본값이 영어라 한국어 폰의 첫 받아쓰기가 영어였다). 설정을 한 번 저장하면 그 값이 고정된다.
   - 조용히 말하기는 주변이 조용할 때만 쓴다(2026-11-22 결정). TV·다른 목소리가 있으면 조용히 말하기를 끄고 평소 목소리로 — 상시 화자 게이트가 자동 중지를 지키고, 겹치면 "내 목소리만". 조용히 말하기의 자동 중지가 TV 소리에 안 끝나는 것은 고치지 않는다: 크기 차이 규칙과 속삭임 프로필 게이트(로컬 브랜치 `whisper-gate`, 미병합)를 합성 시뮬레이션으로 봤는데 둘 다 말 도중 끊김으로 바뀌었다(`.claude/CHANGELOG.md` 2026-11-22). 실제 속삭임 녹음으로 다시 재기 전에는 되살리지 않는다.
   - Turbo q5_0은 느리고 이득이 없어 제거, q4_0만 유지.
   - GPU 가속은 Vulkan, OpenCL 모두 CPU보다 느려 제거(아래 GPU 절). 다시 시도하지 않는다.
@@ -228,10 +228,10 @@
 - 설정 목록에서 여는 자체 액티비티(단어장·수정에서 배운 것·연락처·모델 비교·라이선스)는 `SubScreen(title) { … }`(`SubScreen.kt`)로 감싼다 — 설정 페이지와 같은 머리글·뒤로·바탕. 새 하위 화면도 이 틀을 쓰고, 화면 제목은 그 화면을 여는 행 이름과 같게 한다.
 
 ## 화면 글자·색 (2026-12-10)
-- 글자 스타일은 `ui/Type.kt`의 `soksakTypography(korean)`: 모든 스타일에 어절 줄바꿈(`LineBreak.WordBreak.Phrase` — 한국어가 "해 주 / 세요"로 끊기지 않게), 한국어 화면에서는 label 스타일(Material이 버튼에 쓰는 것)의 자간 0·글꼴 Mulish(고정폭+넓은 자간이 한글을 "나 중 에"로 벌렸다). 직접 `MonoEyebrow`를 쓸 때는 `.trackedFor(text)`.
-- 초록·빨강 같은 의미색은 `statusColors()`(`ui/Theme.kt`의 `StatusColors`, 밝은·어두운 테마 값)로 읽는다. `Color(0xFF3E8E5A)` 같은 밝은 테마 값을 화면 코드에 박지 않는다 — 어두운 테마에서 밝은 상자·어두운 글자로 나온다.
+- 글자 스타일은 `ui/Type.kt`의 `soksakTypography(korean)`: 모든 스타일에 어절 줄바꿈(`LineBreak.WordBreak.Phrase` — 한국어가 "해 주 / 세요"로 끊기지 않게), 한국어 화면에서는 label 스타일(Material이 버튼에 쓰는 것)의 자간 0·글꼴 Mulish(고정폭+넓은 자간이 한글을 "나 중 에"로 벌렸다). 직접 `MonoEyebrow`나 `PlexMono`를 쓰는 라벨은 `.trackedFor(text)`를 거친다: 한글이 든 글이면 자간 0에 글꼴도 Mulish로 바꾼다(모노 폰트에는 한글이 없어 공백만 그 폰트로 그려지는데, 글자 폭 공백이라 "사용  중"처럼 갈라져 보였다). 영어 글은 모노 그대로.
+- 초록·빨강 같은 의미색은 `statusColors()`(`ui/Theme.kt`의 `StatusColors`, 밝은·어두운 테마 값)로 읽는다. `Color(0xFF3E8E5A)` 같은 밝은 테마 값을 화면 코드에 박지 않는다 — 어두운 테마에서 밝은 상자·어두운 글자로 나온다. 이 규칙과 `MonoEyebrow`의 `trackedFor`, 그리고 "`setContent`로 화면을 그리는 액티비티는 `enableEdgeToEdge`를 부른다"(XML 테마가 시스템 바 아이콘을 흰색으로 둬서 밝은 판 위에서 사라진다; 아래에서 올라오는 시트인 `RewriteActivity`만 예외)는 `UiGuardTest`가 main 소스 전체를 훑어 검사한다.
 - 화면에 보이는 글이 `tr()` 호출이 아니라 데이터에서 오면 번역이 빠진다. 모델 설명(`WhisperModel.sizeLabel`)은 `localizedModelNote`가 " · " 조각마다 `tr()`을 거치고, `ModelNoteI18nTest`가 조각마다 한국어가 있는지 본다. 받아쓰기 언어 이름은 `DictationLanguage.displayLabel`.
-- 버블 메뉴(`ModelPicker`) 같은 오버레이 창은 그림자가 창 밖으로 못 나간다: 카드 둘레에 그림자 여유(`SHADOW_*_DP`)를 두고 `clipToPadding = false`. 폭이 dp 고정인 칸의 글자는 폰 글꼴 크기를 키워도 들어가게 줄인다(`fittedTextPx`).
+- 버블 메뉴(`ModelPicker`) 같은 오버레이 창은 그림자가 창 밖으로 못 나간다: 카드 둘레에 그림자 여유(`SHADOW_*_DP`)를 두고 `clipToPadding = false`. 버블 쪽 여유는 버블 원에 닿기 직전까지만 둔다(창이 버블을 덮으면 그 자리의 터치를 메뉴가 가져간다). 폭이 dp 고정인 칸의 글자는 폰 글꼴 크기를 키워도 들어가게 줄인다(`fittedTextPx`).
 
 ## 언어
 - 전체 화면·버블 알약·포그라운드 알림·업데이트 팝업까지 한국어/영어 지원(`I18n.kt`): 호출부는 영어 그대로 두고 `tr("English")`/`trf("…%s…", x)`로 감싼다. 한국어는
@@ -243,7 +243,7 @@
 - 커밋 작성자: `KyongSik-Yoon <sam1287@gmail.com>` — 저장소 로컬 git config에 설정돼 있어 그냥 `git commit`하면 된다(2026-11-10부터, 공개 저장소라 회사 메일을 쓰지 않는다). 세션이 요구하는 attribution 줄을 메시지 끝에 붙인다.
 - push 전에 제거·이름변경한 심볼을 `grep -rn`으로 전부 확인 (CI 한 번이 ~5분).
 - 새 기능에는 가능한 범위의 JVM 단위 테스트를 `android/app/src/test`에 추가.
-- 화면을 고치면 에뮬레이터에서 직접 눌러 보고 캡처로 확인한다(코드만 읽고 끝내지 않는다 — 2026-12-10 점검에서 나온 결함은 전부 화면을 봐야 보이는 것이었다: 어절 중간 줄바꿈, 벌어진 버튼 글자, 잘린 그림자, 어긋난 줄). AVD `ow35`(x86_64 + arm64 번역, `ANDROID_AVD_HOME=~/.config/.android/avd`), 시험 빌드 `./gradlew :app:assembleDebug -Psoksak.idSuffix=.lab`. 한국어·영어, 밝은·어두운 테마(`cmd uimode night yes`), 큰 글꼴(`settings put system font_scale 1.3`)을 본다. 에뮬레이터에서는 Whisper가 매우 느리고 마이크가 무음이라 변환 결과 알약은 못 본다.
+- 화면을 고치면 에뮬레이터에서 직접 눌러 보고 캡처로 확인한다(코드만 읽고 끝내지 않는다 — 2026-12-10 점검에서 나온 결함은 전부 화면을 봐야 보이는 것이었다: 어절 중간 줄바꿈, 벌어진 버튼 글자, 잘린 그림자, 어긋난 줄). AVD `ow35`(x86_64 + arm64 번역, `ANDROID_AVD_HOME=~/.config/.android/avd`), 시험 빌드 `./gradlew :app:assembleDebug -Psoksak.idSuffix=.lab`. 한국어·영어, 밝은·어두운 테마(`cmd uimode night yes`), 큰 글꼴(`settings put system font_scale 1.3`), 좁은·넓은 폭(`wm size 840x2400` = 320dp, 끝나면 `wm size reset`)을 본다. 누르고 캡처하는 일은 `scripts/emu_ui.py`(`texts`로 화면의 글과 좌표, `tap`·`long`·`shot`을 `--`로 이어 씀; `adb -e`라 폰에는 닿지 않는다)로 한다. 앱을 다시 깔거나 강제 종료하면 접근성 서비스가 꺼지므로 `settings put secure enabled_accessibility_services <패키지>/com.voicerewriter.OpenWisprAccessibilityService`로 다시 켠다. 끝나면 시험 앱을 지우고 바꾼 시스템 설정(언어·테마·글꼴)을 되돌린다. 에뮬레이터에서는 Whisper가 매우 느리고 마이크가 무음이라 변환 결과 알약은 못 본다.
 - Settings에 필드를 추가하면 `Settings.kt`(필드·Key·read·write)와 `SettingsActivity.snapshot()`을 함께 고친다
   (snapshot이 UI 상태로 Settings 전체를 다시 만들기 때문에 빠지면 기본값으로 덮인다).
 - APK에 들어가는 라이브러리·폰트·네이티브 바이너리를 추가하거나 빼면 `android/app/src/main/assets/third_party_notices.txt`(설정 → General → Open source licenses, `ThirdPartyNoticesTest`)를 함께 고친다. 라이선스가 MIT/Apache/OFL가 아니면 배포 조건을 먼저 확인한다 — Moonshine 한국어 모델은 Community License(사본·Notice·"Powered by Moonshine AI" 표시 의무)라 Release에서 내렸다(2026-11-10).
