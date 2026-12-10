@@ -856,6 +856,16 @@ class HomeActivity : ComponentActivity() {
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 softWrap = false,
+                // One line box for every cell. "0분" brings in the system Hangul font, whose taller
+                // metrics made that cell higher and pushed its label below the other two. 36sp
+                // holds the fallback font at this size (1.45em), so no cell grows past it.
+                style = androidx.compose.material3.LocalTextStyle.current.copy(
+                    lineHeight = 36.sp,
+                    lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
+                        alignment = androidx.compose.ui.text.style.LineHeightStyle.Alignment.Proportional,
+                        trim = androidx.compose.ui.text.style.LineHeightStyle.Trim.None,
+                    ),
+                ),
             )
             Spacer(Modifier.height(4.dp))
             Eyebrow(label, size = 9.5f)
