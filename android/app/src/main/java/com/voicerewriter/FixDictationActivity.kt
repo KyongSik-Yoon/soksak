@@ -3,6 +3,8 @@ package com.voicerewriter
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -45,6 +47,13 @@ import kotlinx.coroutines.launch
 class FixDictationActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // The panel sits at the top, under the status bar, and the XML theme leaves the bar's
+        // icons white: on the light panel the clock and battery vanished. The status bar follows
+        // the theme; the navigation bar stays light, it lies over the dimmed app behind.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
         val repo = VocabRepository(applicationContext)
         val text = LastDictation.getForFix(applicationContext)
