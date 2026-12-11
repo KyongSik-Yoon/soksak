@@ -37,6 +37,13 @@ class IsolationWatch {
         const val LOST_MIN_SOUND_S = 1.0
         /** isolated speech under this share of that sound. Not measured; a take that came through sat near 1. */
         const val LOST_HEARD_SHARE = 0.3
+        /**
+         * 분리 출력에 이 길이 이상 연속된 정상 말소리가 잡혔다면, 배경 소음(유튜브·TV 등)이 길어
+         * 비율이 [LOST_HEARD_SHARE] 미만으로 떨어져도 비율 규칙만으로 분리 결과를 버리지 않는다
+         * (2026-12-11 로그: 배경 3.6s 중 내 말 0.83s = 22%를 잘 분리하고도 원음으로 폴백함).
+         */
+        const val CLEAR_SPEECH_RUN_S = 0.5
+        private val CLEAR_SPEECH_RUN_CHUNKS = kotlin.math.ceil(CLEAR_SPEECH_RUN_S * SR / CHUNK).toInt()
     }
 
     // Microphone frames of the last SILENT_S: length and whether there was sound, oldest first.
@@ -94,7 +101,9 @@ class IsolationWatch {
      */
     fun lostVoice(): Boolean =
         unheardSamples >= LOST_UNHEARD_S * SR ||
-            micSoundSamples >= LOST_MIN_SOUND_S * SR && heardSamples < LOST_HEARD_SHARE * micSoundSamples
+            (longestRun < CLEAR_SPEECH_RUN_CHUNKS &&
+                micSoundSamples >= LOST_MIN_SOUND_S * SR &&
+                heardSamples < LOST_HEARD_SHARE * micSoundSamples)
 
     /** For the log line a take leaves. */
     fun summary(): String = "voice unheard for %.1fs, mic sound %.1fs, isolated speech %.1fs (longest run %.2fs)".format(

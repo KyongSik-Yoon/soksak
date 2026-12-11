@@ -104,4 +104,21 @@ class IsolationWatchTest {
         }
         assertTrue("파편 누출로 silentSamples가 리셋되면 안 됨", w.silentSamples >= (2.0 * 16000).toLong())
     }
+
+    /** 2026-12-11 폰 로그(3.7s 발화) 재현: 배경 소음 3.6s 중 내 말 0.83s(22%)를 잘 분리한 결과를 버리면 안 된다. */
+    @Test fun clearIsolatedSpeechOverLongBackgroundNoiseIsNotLost() {
+        val w = IsolationWatch()
+        w.run(1.4, micSound = true, isoSpeech = false)
+        w.run(0.83, micSound = true, isoSpeech = true)
+        w.run(1.4, micSound = true, isoSpeech = false)
+        assertFalse("연속 0.5s 이상 정상 분리된 말소리가 있으면 30% 미만이어도 폴백하면 안 됨", w.lostVoice())
+    }
+
+    @Test fun briefLeakUnderHalfSecondOverLongNoiseIsStillLost() {
+        val w = IsolationWatch()
+        w.run(1.5, micSound = true, isoSpeech = false)
+        w.run(0.3, micSound = true, isoSpeech = true)
+        w.run(1.5, micSound = true, isoSpeech = false)
+        assertTrue("0.5s 미만의 짧은 누출만 있고 비율이 30% 미만이면 여전히 원음 폴백해야 함", w.lostVoice())
+    }
 }
