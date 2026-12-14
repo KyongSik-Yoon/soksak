@@ -393,6 +393,30 @@ class SpeakerGateTest {
         assertEquals(2200.toShort(), res.samples[(4.0 * sr).toInt()])
     }
 
+    @Test fun `규칙 B 꼬리 트리밍은 마지막 통과 창 뒤 짧은 어미 꼬리는 자르지 않고 끝까지 보존한다`() {
+        val total = 4 * sr
+        val pcm = makeConstantPcm(total, amp = 2200)
+        // 0.2..3.0s 단일 발화 (SEG_PAD 0.15s 포함 seg.end ≈ 3.16s)
+        val seg = (0.2 * sr).toInt() to (3.0 * sr).toInt()
+        val probs = probsForIntervals(total, seg)
+        val segs = SpeakerGate.activeSegments(probs, total)
+        assertEquals(1, segs.size)
+
+        // 마지막 1~2창(start >= 2.0s)이 문장 끝 어조 하락·무음 혼입으로 edgeSim(0.25) 미만(0.14)으로 떨어진 상황
+        val scored = SpeakerGate.scoreSegment(segs[0].start, segs[0].end) { start, _ ->
+            if (start < (2.0 * sr).toInt()) 0.62f else 0.14f
+        }
+        val lastPassedEnd = scored.filter { it.similarity >= SpeakerGate.FALLBACK_SIM }.maxOf { it.end }
+        val remainingTail = segs[0].end - lastPassedEnd
+        assertTrue("테스트 조건: 남은 꼬리가 0보다 크고 SHORT_TAIL_KEEP_SAMPLES 이하", remainingTail in 1..SpeakerGate.SHORT_TAIL_KEEP_SAMPLES)
+
+        val res = SpeakerGate.applyGateMask(pcm, probs, scored, trimTails = true)
+        assertEquals(1, res.keepRanges.size)
+        assertEquals(segs[0].end, res.keepRanges[0].end)
+        // 문장 끝(2.9s)이 0으로 잘리지 않고 보존되어야 함
+        assertEquals(2200.toShort(), res.samples[(2.9 * sr).toInt()])
+    }
+
     @Test fun `allowAutoStop이 false인 동안에는 조기 자동 중지하지 않고 이후 활성화 시 정상 발동한다`() {
         val hangover = (2.2 * sr).toInt()
         val session = SpeakerGateSession(

@@ -44,6 +44,12 @@ object SpeakerGate {
     /** 이 마진보다 더 이전에서 끝난 세그먼트는 이후 오디오와 절대 병합되지 않는다. */
     internal const val FINALIZED_MARGIN_SAMPLES = SEG_PAD_SAMPLES + MAX_GAP_SAMPLES // 7200
     private const val EDGE_PAD_SAMPLES = (0.10 * SR).toInt() // 1600
+    /**
+     * 규칙 B 꼬리 트리밍 시 마지막 통과 창 뒤 남은 세그먼트 꼬리가 이 길이 이하이면 자르지 않고 끝까지 보존한다.
+     * 문장 끝 어조 하락과 뒤쪽 무음 패딩(SEG_PAD_SAMPLES) 혼입으로 마지막 1~2창이 낮게 채점돼
+     * 한국어 종결 어미가 잘리는 현상을 막되, 길게 이어지는 TV·타인 꼬리는 계속 차단한다.
+     */
+    internal const val SHORT_TAIL_KEEP_SAMPLES = (0.70 * SR).toInt() // 11200
     private const val FADE_SAMPLES = (0.010 * SR).toInt() // 160 (10 ms)
 
     data class Segment(val start: Int, val end: Int)
@@ -257,8 +263,13 @@ object SpeakerGate {
                     rawRanges.add(seg)
                 } else {
                     // 규칙 B: 혼합 세그먼트의 앞뒤 확실한 비타겟 꼬리(< edgeSim)만 자르고 내부는 온전히 보존한다.
+                    // 단, 마지막 통과 창 뒤 남은 꼬리가 짧은 어미 수준(<= SHORT_TAIL_KEEP_SAMPLES)이면 끝까지 보존한다.
                     val ks = max(seg.start, firstBoundStart - EDGE_PAD_SAMPLES)
-                    val ke = min(seg.end, lastBoundEnd + EDGE_PAD_SAMPLES)
+                    val ke = if (seg.end - lastBoundEnd <= SHORT_TAIL_KEEP_SAMPLES) {
+                        seg.end
+                    } else {
+                        min(seg.end, lastBoundEnd + EDGE_PAD_SAMPLES)
+                    }
                     if (ks < ke) rawRanges.add(Segment(ks, ke))
                 }
             }
