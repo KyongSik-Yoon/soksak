@@ -102,7 +102,8 @@ object VoiceLockManager {
     internal fun activeFileNamesFor(soc: String?): List<String> =
         activeAssets(soc).map { it.fileName }
 
-    private val modelLock = Any()
+    private val embedderLock = Any()
+    private val streamLock = Any()
     private val activeEmbedderUsers = AtomicInteger(0)
     private val activeStreamUsers = AtomicInteger(0)
     @Volatile private var cachedEmbedder: CampPlusEmbedder? = null
@@ -189,10 +190,8 @@ object VoiceLockManager {
 
     /** 지정 슬롯의 등록된 내 목소리 데이터(임베딩, VoxLock 텐서, 원본 녹음)를 지운다. */
     fun clearProfile(context: Context, slot: ProfileSlot = ProfileSlot.BUILTIN) {
-        synchronized(modelLock) {
-            cachedEmbeddings.remove(slot)
-            cachedVoices.remove(slot)
-        }
+        synchronized(embedderLock) { cachedEmbeddings.remove(slot) }
+        synchronized(streamLock) { cachedVoices.remove(slot) }
         val dir = profileDir(context)
         listOf(slot.embFile, slot.voxFile, slot.rawFile).forEach { name ->
             runCatching { File(dir, name).delete() }
@@ -303,10 +302,8 @@ object VoiceLockManager {
         voiceTensors.writeTo(File(dir, slot.voxFile))
         WavIo.write(File(dir, slot.rawFile), raw)
 
-        synchronized(modelLock) {
-            cachedEmbeddings[slot] = mean
-            cachedVoices[slot] = voiceTensors
-        }
+        synchronized(embedderLock) { cachedEmbeddings[slot] = mean }
+        synchronized(streamLock) { cachedVoices[slot] = voiceTensors }
         Log.i(TAG, "enrolled voice profile (slot=${slot.id}) from ${clips.size} clips (${voicedLen / VoxLockEngine.SR.toFloat()}s speech)")
     }
 
@@ -339,7 +336,7 @@ object VoiceLockManager {
             val sim = VoiceEnrollment.cosine(existing, extra)
             val blended = VoiceEnrollment.blendEmbeddings(existing, extra, weight = weight)
             writeEmbedding(File(profileDir(context), slot.embFile), blended)
-            synchronized(modelLock) {
+            synchronized(embedderLock) {
                 cachedEmbeddings[slot] = blended
             }
             Log.i(
@@ -595,9 +592,9 @@ object VoiceLockManager {
     }
 
     fun getEnrolledEmbedding(context: Context, slot: ProfileSlot = ProfileSlot.BUILTIN): FloatArray? {
-        synchronized(modelLock) { cachedEmbeddings[slot] }?.let { return it }
+        synchronized(embedderLock) { cachedEmbeddings[slot] }?.let { return it }
         val loaded = readEmbedding(File(profileDir(context), slot.embFile)) ?: return null
-        synchronized(modelLock) { cachedEmbeddings[slot] = loaded }
+        synchronized(embedderLock) { cachedEmbeddings[slot] = loaded }
         return loaded
     }
 
@@ -609,9 +606,9 @@ object VoiceLockManager {
     }
 
     fun getVoiceTensors(context: Context, slot: ProfileSlot = ProfileSlot.BUILTIN): VoxLockEngine.VoiceTensors? {
-        synchronized(modelLock) { cachedVoices[slot] }?.let { return it }
+        synchronized(streamLock) { cachedVoices[slot] }?.let { return it }
         val loaded = VoxLockEngine.VoiceTensors.readFrom(File(profileDir(context), slot.voxFile)) ?: return null
-        synchronized(modelLock) { cachedVoices[slot] = loaded }
+        synchronized(streamLock) { cachedVoices[slot] = loaded }
         return loaded
     }
 
@@ -624,7 +621,7 @@ object VoiceLockManager {
 
     fun acquireEmbedder(context: Context): CampPlusEmbedder? {
         cachedEmbedder?.let { return it }
-        synchronized(modelLock) {
+        synchronized(embedderLock) {
             cachedEmbedder?.let { return it }
             val loaded = CampPlusEmbedder.open(modelFile(context, CAMPPLUS_FILE))
             cachedEmbedder = loaded
@@ -633,7 +630,7 @@ object VoiceLockManager {
     }
 
     /** 활성 사용 카운트를 올린 채 임베더를 획득한다. 사용 완료 시 반드시 [releaseEmbedder]를 호출해야 한다. */
-    internal fun retainEmbedder(context: Context): CampPlusEmbedder? = synchronized(modelLock) {
+    internal fun retainEmbedder(context: Context): CampPlusEmbedder? = synchronized(embedderLock) {
         val loaded = cachedEmbedder ?: CampPlusEmbedder.open(modelFile(context, CAMPPLUS_FILE))
             ?.also { cachedEmbedder = it }
         if (loaded != null) activeEmbedderUsers.incrementAndGet()
@@ -677,7 +674,7 @@ object VoiceLockManager {
         if (soc != null && VoxLockQnn.isAvailable) {
             val qnnFile = modelFile(context, qnnChunkFileName(soc))
             if (qnnFile.isFile && qnnFile.length() > MIN_MODEL_BYTES) {
-                synchronized(modelLock) {
+                synchronized(streamLock) {
                     val qnnModel = cachedQnnModel ?: VoxLockQnn.open(context, qnnFile)?.also { cachedQnnModel = it }
                     val runner = qnnModel?.createRunner(voice)
                     if (runner != null) {
@@ -690,7 +687,7 @@ object VoiceLockManager {
         }
         val cpuFile = modelFile(context, CHUNK_FILE)
         if (!cpuFile.isFile || cpuFile.length() <= MIN_MODEL_BYTES) return null
-        synchronized(modelLock) {
+        synchronized(streamLock) {
             val model = cachedChunkModel ?: VoxLockEngine.ChunkModel.open(cpuFile)
                 ?.also { cachedChunkModel = it } ?: return null
             val runner = model.createRunner(voice)
@@ -705,11 +702,13 @@ object VoiceLockManager {
      * 녹음·등록으로 활성 참조가 잡힌 세션은 건드리지 않는다.
      */
     fun trimMemory() {
-        synchronized(modelLock) {
+        synchronized(embedderLock) {
             if (activeEmbedderUsers.get() == 0) {
                 cachedEmbedder?.close()
                 cachedEmbedder = null
             }
+        }
+        synchronized(streamLock) {
             if (activeStreamUsers.get() == 0) {
                 cachedQnnModel?.close()
                 cachedQnnModel = null
@@ -721,9 +720,11 @@ object VoiceLockManager {
     }
 
     fun closeSessions() {
-        synchronized(modelLock) {
+        synchronized(embedderLock) {
             cachedEmbedder?.close()
             cachedEmbedder = null
+        }
+        synchronized(streamLock) {
             cachedQnnModel?.close()
             cachedQnnModel = null
             cachedChunkModel?.close()

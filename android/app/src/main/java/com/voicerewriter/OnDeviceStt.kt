@@ -2,12 +2,16 @@ package com.voicerewriter
 
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.os.Process
 import android.util.Log
+import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -23,6 +27,15 @@ object OnDeviceStt {
     /** 유휴 상태 STT 모델을 자동 언로드하기까지의 대기 시간(10분). */
     internal const val IDLE_UNLOAD_MS = 10 * 60 * 1000L
 
+    /**
+     * 녹음 시작 직후 버블 모핑·초기 발화 캡처·보조 모델 로드와의 CPU/NPU 경합을 줄이기 위한
+     * 백그라운드 STT 사전 예열 지연 시간(ms).
+     */
+    internal const val WARM_ASYNC_DELAY_MS = 380L
+
+    /** 백그라운드 예열 전용 스레드 이름. */
+    internal const val WARM_THREAD_NAME = "OnDeviceStt-warm"
+
     /** 프로세스 전역 `ADSP_LIBRARY_PATH` `setenv` 호출 직렬화용 공통 락. */
     internal val adspEnvLock = Any()
 
@@ -36,11 +49,38 @@ object OnDeviceStt {
     }
 
     private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    internal val warmDispatcher: CoroutineDispatcher = Executors.newSingleThreadExecutor { runnable ->
+        Thread({
+            applyWarmThreadPriority()
+            runnable.run()
+        }, WARM_THREAD_NAME).apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }.asCoroutineDispatcher()
+    internal val warmScope = CoroutineScope(SupervisorJob() + warmDispatcher)
     private val scheduleLock = Any()
     private val warmLock = Any()
     @Volatile private var activeEngine: SpeechEngine? = null
     @Volatile private var idleUnloadJob: Job? = null
     private val inFlightWarmKeys = HashSet<String>()
+
+    internal data class TrimHooks(
+        val releaseWhisper: suspend (minIdleMs: Long) -> Unit = { LocalWhisperStt.releaseIfIdle(it) },
+        val releaseSherpa: suspend (minIdleMs: Long) -> Unit = { LocalSherpaStt.releaseIfIdle(it) },
+        val trimVoiceLock: () -> Unit = { VoiceLockManager.trimMemory() },
+        val trimSileroVad: () -> Unit = { SileroVad.trimMemory() },
+        val trimAudioRecorder: () -> Unit = { AudioRecorder.trimMemory() },
+    )
+
+    private val defaultTrimHooks = TrimHooks()
+
+    /** 백그라운드 STT 예열 스레드 우선순위를 [Process.THREAD_PRIORITY_BACKGROUND]로 best-effort 지정한다. */
+    internal fun applyWarmThreadPriority(
+        setter: (Int) -> Unit = { Process.setThreadPriority(it) },
+    ): Boolean = runCatching {
+        setter(Process.THREAD_PRIORITY_BACKGROUND)
+    }.isSuccess
 
     /**
      * Resolve a stored [Settings.sttModel] to a known on-device model id. A blank or unrecognized
@@ -203,13 +243,14 @@ object OnDeviceStt {
 
     /**
      * 녹음 시작 직후 백그라운드에서 STT 모델을 비동기 예열한다.
-     * 10분 유휴·메모리 압박으로 내려간 모델이 발화 중에 미리 올라오므로, 짧은 발화 종료 후
-     * 변환 대기를 줄인다. 이미 로드돼 있으면 즉시 끝나며, 같은 키 예열이 진행 중이면 중복 실행하지 않는다.
+     * 버블 모핑·초기 발화 캡처·QNN NPU/CPU 경합을 피하기 위해 [WARM_ASYNC_DELAY_MS] 지연 후
+     * [Process.THREAD_PRIORITY_BACKGROUND] 전용 단일 스레드 실행기([warmScope])에서 실행한다.
+     * 이미 로드돼 있으면 즉시 끝나며, 같은 키 예열이 진행 중이면 중복 실행하지 않는다.
      */
     fun warmAsync(context: Context, settings: Settings) {
         val app = context.applicationContext
         val key = warmKeyFor(settings)
-        launchWarmDedup(key, maintenanceScope) {
+        launchWarmDedup(key, warmScope, delayMs = WARM_ASYNC_DELAY_MS) {
             runCatching { warm(app, settings) }
                 .onFailure { Log.w(TAG, "background warm failed", it) }
         }
@@ -221,6 +262,7 @@ object OnDeviceStt {
     internal fun launchWarmDedup(
         key: String,
         scope: CoroutineScope,
+        delayMs: Long = 0L,
         block: suspend () -> Unit,
     ): Boolean {
         synchronized(warmLock) {
@@ -228,6 +270,7 @@ object OnDeviceStt {
         }
         scope.launch {
             try {
+                if (delayMs > 0L) delay(delayMs)
                 block()
             } finally {
                 synchronized(warmLock) {
@@ -271,29 +314,47 @@ object OnDeviceStt {
     fun trimMemory(aggressive: Boolean = false) {
         val active = activeEngine
         maintenanceScope.launch {
-            if (aggressive) {
-                runCatching { LocalWhisperStt.releaseIfIdle() }
-                runCatching { LocalSherpaStt.releaseIfIdle() }
-                runCatching { VoiceLockManager.trimMemory() }
-                runCatching { SileroVad.trimMemory() }
-                runCatching { AudioRecorder.trimMemory() }
-            } else {
-                when (active) {
-                    SpeechEngine.WHISPER -> {
-                        runCatching { LocalSherpaStt.releaseIfIdle() }
-                        runCatching { LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS) }
-                    }
-                    SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> {
-                        runCatching { LocalWhisperStt.releaseIfIdle() }
-                        runCatching { LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS) }
-                    }
-                    null -> {
-                        runCatching { LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS) }
-                        runCatching { LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS) }
-                    }
+            performTrimMemory(aggressive = aggressive, active = active)
+        }
+    }
+
+    internal suspend fun performTrimMemory(
+        aggressive: Boolean,
+        active: SpeechEngine?,
+        hooks: TrimHooks = defaultTrimHooks,
+    ) {
+        if (aggressive) {
+            runCatching { hooks.releaseWhisper(0L) }
+            runCatching { hooks.releaseSherpa(0L) }
+            runCatching { hooks.trimVoiceLock() }
+            runCatching { hooks.trimSileroVad() }
+            runCatching { hooks.trimAudioRecorder() }
+        } else {
+            when (active) {
+                SpeechEngine.WHISPER -> {
+                    runCatching { hooks.releaseSherpa(0L) }
+                    runCatching { hooks.releaseWhisper(IDLE_UNLOAD_MS) }
+                }
+                SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> {
+                    runCatching { hooks.releaseWhisper(0L) }
+                    runCatching { hooks.releaseSherpa(IDLE_UNLOAD_MS) }
+                }
+                null -> {
+                    runCatching { hooks.releaseWhisper(IDLE_UNLOAD_MS) }
+                    runCatching { hooks.releaseSherpa(IDLE_UNLOAD_MS) }
                 }
             }
         }
+    }
+
+    /**
+     * 10분 유휴 언로드 동작: 수백 MB STT 모델과 VoiceLock은 해제하되,
+     * 초경량 Silero VAD(공용·보조)는 첫 터치 콜드 스타트 지연을 줄이기 위해 유지한다.
+     */
+    internal suspend fun performIdleUnload(hooks: TrimHooks = defaultTrimHooks) {
+        runCatching { hooks.releaseWhisper(IDLE_UNLOAD_MS) }
+        runCatching { hooks.releaseSherpa(IDLE_UNLOAD_MS) }
+        runCatching { hooks.trimVoiceLock() }
     }
 
     private suspend fun activateEngine(engine: SpeechEngine) {
@@ -319,11 +380,7 @@ object OnDeviceStt {
             idleUnloadJob?.cancel()
             idleUnloadJob = maintenanceScope.launch {
                 delay(IDLE_UNLOAD_MS)
-                runCatching { LocalWhisperStt.releaseIfIdle(IDLE_UNLOAD_MS) }
-                runCatching { LocalSherpaStt.releaseIfIdle(IDLE_UNLOAD_MS) }
-                runCatching { VoiceLockManager.trimMemory() }
-                runCatching { SileroVad.trimMemory() }
-                runCatching { AudioRecorder.trimMemory() }
+                performIdleUnload()
             }
         }
     }

@@ -103,4 +103,100 @@ class TrimMemoryPolicyTest {
         val b = OnDeviceStt.warmKeyFor(Settings(sttModel = "turbo-acft-npu", sttLanguage = "ko", npuDiagnostics = true))
         assertFalse(a == b)
     }
+
+    @Test
+    fun `10분 유휴 언로드는 STT와 VoiceLock만 해제하고 초경량 SileroVad는 유지한다`() = runBlocking {
+        var whisperIdleArg: Long? = null
+        var sherpaIdleArg: Long? = null
+        var voiceLockTrimmed = 0
+        var sileroTrimmed = 0
+        var recorderTrimmed = 0
+
+        val hooks = OnDeviceStt.TrimHooks(
+            releaseWhisper = { whisperIdleArg = it },
+            releaseSherpa = { sherpaIdleArg = it },
+            trimVoiceLock = { voiceLockTrimmed++ },
+            trimSileroVad = { sileroTrimmed++ },
+            trimAudioRecorder = { recorderTrimmed++ },
+        )
+
+        OnDeviceStt.performIdleUnload(hooks)
+
+        assertEquals(OnDeviceStt.IDLE_UNLOAD_MS, whisperIdleArg)
+        assertEquals(OnDeviceStt.IDLE_UNLOAD_MS, sherpaIdleArg)
+        assertEquals(1, voiceLockTrimmed)
+        assertEquals(0, sileroTrimmed)
+        assertEquals(0, recorderTrimmed)
+    }
+
+    @Test
+    fun `공격적 메모리 회수에서만 공용·보조 SileroVad까지 함께 해제한다`() = runBlocking {
+        var whisperIdleArg: Long? = null
+        var sherpaIdleArg: Long? = null
+        var voiceLockTrimmed = 0
+        var sileroTrimmed = 0
+        var recorderTrimmed = 0
+
+        val hooks = OnDeviceStt.TrimHooks(
+            releaseWhisper = { whisperIdleArg = it },
+            releaseSherpa = { sherpaIdleArg = it },
+            trimVoiceLock = { voiceLockTrimmed++ },
+            trimSileroVad = { sileroTrimmed++ },
+            trimAudioRecorder = { recorderTrimmed++ },
+        )
+
+        // 비공격적 회수는 VAD·VoiceLock을 건드리지 않는다.
+        OnDeviceStt.performTrimMemory(aggressive = false, active = SpeechEngine.WHISPER, hooks = hooks)
+        assertEquals(OnDeviceStt.IDLE_UNLOAD_MS, whisperIdleArg)
+        assertEquals(0L, sherpaIdleArg)
+        assertEquals(0, voiceLockTrimmed)
+        assertEquals(0, sileroTrimmed)
+        assertEquals(0, recorderTrimmed)
+
+        // 공격적 회수에서는 STT·VoiceLock·공용/보조 SileroVad를 모두 해제한다.
+        OnDeviceStt.performTrimMemory(aggressive = true, active = SpeechEngine.WHISPER, hooks = hooks)
+        assertEquals(0L, whisperIdleArg)
+        assertEquals(0L, sherpaIdleArg)
+        assertEquals(1, voiceLockTrimmed)
+        assertEquals(1, sileroTrimmed)
+        assertEquals(1, recorderTrimmed)
+    }
+
+    @Test
+    fun `비동기 사전 예열은 350~400ms 지연과 중복 방지를 유지하며 전용 저우선순위 스레드에서 실행된다`() = runBlocking {
+        assertTrue(OnDeviceStt.WARM_ASYNC_DELAY_MS in 350L..400L)
+
+        var appliedPriority: Int? = null
+        assertTrue(OnDeviceStt.applyWarmThreadPriority { appliedPriority = it })
+        assertEquals(android.os.Process.THREAD_PRIORITY_BACKGROUND, appliedPriority)
+        assertFalse(OnDeviceStt.applyWarmThreadPriority { throw SecurityException("denied") })
+
+        val ranOnThread = CompletableDeferred<Pair<String, Int>>()
+        val startNs = System.nanoTime()
+        val first = OnDeviceStt.launchWarmDedup(
+            key = "delayed-warm-test",
+            scope = OnDeviceStt.warmScope,
+            delayMs = 80L,
+        ) {
+            ranOnThread.complete(Thread.currentThread().name to Thread.currentThread().priority)
+        }
+        assertTrue(first)
+        // 지연 대기 중에도 동일 키 중복 실행은 차단된다.
+        assertFalse(
+            OnDeviceStt.launchWarmDedup(
+                key = "delayed-warm-test",
+                scope = OnDeviceStt.warmScope,
+                delayMs = 80L,
+            ) {},
+        )
+
+        val (threadName, threadPriority) = ranOnThread.await()
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertTrue("expected delay >= 60ms, was ${elapsedMs}ms", elapsedMs >= 60L)
+        assertTrue(
+            "expected thread starting with ${OnDeviceStt.WARM_THREAD_NAME}, was $threadName",
+            threadName.startsWith(OnDeviceStt.WARM_THREAD_NAME),
+        )
+        assertEquals(Thread.MIN_PRIORITY, threadPriority)
+    }
 }

@@ -16,9 +16,15 @@ import android.media.MicrophoneDirection
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -119,6 +125,115 @@ class AudioRecorder(private val context: Context) {
         // A second Silero for the microphone's speaker gate under voice isolation; one take at a time.
         @Volatile private var secondVadInstance: SileroVad? = null
         private val activeSecondVadUsers = AtomicInteger(0)
+
+        /** 녹음 시작 시 VoxLock과 보조 VAD·CAM++ 게이트를 병렬 로드하기 위한 경량 데몬 실행기. */
+        private val auxLoadExecutor: ExecutorService = ThreadPoolExecutor(
+            0,
+            2,
+            30L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+            { runnable ->
+                Thread(runnable, "AudioRecorder-aux").apply { isDaemon = true }
+            },
+            ThreadPoolExecutor.CallerRunsPolicy(),
+        )
+
+        /** 캡처 워커 스레드의 스케줄링 우선순위를 [Process.THREAD_PRIORITY_URGENT_AUDIO]로 best-effort 상향한다. */
+        internal fun applyCaptureThreadPriority(
+            setter: (Int) -> Unit = { Process.setThreadPriority(it) },
+        ): Boolean = runCatching {
+            setter(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        }.isSuccess
+
+        internal data class ParallelAuxLoadResult<V, S, G>(
+            val voxStream: V?,
+            val secondVad: S?,
+            val gate: G?,
+        )
+
+        /**
+         * 녹음 시작 직후(`rec.startRecording()` 이후) VoxLock 스트림과 보조 VAD·CAM++ 게이트를 병렬로 연다.
+         * 취소 또는 어느 한쪽의 예외 발생 시 이미 획득한 모든 리소스를 누수 없이 정리한다.
+         */
+        internal fun <V, S, G> loadAuxModelsInParallel(
+            isolating: Boolean,
+            hasMainVad: Boolean,
+            needGate: Boolean,
+            isCancelled: () -> Boolean,
+            openVoxLock: () -> V?,
+            closeVoxLock: (V) -> Unit,
+            openSecondVad: () -> S?,
+            releaseSecondVad: (S) -> Unit,
+            openGateHandle: () -> G?,
+            releaseGateHandle: (G) -> Unit,
+            executor: ExecutorService = auxLoadExecutor,
+        ): ParallelAuxLoadResult<V, S, G> {
+            if (!isolating) {
+                if (isCancelled()) return ParallelAuxLoadResult(null, null, null)
+                val gate = if (needGate && hasMainVad) openGateHandle() else null
+                if (isCancelled()) {
+                    if (gate != null) runCatching { releaseGateHandle(gate) }
+                    return ParallelAuxLoadResult(null, null, null)
+                }
+                return ParallelAuxLoadResult(null, null, gate)
+            }
+
+            val voxFuture = executor.submit(Callable { openVoxLock() })
+            var localVad: S? = null
+            var localGate: G? = null
+            var localError: Throwable? = null
+            try {
+                if (hasMainVad && !isCancelled()) {
+                    localVad = openSecondVad()
+                }
+                if (needGate && hasMainVad && !isCancelled()) {
+                    localGate = openGateHandle()
+                }
+            } catch (t: Throwable) {
+                localError = t
+            }
+
+            var voxStream: V? = null
+            var voxError: Throwable? = null
+            try {
+                voxStream = voxFuture.get()
+            } catch (e: ExecutionException) {
+                voxError = e.cause ?: e
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                voxError = e
+            } catch (t: Throwable) {
+                voxError = t
+            }
+
+            val error = localError ?: voxError
+            if (error != null || isCancelled()) {
+                if (voxStream != null) runCatching { closeVoxLock(voxStream) }
+                if (localVad != null) runCatching { releaseSecondVad(localVad) }
+                if (localGate != null) runCatching { releaseGateHandle(localGate) }
+                if (error != null) throw error
+                return ParallelAuxLoadResult(null, null, null)
+            }
+
+            val watching = voxStream != null && hasMainVad
+            if (watching) {
+                if (localVad == null && localGate != null) {
+                    runCatching { releaseGateHandle(localGate) }
+                    localGate = null
+                }
+            } else {
+                if (localVad != null) {
+                    runCatching { releaseSecondVad(localVad) }
+                    localVad = null
+                }
+                if (!(voxStream == null && needGate && hasMainVad) && localGate != null) {
+                    runCatching { releaseGateHandle(localGate) }
+                    localGate = null
+                }
+            }
+            return ParallelAuxLoadResult(voxStream, localVad, localGate)
+        }
 
         private fun retainSecondVad(context: Context): SileroVad? = synchronized(this) {
             val inst = secondVadInstance?.takeUnless { it.isClosed }
@@ -711,18 +826,29 @@ class AudioRecorder(private val context: Context) {
         return take
     }
 
-    /** The speaker gate over [audio], or null without an enrolled voice. */
-    private fun openGate(
-        vadAutoStop: Boolean,
-        label: String,
-        preferredSlot: VoiceLockManager.ProfileSlot,
-        audio: (Int, Int) -> ShortArray,
-    ): SpeakerGateSession? {
+    private data class GateHandle(
+        val slot: VoiceLockManager.ProfileSlot,
+        val enrolled: FloatArray,
+        val embedder: CampPlusEmbedder,
+    )
+
+    /** 등록된 임베딩과 CAM++ 임베더 참조를 획득한다(호출부에서 세션 생성 또는 [VoiceLockManager.releaseEmbedder] 책임). */
+    private fun acquireGateHandle(preferredSlot: VoiceLockManager.ProfileSlot): GateHandle? {
         val (resolvedSlot, enrolled) = VoiceLockManager.getEnrolledEmbeddingFor(context, preferredSlot) ?: return null
         val embedder = VoiceLockManager.retainEmbedder(context) ?: return null
-        lastVoiceProfileSlot = resolvedSlot
+        return GateHandle(resolvedSlot, enrolled, embedder)
+    }
+
+    /** 획득한 [GateHandle]을 [audio] 위에서 동작하는 [SpeakerGateSession]으로 연결한다. */
+    private fun buildGateSession(
+        handle: GateHandle,
+        vadAutoStop: Boolean,
+        label: String,
+        audio: (Int, Int) -> ShortArray,
+    ): SpeakerGateSession {
+        lastVoiceProfileSlot = handle.slot
         return SpeakerGateSession(
-            scorer = { start, len -> embedder.scoreSimilarity(enrolled, WavIo.toFloats(audio(start, start + len))) },
+            scorer = { start, len -> handle.embedder.scoreSimilarity(handle.enrolled, WavIo.toFloats(audio(start, start + len))) },
             vadAutoStop = vadAutoStop,
             hangoverSamples = hangoverSamples,
             label = label,
@@ -1089,9 +1215,27 @@ class AudioRecorder(private val context: Context) {
                 QuietSpeechDetector(hangoverSamples, MIN_SPEECH_SAMPLES)
             } else null
 
-            voxLockStream = if (isolating) {
-                VoiceLockManager.openVoxLockStream(context, preferredSlot)
-            } else null
+            val needGate = speakerGate && !quiet && !rawCaptureOnly
+            val aux = loadAuxModelsInParallel(
+                isolating = isolating,
+                hasMainVad = vad != null,
+                needGate = needGate,
+                isCancelled = { isCancelledDuringStart() },
+                openVoxLock = { VoiceLockManager.openVoxLockStream(context, preferredSlot) },
+                closeVoxLock = { it.close() },
+                openSecondVad = { retainSecondVad(context) },
+                releaseSecondVad = { releaseSecondVad() },
+                openGateHandle = { acquireGateHandle(preferredSlot) },
+                releaseGateHandle = { VoiceLockManager.releaseEmbedder() },
+            )
+            if (isCancelledDuringStart()) {
+                aux.voxStream?.let { runCatching { it.close() } }
+                aux.secondVad?.let { releaseSecondVad() }
+                aux.gate?.let { VoiceLockManager.releaseEmbedder() }
+                cleanupStartFailure(rec)
+                return
+            }
+            voxLockStream = aux.voxStream
             keepSpeechFlags = vad != null && !quiet && !rawCaptureOnly
             val watching = voxLockStream != null && vad != null
             isolationWatch = if (watching) IsolationWatch() else null
@@ -1102,18 +1246,20 @@ class AudioRecorder(private val context: Context) {
             // 일반 모드에서는 원음에 직접 speakerGateSession을 돌린다.
             // 내 목소리만(VoxLock) 모드에서는 분리 출력의 음색 변형으로 CAM++ 점수가 흔들리지 않도록
             // 원음 쪽 micGate 하나만 열어 2차 마스킹·자동 중지·원음 자동 전환을 모두 담당한다.
-            speakerGateSession = if (speakerGate && voxLockStream == null && !quiet && !rawCaptureOnly && vad != null) {
-                openGate(vadAutoStop, "mic", preferredSlot) { start, end -> rawCopy(start, end) }
+            speakerGateSession = if (needGate && voxLockStream == null && vad != null) {
+                aux.gate?.let { buildGateSession(it, vadAutoStop, "mic") { start, end -> rawCopy(start, end) } }
             } else null
             micVad = if (watching) {
-                retainSecondVad(context)?.also {
+                aux.secondVad?.also {
                     synchronized(lifecycleLock) { holdsSecondVad = true }
                     it.reset()
                 }
             } else null
-            micGate = if (speakerGate && micVad != null) {
-                openGate(vadAutoStop = vadAutoStop, label = "mic-gate", preferredSlot = preferredSlot) { start, end ->
-                    micOrRawCopy(start, end)
+            micGate = if (needGate && micVad != null) {
+                aux.gate?.let {
+                    buildGateSession(it, vadAutoStop = vadAutoStop, label = "mic-gate") { start, end ->
+                        micOrRawCopy(start, end)
+                    }
                 }
             } else null
 
@@ -1134,7 +1280,8 @@ class AudioRecorder(private val context: Context) {
                 return
             }
 
-            worker = Thread {
+            worker = Thread({
+                applyCaptureThreadPriority()
                 val buf = ShortArray(frame)
                 val voxFloatBuf = FloatArray(frame)
                 var vadInst = vad
@@ -1313,7 +1460,7 @@ class AudioRecorder(private val context: Context) {
                         onAutoStop?.let { cb -> mainHandler.post { cb() } }
                     }
                 }
-            }.also {
+            }, "AudioRecorder-capture").also {
                 synchronized(lifecycleLock) { starting = false }
                 it.start()
             }

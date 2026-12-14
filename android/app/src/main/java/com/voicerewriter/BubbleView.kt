@@ -125,10 +125,17 @@ class BubbleView(context: Context) : View(context) {
         fun widthDpFor(state: State): Float =
             if (state == State.LISTENING || state == State.COPIED) WIDTH_PILL_DP else WIDTH_SMALL_DP
 
-        private const val BAR_COUNT = 6
+        internal const val BAR_COUNT = 6
 
         /** Shortest a waveform bar may draw, as a fraction of its full height. See [pushAmplitude]. */
-        private const val QUIET_BAR = 0.20f
+        internal const val QUIET_BAR = 0.20f
+
+        /**
+         * 초기 [State.LISTENING] 진입 시 정적 파형 패턴.
+         * 모핑 직후 무음([QUIET_BAR])이 밀려 들어올 때 높은 막대가 급락·튀는 현상을 막기 위해
+         * [QUIET_BAR] 이상 0.26f 이하의 낮은 패턴을 유지한다.
+         */
+        internal val INITIAL_BARS = floatArrayOf(0.20f, 0.23f, 0.26f, 0.22f, 0.25f, 0.21f)
 
         /** Listening 그라디언트 방향 벡터(CSS 140deg). */
         private val LISTEN_DX = sin(Math.toRadians(140.0)).toFloat()
@@ -327,10 +334,9 @@ class BubbleView(context: Context) : View(context) {
         resetBars()
     }
 
-    /** The resting waveform from the design, so the pill never opens on a flat line. */
+    /** Low resting waveform near [QUIET_BAR], so incoming silence doesn't cause a sudden drop. */
     private fun resetBars() {
-        val rest = floatArrayOf(0.40f, 0.73f, 1.00f, 0.67f, 0.87f, 0.47f)
-        for (i in 0 until BAR_COUNT) bars[i] = rest[i]
+        for (i in 0 until BAR_COUNT) bars[i] = INITIAL_BARS[i]
     }
 
     /**
