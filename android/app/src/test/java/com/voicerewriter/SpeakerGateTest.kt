@@ -363,6 +363,42 @@ class SpeakerGateTest {
         assertEquals(0.toShort(), res.samples[(12.8 * sr).toInt()])
     }
 
+    /**
+     * 2026-12-14 폰 로그(bt_sco EV6, 77.4s) 재현: VoxLock 정상 통과 중 앞 세그먼트는 0.35 이상을
+     * 넘겼지만 마지막 5.5s 세그먼트 최고점이 0.29로 떨어졌을 때, trimTails=false 보조 게이트가
+     * maskStreamingChunk와 같은 fallbackSim(0.25) 기준으로 마지막 세그먼트를 보존하고
+     * 확실한 타인 세그먼트(< 0.25)만 마스킹해야 한다.
+     */
+    @Test fun `trimTails가 false일 때 앞 세그먼트 통과 후 0_25에서 0_34 사이 꼬리 세그먼트도 보존하고 0_25 미만만 마스킹한다`() {
+        val total = 15 * sr
+        val pcm = makeConstantPcm(total, amp = 2600)
+        val firstSeg = (0.3 * sr).toInt() to (3.5 * sr).toInt()
+        val otherSeg = (5.0 * sr).toInt() to (7.5 * sr).toInt()
+        val tailSeg = (9.0 * sr).toInt() to (14.0 * sr).toInt()
+        val probs = probsForIntervals(total, firstSeg, otherSeg, tailSeg)
+        val segs = SpeakerGate.activeSegments(probs, total)
+        assertEquals(3, segs.size)
+
+        val scored = ArrayList<SpeakerGate.ScoredWindow>()
+        for (seg in segs) {
+            scored += SpeakerGate.scoreSegment(seg.start, seg.end) { start, _ ->
+                val sec = start.toFloat() / sr
+                when {
+                    sec < 4.0f -> 0.42f // 앞 본인 세그먼트 (>= 0.35)
+                    sec < 8.0f -> 0.11f // 타인 세그먼트 (< 0.25)
+                    sec < 13.0f -> 0.20f // 마지막 본인 세그먼트 대부분 저점수
+                    else -> 0.29f // 마지막 창 최고점 0.29 (0.25..0.34)
+                }
+            }
+        }
+
+        val res = SpeakerGate.applyGateMask(pcm, probs, scored, trimTails = false)
+        assertEquals(2, res.keepRanges.size)
+        assertEquals(2600.toShort(), res.samples[(1.8 * sr).toInt()])
+        assertEquals(0.toShort(), res.samples[(6.2 * sr).toInt()])
+        assertEquals(2600.toShort(), res.samples[(12.5 * sr).toInt()])
+    }
+
     @Test fun `규칙 B 꼬리 트리밍은 경계 확장에 fallbackSim 히스테리시스를 써 저점수 본인 앞뒤를 살린다`() {
         val total = 6 * sr
         val pcm = makeConstantPcm(total, amp = 2200)

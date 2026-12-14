@@ -257,9 +257,13 @@ object SpeakerGate {
                 bestFallbackIdx = idx
             }
 
-            if (hasTargetHit) {
+            val keepSeg = if (trimTails) hasTargetHit else segMaxSim >= edgeSim
+            if (keepSeg) {
                 if (!trimTails) {
-                    // VoxLock이 이미 1차 분리를 수행한 세그먼트는 앞뒤를 원음 CAM++로 자르지 않고 전체 보존한다.
+                    // VoxLock이 이미 1차 분리를 수행한 세그먼트는 maskStreamingChunk와 같은
+                    // edgeSim(min(threshold, fallbackSim)) 기준으로 유지하고 앞뒤 꼬리도 자르지 않는다.
+                    // (차량 블루투스 등에서 앞 세그먼트가 0.35를 넘은 뒤 마지막 세그먼트가 0.25..0.34로
+                    // 떨어졌을 때 종료 직후 통삭제되어 꼬리 조각이 sound 0.00s로 스킵되는 현상 방지)
                     rawRanges.add(seg)
                 } else {
                     // 규칙 B: 혼합 세그먼트의 앞뒤 확실한 비타겟 꼬리(< edgeSim)만 자르고 내부는 온전히 보존한다.
