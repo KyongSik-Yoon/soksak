@@ -3,6 +3,9 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-16 — 방금 말 고치기 창이 속삭 메인 앱을 함께 끌어올리던 문제 수정 (`4108855`, build-224)
+- `FixDictationActivity`에 `android:taskAffinity=""`와 `launchMode="singleTask"`를 지정하고 재진입(`onNewIntent`)·종료(`finishAndRemoveTask`) 및 알림 `FLAG_ACTIVITY_NEW_TASK`를 정리해, 속삭 앱이 백그라운드에 살아 있어도 버블·알림의 "방금 말 고치기"가 항상 현재 사용 중인 앱 위에만 플로팅되도록 수정했다(`UiGuardTest`에 반투명 액티비티 태스크 분리 가드 추가). **폰 확인 전.**
+
 ## 2026-12-11 — `IsolationWatch.lostVoice` 배경 소음 30% 비율 오판 완화 및 `mid-speech drop` 재조임 보류 결정
 - 사용자 폰 로그(SM-S948N, 폰 자체 유튜브 재생 중 `focus=off` 상태에서 `내 목소리만` ON, 09:52:31 3.7초): 마이크 원음(`-18dB`, 3.6초 내내 유튜브 소리)에서 VoxLock이 `-31dB`(-13dB 감쇠)로 본인 말 `0.83초`를 정상 분리해냈지만, `0.8 / 3.6 = 22% < 30% (LOST_HEARD_SHARE)` 조건에 걸려 `IsolationWatch.lostVoice()`가 분리 결과를 버리고 유튜브가 섞인 원음 3.7초 전체로 폴백했다.
 - **반영(1번)**: `IsolationWatch.lostVoice()`의 30% 비율 규칙에 `longestRun < CLEAR_SPEECH_RUN_S (0.5초)` 조건을 추가해, 분리 출력에 0.5초 이상 연속된 정상 말소리가 잡혔다면 배경 소음이 길어 비율이 30% 미만으로 떨어져도 분리 결과를 버리지 않도록 완화했다(`unheard >= 0.5초` 규칙은 그대로 유지). 부작용이 매우 작아 바로 반영. 단위 테스트(`IsolationWatchTest`) 추가. **폰 확인 전.**
