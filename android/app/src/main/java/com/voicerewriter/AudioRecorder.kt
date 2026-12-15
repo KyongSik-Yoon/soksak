@@ -79,6 +79,30 @@ class AudioRecorder(private val context: Context) {
         }
 
         /**
+         * 짧은 발화 등에서 녹음 중 원음 전환이 일어나기 전에 종료됐으나, VoxLock 분리 출력이
+         * 원음 대비 과도하게 감쇠(RMS -10dB 이상, 피크 -5dB 이상 동반 저하 및 분리 RMS -36dB 이하)되고
+         * 말소리 구간 일부까지 유실된 경우 원음+화자 게이트로 폴백할지 판정한다.
+         */
+        internal fun isOverAttenuatedIsolation(
+            micRmsDb: Int,
+            isoRmsDb: Int,
+            micPeakDb: Int,
+            isoPeakDb: Int,
+            micSoundSeconds: Double,
+            isolatedSpeechSeconds: Double,
+            hasTargetVoice: Boolean,
+        ): Boolean {
+            if (!hasTargetVoice) return false
+            if (micSoundSeconds < IsolationWatch.LOST_MIN_SOUND_S) return false
+            val rmsDropDb = micRmsDb - isoRmsDb
+            val peakDropDb = micPeakDb - isoPeakDb
+            return rmsDropDb >= 10 &&
+                peakDropDb >= 5 &&
+                isoRmsDb <= -36 &&
+                isolatedSpeechSeconds < micSoundSeconds * 0.85
+        }
+
+        /**
          * Peak sample value treated as "full" by the level meters.
          *
          * Measured, not guessed: a real 5.3s dictation recorded through this class peaks at 3592
@@ -1688,21 +1712,29 @@ class AudioRecorder(private val context: Context) {
 
         // Was the microphone itself quiet, or did voice isolation take the voice out? Speaking
         // with a flat waveform and nothing recognized looks the same from outside (2026-11-23).
+        var micRmsDb = -99
+        var micPeakDb = -99
+        var isoRmsDb = -99
+        var isoPeakDb = -99
         if (micN > 0) {
             lastClippedRatio = (micClipped.toDouble() / micN).toFloat()
             fun db(sq: Double, n: Long) = if (n == 0L) -99 else (10 * kotlin.math.log10(maxOf(sq / n, 1e-3) / (32768.0 * 32768.0))).toInt()
             fun peakDb(p: Int) = (20 * kotlin.math.log10(maxOf(p, 1) / 32768.0)).toInt()
+            micRmsDb = db(micSq, micN)
+            micPeakDb = peakDb(micPeak)
+            isoRmsDb = db(isoSq, isoN)
+            isoPeakDb = peakDb(isoPeak)
             val isoNote = when {
-                voxLockStream != null -> " isolated rms=${db(isoSq, isoN)}dB peak=${peakDb(isoPeak)}dB, slowest isolation run ${voxMaxMs}ms, clock %.1fs".format((android.os.SystemClock.elapsedRealtime() - startedAtMs) / 1000.0)
-                switchedToMic -> " switched-to-mic (before switch: isolated rms=${db(isoSq, isoN)}dB peak=${peakDb(isoPeak)}dB, slowest ${voxMaxMs}ms), clock %.1fs".format((android.os.SystemClock.elapsedRealtime() - startedAtMs) / 1000.0)
+                voxLockStream != null -> " isolated rms=${isoRmsDb}dB peak=${isoPeakDb}dB, slowest isolation run ${voxMaxMs}ms, clock %.1fs".format((android.os.SystemClock.elapsedRealtime() - startedAtMs) / 1000.0)
+                switchedToMic -> " switched-to-mic (before switch: isolated rms=${isoRmsDb}dB peak=${isoPeakDb}dB, slowest ${voxMaxMs}ms), clock %.1fs".format((android.os.SystemClock.elapsedRealtime() - startedAtMs) / 1000.0)
                 else -> ""
             }
             Log.i(
                 "AudioRecorder",
                 "take level: %.1fs mic rms=%ddB peak=%ddB clipped=%.1f%%".format(
                     micN / SAMPLE_RATE.toDouble(),
-                    db(micSq, micN),
-                    peakDb(micPeak),
+                    micRmsDb,
+                    micPeakDb,
                     lastClippedRatio * 100f,
                 ) + isoNote,
             )
@@ -1756,7 +1788,18 @@ class AudioRecorder(private val context: Context) {
         val full: ShortArray
         val gate: SpeakerGateSession?
         val mGate: SpeakerGateSession?
-        val lostVoice = !switchedToMic && isolationWatch?.lostVoice() == true
+        val watch = isolationWatch
+        val lostVoice = !switchedToMic && watch?.lostVoice() == true
+        val overAttenuated = !switchedToMic && !lostVoice && watch != null && isoN > 0 && isOverAttenuatedIsolation(
+            micRmsDb = micRmsDb,
+            isoRmsDb = isoRmsDb,
+            micPeakDb = micPeakDb,
+            isoPeakDb = isoPeakDb,
+            micSoundSeconds = watch.micSoundSeconds,
+            isolatedSpeechSeconds = watch.isolatedSpeechSeconds,
+            hasTargetVoice = micGate?.hasTargetVoice() == true,
+        )
+        val needMicFallback = lostVoice || overAttenuated
         val micFallback: ShortArray?
         synchronized(pcmLock) {
             full = pcm.copyOf(pcmLen)
@@ -1764,14 +1807,14 @@ class AudioRecorder(private val context: Context) {
             speakerGateSession = null
             mGate = micGate
             micGate = null
-            micFallback = if (lostVoice) micPcm.copyOf(micPcmLen) else null
+            micFallback = if (needMicFallback) micPcm.copyOf(micPcmLen) else null
             // micPcm은 종료 이후 다시 읽지 않으므로 즉시 해제하고, 스트리밍 소비자가 없으면 pcm도 바로 비운다.
             releaseBuffersLocked(keepPcm = streamingAttached && !rawCaptureOnlyMode)
         }
         val total = full.size
 
-        // 녹음 중 원음 전환이 안 일어났더라도 종료 시점에 목소리를 잃은 것으로 판정되면 원음+게이트로 폴백한다.
-        if (lostVoice) {
+        // 녹음 중 원음 전환이 안 일어났더라도 종료 시점에 목소리를 잃었거나 과감쇠로 판정되면 원음+게이트로 폴백한다.
+        if (needMicFallback) {
             val mic = micFallback ?: ShortArray(0)
             if (mGate == null) {
                 Log.i("AudioRecorder", "isolation lost the voice; no speaker gate, so the isolated audio stays")
@@ -1779,7 +1822,14 @@ class AudioRecorder(private val context: Context) {
                 gate?.discard()
                 isolationFellBack = true
                 synchronized(pcmLock) { releaseBuffersLocked(keepPcm = false) }
-                Log.i("AudioRecorder", "isolation lost the voice: transcribing the microphone through the speaker gate")
+                if (overAttenuated) {
+                    Log.i(
+                        "AudioRecorder",
+                        "isolation over-attenuated (mic=${micRmsDb}dB/${micPeakDb}dB vs iso=${isoRmsDb}dB/${isoPeakDb}dB): transcribing the microphone through the speaker gate",
+                    )
+                } else {
+                    Log.i("AudioRecorder", "isolation lost the voice: transcribing the microphone through the speaker gate")
+                }
                 return gated(mGate, mic, updateStreamingPcm = false)
             }
         }

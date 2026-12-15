@@ -604,22 +604,53 @@ class OpenWisprAccessibilityService : AccessibilityService() {
                 val n = queue.removeFirst()
                 seen++
                 if (n.isEditable && n.isVisibleToUser && n.isEnabled && !n.isPassword) {
-                    fields += n
+                    if (!AutoEnter.isBrowserAddressBar(n.viewIdResourceName)) {
+                        fields += n
+                        continue
+                    }
+                    if (n !== root) recycleSafely(n)
                     continue
                 }
                 for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
                 if (n !== root) recycleSafely(n)
             }
-            val pick = AutoEnter.pickField(fields.size) { idx ->
-                val fb = android.graphics.Rect().also { r -> fields[idx].getBoundsInScreen(r) }
-                val sendBtn = findSendButton(fields[idx], root, fb) ?: trailingUnnamedButton(fields[idx], fb)
-                val found = sendBtn != null
-                if (sendBtn != null && sendBtn.first !== fields[idx] && sendBtn.first !== root) {
-                    recycleSafely(sendBtn.first)
+            val matches = if (fields.size <= 1) {
+                List(fields.size) { null }
+            } else {
+                fields.map { field ->
+                    val fb = android.graphics.Rect().also { r -> field.getBoundsInScreen(r) }
+                    val sendBtn = findSendButton(field, root, fb) ?: trailingUnnamedButton(field, fb)
+                    if (sendBtn == null) {
+                        null
+                    } else {
+                        val sb = android.graphics.Rect().also { r -> sendBtn.first.getBoundsInScreen(r) }
+                        if (sendBtn.first !== field && sendBtn.first !== root) {
+                            recycleSafely(sendBtn.first)
+                        }
+                        val dx = (sb.centerX() - fb.centerX()).toLong()
+                        val dy = (sb.centerY() - fb.centerY()).toLong()
+                        AutoEnter.SendMatch(
+                            buttonKey = "${sb.left},${sb.top},${sb.right},${sb.bottom}",
+                            distanceSq = dx * dx + dy * dy,
+                        )
+                    }
                 }
-                found
             }
-            Log.i(TAG, "fields on screen in $pkg: ${fields.size}, picked ${pick?.index} enter=${pick?.enter}")
+            val pick = AutoEnter.pickFieldBySend(matches)
+            val details = if (fields.isNotEmpty()) {
+                fields.mapIndexed { i, f ->
+                    val cls = f.className?.toString()?.substringAfterLast('.').orEmpty()
+                    val id = f.viewIdResourceName?.substringAfter(":id/", f.viewIdResourceName ?: "") ?: "-"
+                    val m = matches[i]
+                    val sendInfo = if (m != null) "send=${m.buttonKey}@${m.distanceSq}" else "send=none"
+                    "#$i($cls id=$id ${boundsOf(f)} $sendInfo)"
+                }.joinToString("; ")
+            } else ""
+            Log.i(
+                TAG,
+                "fields on screen in $pkg: ${fields.size}, picked ${pick?.index} enter=${pick?.enter}" +
+                    if (details.isNotEmpty()) " [$details]" else "",
+            )
             if (pick == null) {
                 lastAttempt = if (fields.isEmpty()) "no field on screen in $pkg" else "${fields.size} fields on screen in $pkg, none clearly the one"
                 return null

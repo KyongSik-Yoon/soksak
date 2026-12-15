@@ -158,6 +158,27 @@ object AutoEnter {
     class FieldPick(val index: Int, val enter: Boolean)
 
     /**
+     * A send button matched beside a screen field: [buttonKey] identifies the physical button
+     * (e.g. its screen bounds) so multiple fields near the same button compete by [distanceSq]
+     * instead of both claiming it and cancelling each other out.
+     */
+    data class SendMatch(val buttonKey: String, val distanceSq: Long)
+
+    private val BROWSER_ADDRESS_BAR_IDS = setOf(
+        "url_bar",
+        "location_bar",
+        "search_box_text",
+        "mozac_browser_toolbar_url_view",
+        "url_field",
+    )
+
+    /** 브라우저 상단 주소창 등 웹 본문 입력란이 아닌 크롬/브라우저 자체 입력창 여부. */
+    fun isBrowserAddressBar(viewId: String?): Boolean {
+        val id = viewId?.substringAfter(":id/", "")?.lowercase().orEmpty()
+        return id.isNotEmpty() && id in BROWSER_ADDRESS_BAR_IDS
+    }
+
+    /**
      * With the bubble always shown and the keyboard down, a dictation goes into the text field on
      * screen. One field: that one, and Auto Enter may send it. Several: the only one with a send
      * button beside it (a chat composer under a search box), text only — the user did not pick it,
@@ -169,6 +190,27 @@ object AutoEnter {
         if (count == 1) return FieldPick(0, enter = true)
         val withSend = (0 until count).filter(hasSend)
         return if (withSend.size == 1) FieldPick(withSend[0], enter = false) else null
+    }
+
+    /**
+     * 여러 입력창이 같은 전송 버튼([SendMatch.buttonKey])을 중복 매칭할 때 각 전송 버튼을
+     * 가장 가까운 입력창 1개에만 귀속시켜(동률이면 귀속 안 함) 유일한 승자를 고른다.
+     */
+    fun pickFieldBySend(matches: List<SendMatch?>): FieldPick? {
+        val count = matches.size
+        if (count <= 0) return null
+        if (count == 1) return FieldPick(0, enter = true)
+        val byButton = LinkedHashMap<String, MutableList<Pair<Int, Long>>>()
+        matches.forEachIndexed { idx, m ->
+            if (m != null) byButton.getOrPut(m.buttonKey) { mutableListOf() }.add(idx to m.distanceSq)
+        }
+        val winners = mutableListOf<Int>()
+        for ((_, claimants) in byButton) {
+            val minDist = claimants.minOf { it.second }
+            val closest = claimants.filter { it.second == minDist }
+            if (closest.size == 1) winners += closest[0].first
+        }
+        return if (winners.size == 1) FieldPick(winners[0], enter = false) else null
     }
 
     /**

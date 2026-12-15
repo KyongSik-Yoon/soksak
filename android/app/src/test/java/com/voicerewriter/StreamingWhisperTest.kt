@@ -233,10 +233,35 @@ class StreamingWhisperTest {
 
     @Test fun `skipReasonForSpeechChunks는 전체 배열 복사 없는 청크 수 판정과 동일하게 동작한다`() {
         val sr = 16000
-        assertNotNull(StreamingWhisper.skipReasonForSpeechChunks(sr / 10, 10, trusted = true))
+        // VAD 신뢰 가능 + 말소리 청크 충분 + 약한 말꼬리(0.10s > 0)는 살린다.
+        assertNull(StreamingWhisper.skipReasonForSpeechChunks(sr / 10, 10, trusted = true))
+        // 완전 무음(0 마스킹 등)은 VAD 청크가 있어도 건너뛴다.
+        assertNotNull(StreamingWhisper.skipReasonForSpeechChunks(0, 10, trusted = true))
         assertNull(StreamingWhisper.skipReasonForSpeechChunks(sr, null, trusted = true))
         assertNull(StreamingWhisper.skipReasonForSpeechChunks(sr, 0, trusted = false))
+        assertNotNull(StreamingWhisper.skipReasonForSpeechChunks(sr / 10, 10, trusted = false))
         assertNotNull(StreamingWhisper.skipReasonForSpeechChunks(sr, 2, trusted = true))
         assertNull(StreamingWhisper.skipReasonForSpeechChunks(sr, 4, trusted = true))
+    }
+
+    @Test fun `spokenTailEnd는 VAD가 신뢰될 때 약한 말꼬리를 음량 문턱으로 조기 절단하지 않는다`() {
+        val sr = 16000
+        // 0..2s 큰 소리, 2..3s 약한 말꼬리(p95*0.1 미만), 3..5s 무음
+        val energies = frames(2.0, 0.1f) + frames(1.0, 0.005f) + frames(2.0, 0.0001f)
+        val vad = frames(3.0, 1f) + frames(2.0, 0f)
+        val rawEnd = energies.size * frame
+
+        // trustVad=true면 VAD 말 끝(3.0s) + TAIL_MARGIN_S까지 보존한다.
+        val endTrusted = StreamingWhisper.spokenTailEnd(energies, vad, trustVad = true, pieceStart = 0, rawEnd = rawEnd, lvl = 0.1f)
+        assertEquals(3 * sr + (StreamingWhisper.TAIL_MARGIN_S * sr).toInt(), endTrusted)
+
+        // 도로 소음에서 음량이 끝까지 커도 trustVad=true면 VAD 말 끝에서 자른다.
+        val noisy = frames(5.0, 0.1f)
+        val endNoisy = StreamingWhisper.spokenTailEnd(noisy, vad, trustVad = true, pieceStart = 0, rawEnd = rawEnd, lvl = 0.1f)
+        assertEquals(3 * sr + (StreamingWhisper.TAIL_MARGIN_S * sr).toInt(), endNoisy)
+
+        // trustVad=false면 기존처럼 energies 기준을 따른다.
+        val endUntrusted = StreamingWhisper.spokenTailEnd(energies, vad, trustVad = false, pieceStart = 0, rawEnd = rawEnd, lvl = 0.1f)
+        assertEquals(2 * sr + (StreamingWhisper.TAIL_MARGIN_S * sr).toInt(), endUntrusted)
     }
 }

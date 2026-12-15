@@ -208,4 +208,51 @@ class AutoEnterTest {
         assertFalse(AutoEnter.shouldArm(settings.autoEnterMs(), "com.slack.android", excluded))
         assertTrue(AutoEnter.shouldArm(settings.autoEnterMs(), "com.example.other", excluded))
     }
+
+    @Test fun `isBrowserAddressBar는 크롬 등 브라우저 주소창 리소스 ID만 판별한다`() {
+        assertTrue(AutoEnter.isBrowserAddressBar("com.android.chrome:id/url_bar"))
+        assertTrue(AutoEnter.isBrowserAddressBar("org.mozilla.firefox:id/mozac_browser_toolbar_url_view"))
+        assertTrue(AutoEnter.isBrowserAddressBar("com.sec.android.app.sbrowser:id/location_bar"))
+        assertFalse(AutoEnter.isBrowserAddressBar("com.android.chrome:id/search"))
+        assertFalse(AutoEnter.isBrowserAddressBar(null))
+        assertFalse(AutoEnter.isBrowserAddressBar(""))
+    }
+
+    @Test fun `pickFieldBySend는 같은 전송 버튼을 중복 매칭한 경우 가장 가까운 입력창 1개를 고른다`() {
+        val sharedSend = "900,2100,1060,2200"
+        // agent-world 로그 재현: 검색창(위쪽, 멀음)과 대화창(같은 줄, 가까움)이 같은 "보내기" 버튼을 매칭
+        val picked = AutoEnter.pickFieldBySend(
+            listOf(
+                AutoEnter.SendMatch(sharedSend, distanceSq = 90_000L),
+                AutoEnter.SendMatch(sharedSend, distanceSq = 12_000L),
+            ),
+        )!!
+        assertEquals(1, picked.index)
+        assertFalse(picked.enter)
+
+        // 거리가 정확히 동률이면 추측하지 않는다.
+        assertNull(
+            AutoEnter.pickFieldBySend(
+                listOf(
+                    AutoEnter.SendMatch(sharedSend, distanceSq = 10_000L),
+                    AutoEnter.SendMatch(sharedSend, distanceSq = 10_000L),
+                ),
+            ),
+        )
+
+        // 서로 다른 전송 버튼을 가진 입력창이 2개면 모호하므로 추측하지 않는다.
+        assertNull(
+            AutoEnter.pickFieldBySend(
+                listOf(
+                    AutoEnter.SendMatch("900,1000,1060,1100", distanceSq = 10_000L),
+                    AutoEnter.SendMatch(sharedSend, distanceSq = 10_000L),
+                ),
+            ),
+        )
+
+        // 입력창이 1개면 기존과 동일하게 enter=true.
+        val single = AutoEnter.pickFieldBySend(listOf(null))!!
+        assertEquals(0, single.index)
+        assertTrue(single.enter)
+    }
 }

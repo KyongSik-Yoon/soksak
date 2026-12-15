@@ -64,6 +64,12 @@ class IsolationWatch {
     /** Seconds of the take spent [unheard], for the log. */
     val unheardSeconds: Double get() = unheardSamples / SR.toDouble()
 
+    /** 원음 마이크에서 소리가 감지된 누적 길이(초). */
+    val micSoundSeconds: Double get() = micSoundSamples / SR.toDouble()
+
+    /** 분리 출력에서 정상 연속 말소리([HEARD_RUN_CHUNKS])로 인정된 누적 길이(초). */
+    val isolatedSpeechSeconds: Double get() = heardSamples / SR.toDouble()
+
     /** 분리 출력에서 정상 연속 말소리([HEARD_RUN_CHUNKS])가 마지막으로 들린 뒤 경과한 샘플 수. */
     val silentSamples: Long get() = (micSamples - lastSpeechAt).coerceAtLeast(0L)
 

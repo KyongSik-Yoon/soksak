@@ -121,4 +121,55 @@ class IsolationWatchTest {
         w.run(1.5, micSound = true, isoSpeech = false)
         assertTrue("0.5s 미만의 짧은 누출만 있고 비율이 30% 미만이면 여전히 원음 폴백해야 함", w.lostVoice())
     }
+
+    /** 2026-12-15 폰 로그(6.0s 짧은 발화) 재현: mic -29/-12dB vs iso -41/-18dB, sound 3.3s vs iso 2.2s. */
+    @Test fun shortTakeOverAttenuatedIsolationFallsBackToMic() {
+        assertTrue(
+            AudioRecorder.isOverAttenuatedIsolation(
+                micRmsDb = -29,
+                isoRmsDb = -41,
+                micPeakDb = -12,
+                isoPeakDb = -18,
+                micSoundSeconds = 3.3,
+                isolatedSpeechSeconds = 2.2,
+                hasTargetVoice = true,
+            ),
+        )
+        // 배경 TV 소음만 제거되어 피크는 그대로 유지되는 경우는 폴백하지 않는다.
+        assertFalse(
+            AudioRecorder.isOverAttenuatedIsolation(
+                micRmsDb = -25,
+                isoRmsDb = -37,
+                micPeakDb = -10,
+                isoPeakDb = -11,
+                micSoundSeconds = 3.6,
+                isolatedSpeechSeconds = 0.83,
+                hasTargetVoice = true,
+            ),
+        )
+        // 정상 분리(-23/-24dB)는 폴백하지 않는다.
+        assertFalse(
+            AudioRecorder.isOverAttenuatedIsolation(
+                micRmsDb = -23,
+                isoRmsDb = -24,
+                micPeakDb = 0,
+                isoPeakDb = 0,
+                micSoundSeconds = 18.1,
+                isolatedSpeechSeconds = 15.7,
+                hasTargetVoice = true,
+            ),
+        )
+        // 본인 목소리가 확인되지 않았으면 폴백하지 않는다.
+        assertFalse(
+            AudioRecorder.isOverAttenuatedIsolation(
+                micRmsDb = -29,
+                isoRmsDb = -41,
+                micPeakDb = -12,
+                isoPeakDb = -18,
+                micSoundSeconds = 3.3,
+                isolatedSpeechSeconds = 2.2,
+                hasTargetVoice = false,
+            ),
+        )
+    }
 }

@@ -200,12 +200,39 @@ class StreamingWhisper(
             return skipReasonForSpeechChunks(voiced, count, trusted)
         }
 
-        /** 전체 `BooleanArray` 복사 없이 사전 집계된 말소리 청크 수로 조각 스킵 여부를 판정한다. */
+        /**
+         * 전체 `BooleanArray` 복사 없이 사전 집계된 말소리 청크 수로 조각 스킵 여부를 판정한다.
+         * Silero VAD가 신뢰 가능(`trusted`)하고 말소리 청크를 기준 이상 감지했다면, 문장 끝부분 성량 저하나
+         * VoxLock 후반부 감쇠로 `p95 - 20dB` 음량 기준(`MIN_VOICED_S`)에 못 미친 꼬리 조각도 살린다.
+         * 단, `voiced <= 0`인 완전 무음(0 마스킹 등) 조각은 여전히 건너뛴다.
+         */
         internal fun skipReasonForSpeechChunks(voiced: Int, speechChunks: Int?, trusted: Boolean): String? {
+            if (speechChunks != null && trusted) {
+                val speech = speechChunks * SileroVad.CHUNK
+                if (speech < MIN_VAD_VOICED_S * SR) return "no speech by the VAD (%.2fs)".format(speech / SR.toFloat())
+                if (voiced <= 0) return "sound 0.00s"
+                return null
+            }
             if (voiced < MIN_VOICED_S * SR) return "sound %.2fs".format(voiced / SR.toFloat())
-            if (speechChunks == null || !trusted) return null
-            val speech = speechChunks * SileroVad.CHUNK
-            return if (speech < MIN_VAD_VOICED_S * SR) "no speech by the VAD (%.2fs)".format(speech / SR.toFloat()) else null
+            return null
+        }
+
+        /**
+         * 일반 발화의 마지막 꼬리 조각 끝점을 결정한다.
+         * Silero VAD가 신뢰 가능(`trustVad`)하면 도로 소음에서는 무음 꼬리를 잘라내면서도,
+         * 문장 끝 성량 저하·VoxLock 감쇠 구간이 음량 문턱(`p95 - 20dB`)에 조기 절단되지 않도록 VAD 끝점을 따른다.
+         */
+        internal fun spokenTailEnd(
+            energies: List<Float>,
+            vadFrames: List<Float>?,
+            trustVad: Boolean,
+            pieceStart: Int,
+            rawEnd: Int,
+            lvl: Float,
+        ): Int = if (trustVad && vadFrames != null) {
+            tailEnd(vadFrames, pieceStart, rawEnd, 1f)
+        } else {
+            tailEnd(energies, pieceStart, rawEnd, lvl)
         }
 
         /** RMS of [a][from, to), normalized to 0..1. */
@@ -656,9 +683,13 @@ class StreamingWhisper(
             // syllables are the ones its speech test is likeliest to miss.
             // A spoken take ends where either test stops hearing a voice: over road noise the
             // loudness test hears one to the very end.
-            val end = if (quiet != null) recorder.rawLength() else minOf(
-                tailEnd(energies, pieceStart, recorder.rawLength(), currentLevel),
-                vadFrames?.takeIf { trustVad }?.let { tailEnd(it, pieceStart, recorder.rawLength(), 1f) } ?: Int.MAX_VALUE,
+            val end = if (quiet != null) recorder.rawLength() else spokenTailEnd(
+                energies = energies,
+                vadFrames = vadFrames,
+                trustVad = trustVad,
+                pieceStart = pieceStart,
+                rawEnd = recorder.rawLength(),
+                lvl = currentLevel,
             )
             if (end > pieceStart) {
                 val isQuietTail = quiet != null && pieces > 0
