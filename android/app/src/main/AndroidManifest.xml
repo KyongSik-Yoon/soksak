@@ -96,8 +96,10 @@
         <activity
             android:name=".FixDictationActivity"
             android:exported="false"
+            android:launchMode="singleTask"
             android:label="@string/title_fix_word"
             android:excludeFromRecents="true"
+            android:taskAffinity=""
             android:theme="@style/Theme.Soksak.Translucent" />
 
         <!-- Re-launches the main process after applying/reverting a dynamic code patch -->

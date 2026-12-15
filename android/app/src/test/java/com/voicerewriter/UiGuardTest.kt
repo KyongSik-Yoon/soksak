@@ -63,4 +63,25 @@ class UiGuardTest {
         }.map { it.name }
         assertTrue("activity with setContent but no enableEdgeToEdge(): $hits", hits.isEmpty())
     }
+
+    /**
+     * 반투명 플로팅 액티비티에 taskAffinity=""가 빠지면 기본 앱 어피니티를 공유해,
+     * 백그라운드에 살아 있던 HomeActivity 태스크까지 포그라운드로 끌어올린다.
+     */
+    @Test fun `반투명 플로팅 액티비티는 메인 앱 태스크를 끌어올리지 않도록 taskAffinity를 비워야 한다`() {
+        val manifestFile = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+            File("android/app/src/main/AndroidManifest.xml"),
+        ).firstOrNull { it.isFile } ?: error("AndroidManifest.xml not found from ${File(".").absolutePath}")
+        val manifest = manifestFile.readText()
+        val activities = Regex("""<activity\b(.*?)(/>|</activity>)""", RegexOption.DOT_MATCHES_ALL)
+            .findAll(manifest).map { it.groupValues[1] }.toList()
+        val missing = activities.filter { attrs ->
+            "Theme.Soksak.Translucent" in attrs && !Regex("""android:taskAffinity\s*=\s*""""").containsMatchIn(attrs)
+        }.map { attrs ->
+            Regex("""android:name="([^"]+)"""").find(attrs)?.groupValues?.get(1) ?: attrs.trim()
+        }
+        assertTrue("Translucent 액티비티에 android:taskAffinity=\"\" 누락: $missing", missing.isEmpty())
+    }
 }

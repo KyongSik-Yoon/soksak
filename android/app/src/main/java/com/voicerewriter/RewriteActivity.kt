@@ -279,7 +279,9 @@ class RewriteActivity : ComponentActivity() {
             nm.createNotificationChannel(ch)
         }
         val pi = android.app.PendingIntent.getActivity(
-            this, 0, Intent(this, FixDictationActivity::class.java),
+            this,
+            0,
+            Intent(this, FixDictationActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val notif = androidx.core.app.NotificationCompat.Builder(this, channelId)

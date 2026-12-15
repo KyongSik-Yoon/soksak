@@ -1,5 +1,6 @@
 package com.voicerewriter
 
+import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -29,6 +30,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -46,6 +49,9 @@ import kotlinx.coroutines.launch
  */
 class FixDictationActivity : ComponentActivity() {
 
+    private var text by mutableStateOf("")
+    private var sessionKey by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // The panel sits at the top, under the status bar, and the XML theme leaves the bar's
         // icons white: on the light panel the clock and battery vanished. The status bar follows
@@ -56,12 +62,27 @@ class FixDictationActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         val repo = VocabRepository(applicationContext)
-        val text = LastDictation.getForFix(applicationContext)
+        text = LastDictation.getForFix(applicationContext)
         setContent {
             com.voicerewriter.ui.SoksakTheme {
-                Surface(color = MaterialTheme.colorScheme.background) { FixScreen(repo, text) }
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    key(sessionKey) { FixScreen(repo, text) }
+                }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // 닫지 않고 백그라운드로 보낸 뒤 다시 열렸을 때 최신 받아쓰기 문장과 깨끗한 편집 상태로 갱신한다.
+        text = LastDictation.getForFix(applicationContext)
+        sessionKey++
+    }
+
+    /** 메인 앱 태스크와 분리된 플로팅 창이므로 종료 시 태스크 자체도 함께 정리한다. */
+    private fun closeSheet() {
+        finishAndRemoveTask()
     }
 
     @OptIn(ExperimentalLayoutApi::class)
@@ -95,7 +116,7 @@ class FixDictationActivity : ComponentActivity() {
             Text(tr("Fix a word"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             if (words.isEmpty()) {
                 Text(tr("No recent dictation to fix."), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                TextButton(onClick = { finish() }) { Text(tr("Close")) }
+                TextButton(onClick = { closeSheet() }) { Text(tr("Close")) }
                 return@Column
             }
             Text(
@@ -131,15 +152,15 @@ class FixDictationActivity : ComponentActivity() {
                 horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End),
             ) {
                 if (pendingFixes.isEmpty()) {
-                    TextButton(onClick = { finish() }) { Text(tr("Close")) }
+                    TextButton(onClick = { closeSheet() }) { Text(tr("Close")) }
                 } else {
-                    TextButton(enabled = !saving, onClick = { finish() }) { Text(tr("Cancel")) }
+                    TextButton(enabled = !saving, onClick = { closeSheet() }) { Text(tr("Cancel")) }
                     Button(
                         enabled = !saving,
                         onClick = {
                             val pairs = pendingFixes.entries.map { it.key to it.value }
                             if (pairs.isEmpty()) {
-                                finish()
+                                closeSheet()
                                 return@Button
                             }
                             saving = true
@@ -154,7 +175,7 @@ class FixDictationActivity : ComponentActivity() {
                                         trf("Learned %s words", pairs.size)
                                     }
                                     Toast.makeText(this@FixDictationActivity, msg, Toast.LENGTH_SHORT).show()
-                                    finish()
+                                    closeSheet()
                                 } finally {
                                     saving = false
                                 }
