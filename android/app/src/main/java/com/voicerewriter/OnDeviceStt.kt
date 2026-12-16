@@ -68,6 +68,7 @@ object OnDeviceStt {
     internal data class TrimHooks(
         val releaseWhisper: suspend (minIdleMs: Long) -> Unit = { LocalWhisperStt.releaseIfIdle(it) },
         val releaseSherpa: suspend (minIdleMs: Long) -> Unit = { LocalSherpaStt.releaseIfIdle(it) },
+        val releaseCohereQnn: suspend (minIdleMs: Long) -> Unit = { CohereQnn.releaseIfIdle(it) },
         val trimVoiceLock: () -> Unit = { VoiceLockManager.trimMemory() },
         val trimSileroVad: () -> Unit = { SileroVad.trimMemory() },
         val trimAudioRecorder: () -> Unit = { AudioRecorder.trimMemory() },
@@ -175,6 +176,26 @@ object OnDeviceStt {
                         },
                     )
                 }
+                SpeechEngine.QNN_COHERE -> {
+                    transcribeWithNpuFallback(
+                        modelId = id,
+                        runNpu = { CohereQnn.transcribe(context, s, samples) },
+                        findCpuFallback = { findCpuFallbackModel(context) },
+                        runCpuFallback = { cpuId ->
+                            activateEngine(SpeechEngine.WHISPER)
+                            LocalWhisperStt.transcribe(
+                                context,
+                                s.copy(sttModel = cpuId),
+                                samples,
+                                biasPrompt = biasPrompt,
+                                previousText = previousText,
+                            )
+                        },
+                        onFallback = { from, to, cause ->
+                            Log.w(TAG, "Cohere NPU 전사 실패($from) → CPU 모델($to)로 1회 자동 폴백: ${cause.message}", cause)
+                        },
+                    )
+                }
             }
         } finally {
             scheduleIdleUnload()
@@ -234,8 +255,11 @@ object OnDeviceStt {
         val engine = WhisperModelManager.model(id).engine
         activateEngine(engine)
         try {
-            if (engine == SpeechEngine.WHISPER) LocalWhisperStt.warm(app, id)
-            else LocalSherpaStt.warm(app, effective)
+            when (engine) {
+                SpeechEngine.WHISPER -> LocalWhisperStt.warm(app, id)
+                SpeechEngine.QNN_COHERE -> CohereQnn.warm(app, effective)
+                SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> LocalSherpaStt.warm(app, effective)
+            }
         } finally {
             scheduleIdleUnload()
         }
@@ -326,6 +350,7 @@ object OnDeviceStt {
         if (aggressive) {
             runCatching { hooks.releaseWhisper(0L) }
             runCatching { hooks.releaseSherpa(0L) }
+            runCatching { hooks.releaseCohereQnn(0L) }
             runCatching { hooks.trimVoiceLock() }
             runCatching { hooks.trimSileroVad() }
             runCatching { hooks.trimAudioRecorder() }
@@ -333,15 +358,23 @@ object OnDeviceStt {
             when (active) {
                 SpeechEngine.WHISPER -> {
                     runCatching { hooks.releaseSherpa(0L) }
+                    runCatching { hooks.releaseCohereQnn(0L) }
                     runCatching { hooks.releaseWhisper(IDLE_UNLOAD_MS) }
                 }
                 SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> {
                     runCatching { hooks.releaseWhisper(0L) }
+                    runCatching { hooks.releaseCohereQnn(0L) }
                     runCatching { hooks.releaseSherpa(IDLE_UNLOAD_MS) }
+                }
+                SpeechEngine.QNN_COHERE -> {
+                    runCatching { hooks.releaseWhisper(0L) }
+                    runCatching { hooks.releaseSherpa(0L) }
+                    runCatching { hooks.releaseCohereQnn(IDLE_UNLOAD_MS) }
                 }
                 null -> {
                     runCatching { hooks.releaseWhisper(IDLE_UNLOAD_MS) }
                     runCatching { hooks.releaseSherpa(IDLE_UNLOAD_MS) }
+                    runCatching { hooks.releaseCohereQnn(IDLE_UNLOAD_MS) }
                 }
             }
         }
@@ -354,6 +387,7 @@ object OnDeviceStt {
     internal suspend fun performIdleUnload(hooks: TrimHooks = defaultTrimHooks) {
         runCatching { hooks.releaseWhisper(IDLE_UNLOAD_MS) }
         runCatching { hooks.releaseSherpa(IDLE_UNLOAD_MS) }
+        runCatching { hooks.releaseCohereQnn(IDLE_UNLOAD_MS) }
         runCatching { hooks.trimVoiceLock() }
     }
 
@@ -363,14 +397,34 @@ object OnDeviceStt {
         if (prev != null && prev != engine) {
             // 엔진 전환(whisper.cpp ↔ sherpa-onnx): 새 모델을 올리기 전에 비활성 엔진 메모리를 먼저 반납한다.
             when (engine) {
-                SpeechEngine.WHISPER -> LocalSherpaStt.release()
-                SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> LocalWhisperStt.release()
+                SpeechEngine.WHISPER -> {
+                    LocalSherpaStt.release()
+                    CohereQnn.release()
+                }
+                SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> {
+                    LocalWhisperStt.release()
+                    CohereQnn.release()
+                }
+                SpeechEngine.QNN_COHERE -> {
+                    LocalWhisperStt.release()
+                    LocalSherpaStt.release()
+                }
             }
         } else {
             // echoRetry 등으로 임시 로드됐던 반대 엔진이 유휴 상태면 정리한다.
             when (engine) {
-                SpeechEngine.WHISPER -> LocalSherpaStt.releaseIfIdle()
-                SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> LocalWhisperStt.releaseIfIdle()
+                SpeechEngine.WHISPER -> {
+                    LocalSherpaStt.releaseIfIdle()
+                    CohereQnn.releaseIfIdle()
+                }
+                SpeechEngine.QNN_WHISPER, SpeechEngine.SHERPA_COHERE -> {
+                    LocalWhisperStt.releaseIfIdle()
+                    CohereQnn.releaseIfIdle()
+                }
+                SpeechEngine.QNN_COHERE -> {
+                    LocalWhisperStt.releaseIfIdle()
+                    LocalSherpaStt.releaseIfIdle()
+                }
             }
         }
     }

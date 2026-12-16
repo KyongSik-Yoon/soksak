@@ -37,7 +37,7 @@ class NpuLoadGuard(private val dir: File, private val build: Long) {
     companion object {
         /** The user picked NPU model [id] on purpose: let it try again. */
         fun reset(context: android.content.Context, id: String) {
-            if (WhisperModelManager.model(id).engine != SpeechEngine.QNN_WHISPER) return
+            if (!WhisperModelManager.model(id).engine.isNpu) return
             val dir = WhisperModelManager.modelFile(context, id)
             File(dir, ".npu-loading").delete()
             File(dir, ".npu-failed").delete()

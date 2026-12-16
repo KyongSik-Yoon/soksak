@@ -29,6 +29,8 @@ object TranscribeProgress {
      */
     internal fun defaultRate(model: String): Float = when (model) {
         WhisperModelManager.COHERE_NANO_MODEL -> 0.1f
+        WhisperModelManager.COHERE_NANO_INT8_MODEL -> 0.12f
+        WhisperModelManager.COHERE_NANO_NPU_MODEL -> 0.08f
         WhisperModelManager.TURBO_ACFT_Q4_MODEL -> 1.25f
         WhisperModelManager.MEDIUM_NPU_MODEL -> 0.45f
         WhisperModelManager.TURBO_NPU_MODEL -> 0.2f

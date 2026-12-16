@@ -18,20 +18,16 @@ class OnDeviceSttFallbackTest {
     @Test
     fun `CPU 폴백 모델 선택은 NPU 모델을 제외하고 엔진 목적에 맞는 CPU 모델을 고른다`() {
         val small = WhisperModelManager.SMALL_ACFT_MODEL
-        val turboCpu = WhisperModelManager.TURBO_ACFT_Q4_MODEL
+        val cohere = WhisperModelManager.COHERE_NANO_MODEL
         val turboNpu = WhisperModelManager.TURBO_NPU_MODEL
 
-        // NPU 모델만 있으면 null
-        assertNull(OnDeviceStt.pickCpuFallbackModel(preferFast = false) { it == turboNpu })
-        assertNull(OnDeviceStt.pickCpuFallbackModel(preferFast = true) { it == turboNpu })
+        // NPU·Cohere 모델만 있으면 null (Whisper CPU 폴백 대상만 선택)
+        assertNull(OnDeviceStt.pickCpuFallbackModel(preferFast = false) { it == turboNpu || it == cohere })
+        assertNull(OnDeviceStt.pickCpuFallbackModel(preferFast = true) { it == turboNpu || it == cohere })
 
-        // NPU 전체 폴백(preferFast=false)은 정확도가 높은 큰 CPU 모델 우선
-        assertEquals(turboCpu, OnDeviceStt.pickCpuFallbackModel(preferFast = false) { it == small || it == turboCpu })
-        assertEquals(small, OnDeviceStt.pickCpuFallbackModel(preferFast = false) { it == small })
-
-        // echoRetry(preferFast=true)는 small-acft 우선, 미설치 시 turbo-acft-q4 탐색
-        assertEquals(small, OnDeviceStt.pickCpuFallbackModel(preferFast = true) { it == small || it == turboCpu })
-        assertEquals(turboCpu, OnDeviceStt.pickCpuFallbackModel(preferFast = true) { it == turboCpu })
+        // NPU 전체 폴백(preferFast=false) 및 echoRetry(preferFast=true) 모두 설치된 Whisper CPU 모델 선택
+        assertEquals(small, OnDeviceStt.pickCpuFallbackModel(preferFast = false) { it == small || it == turboNpu })
+        assertEquals(small, OnDeviceStt.pickCpuFallbackModel(preferFast = true) { it == small || it == turboNpu })
     }
 
     @Test

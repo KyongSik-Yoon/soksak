@@ -1,0 +1,165 @@
+# Cohere Transcribe 2.0 Nano(CohereLabs/cohere-transcribe-2.0-nano, Apache 2.0)를
+# Qualcomm QNN HTP 컨텍스트 바이너리(encoder.bin + decoder.bin + tokens.txt)로 컴파일해
+# GitHub Pre-release에 게시한다. 한 번에 칩 하나씩 수동 실행:
+#   gh workflow run npu-cohere.yml -f soc=SM8850
+# SM8850 = Snapdragon 8 Elite Gen 5 (Galaxy S26 Ultra), SM8750 = Snapdragon 8 Elite (Galaxy Z Fold7).
+name: Build Cohere 2 Nano NPU model
+
+on:
+  workflow_dispatch:
+    inputs:
+      soc:
+        description: Chip to compile for
+        type: choice
+        options: [SM8850, SM8750]
+        default: SM8850
+
+permissions:
+  contents: write
+
+env:
+  SHERPA: 347ec768a01ca53e766780f7759b14e145b643e6
+  SOC: ${{ inputs.soc }}
+  NAME: cohere-transcribe-2.0-nano-qnn-${{ inputs.soc }}
+  HF_REPO: CohereLabs/cohere-transcribe-2.0-nano
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/share/swift /usr/local/.ghcup /opt/microsoft || true
+          sudo docker image prune -af >/dev/null || true
+          df -h /; free -g
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Export static QNN-friendly ONNX models
+        run: |
+          set -ex
+          python3 -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          python3 -m pip install -q "transformers>=5.27.0" onnx onnxruntime safetensors numpy huggingface_hub
+          mkdir -p work/onnx
+          python3 scripts/npu_cohere_export.py \
+            --repo "$HF_REPO" \
+            --output-dir work/onnx \
+            --mel-frames 2000 \
+            --max-seq 256 \
+            --rms-norm-eps 1e-6
+          rm -rf ~/.cache/huggingface
+          ls -lh work/onnx
+          df -h /; free -g
+      - name: Compile QNN context binaries (QAIRT 2.40 image)
+        run: |
+          cat > work/compile.sh <<'SH'
+          #!/usr/bin/env bash
+          set -ex
+          cd /w
+          source "$QNN_SDK_ROOT/bin/envsetup.sh" >/dev/null
+          for f in generate_config.py device_info.py; do
+            curl -fsSL --retry 5 -o "$f" "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/$SHERPA/scripts/qnn/$f"
+          done
+          rm -rf non_quant model_libs out "$NAME"
+          mkdir -p non_quant out
+
+          ENC_LAYOUTS=(
+            --input_layout enc_attn_mask NONTRIVIAL
+          )
+          DEC_LAYOUTS=(
+            --input_layout cos NONTRIVIAL --input_layout sin NONTRIVIAL
+            --input_layout self_mask NONTRIVIAL --input_layout cross_mask NONTRIVIAL
+            --input_layout self_k_0 NONTRIVIAL --input_layout self_k_1 NONTRIVIAL
+            --input_layout self_k_2 NONTRIVIAL --input_layout self_k_3 NONTRIVIAL
+            --input_layout self_v_0 NONTRIVIAL --input_layout self_v_1 NONTRIVIAL
+            --input_layout self_v_2 NONTRIVIAL --input_layout self_v_3 NONTRIVIAL
+            --input_layout cross_k_0 NONTRIVIAL --input_layout cross_k_1 NONTRIVIAL
+            --input_layout cross_k_2 NONTRIVIAL --input_layout cross_k_3 NONTRIVIAL
+            --input_layout cross_v_0 NONTRIVIAL --input_layout cross_v_1 NONTRIVIAL
+            --input_layout cross_v_2 NONTRIVIAL --input_layout cross_v_3 NONTRIVIAL
+          )
+
+          for m in decoder encoder; do
+            if [ "$m" = "decoder" ]; then
+              LAYOUTS=("${DEC_LAYOUTS[@]}")
+              EXPECTED_RMS=25
+            else
+              LAYOUTS=("${ENC_LAYOUTS[@]}")
+              EXPECTED_RMS=149
+            fi
+
+            qnn-onnx-converter \
+              --input_network "onnx/$m.onnx" \
+              --output_path "non_quant/$m.cpp" \
+              --act_bitwidth 16 \
+              --bias_bitwidth 32 \
+              --float_bitwidth 16 \
+              --preserve_io \
+              "${LAYOUTS[@]}" > "convert-$m.txt" 2>&1 || { tail -80 "convert-$m.txt"; exit 1; }
+
+            RMS_COUNT=$(grep -c '"RmsNorm"' "non_quant/$m.cpp" || true)
+            echo "$m RmsNorm fused count: $RMS_COUNT (expected $EXPECTED_RMS)"
+            test "$RMS_COUNT" -eq "$EXPECTED_RMS"
+
+            python3 generate_config.py \
+              --soc "$SOC" \
+              --graph-name "$m" \
+              --output-dir "cfg-$m" \
+              --qnn-sdk-root "$QNN_SDK_ROOT"
+
+            python3 "$QNN_SDK_ROOT/bin/x86_64-linux-clang/qnn-model-lib-generator" \
+              -c "non_quant/$m.cpp" \
+              -b "non_quant/$m.bin" \
+              -o model_libs \
+              -t x86_64-linux-clang > "lib-$m.txt" 2>&1 || { tail -80 "lib-$m.txt"; exit 1; }
+
+            "$QNN_SDK_ROOT/bin/x86_64-linux-clang/qnn-context-binary-generator" \
+              --backend "$QNN_SDK_ROOT/lib/x86_64-linux-clang/libQnnHtp.so" \
+              --model "model_libs/x86_64-linux-clang/lib$m.so" \
+              --output_dir out \
+              --binary_file "$m" \
+              --config_file "cfg-$m/htp_backend_extensions.json" \
+              --log_level info > "gen-$m.txt" 2>&1 || { tail -80 "gen-$m.txt"; exit 1; }
+
+            grep -E "spill_bytes|finalize_runlist|total_bytes" "gen-$m.txt" | tail -10 || true
+            ls -lh "out/$m.bin"
+
+            # 디스크 공간 확보를 위해 완료된 중간 산출물 즉시 정리
+            rm -rf "non_quant/$m.cpp" "non_quant/$m.bin" "model_libs" "onnx/$m.onnx"
+          done
+
+          mkdir -p "$NAME"
+          mv out/encoder.bin out/decoder.bin "$NAME/"
+          cp onnx/tokens.txt "$NAME/"
+          tar cjf "$NAME.tar.bz2" "$NAME"
+          ls -lh "$NAME" "$NAME.tar.bz2"
+          SH
+          docker run --rm -v "$PWD/work:/w" -e SHERPA -e NAME -e SOC ghcr.io/k2-fsa/qnn-sdk:2.40 bash /w/compile.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npu-cohere-model
+          path: work/${{ env.NAME }}.tar.bz2
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: compile
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npu-cohere-model
+      - name: Publish as a pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -ex
+          TAG="model-qnn-cohere-transcribe-2.0-nano-$(echo "$SOC" | tr 'A-Z' 'a-z')"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --title "Cohere Transcribe 2.0 Nano (NPU) for $SOC" \
+              --notes "QNN context binaries (FP16 HTP with preserved FP32/INT32 IO, ENC_MEL_FRAMES=2000, ENC_OUT_FRAMES=250, DEC_MAX_SEQ=256) of CohereLabs/cohere-transcribe-2.0-nano (Apache 2.0) for Snapdragon $SOC, compiled with QAIRT 2.40. Built by .github/workflows/npu-cohere.yml."
+          gh release upload "$TAG" "$NAME.tar.bz2" -R "$GITHUB_REPOSITORY" --clobber

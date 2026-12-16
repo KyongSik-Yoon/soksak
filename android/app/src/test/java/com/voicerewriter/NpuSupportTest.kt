@@ -18,9 +18,9 @@ class NpuSupportTest {
     }
 
     @Test fun eachChipSeesOnlyTheNpuModelsBuiltForIt() {
-        fun npu(soc: String?) = WhisperModelManager.availableOn(soc).filter { it.engine == SpeechEngine.QNN_WHISPER }.map { it.id }
-        assertEquals(listOf(WhisperModelManager.MEDIUM_NPU_MODEL, WhisperModelManager.TURBO_NPU_MODEL), npu(NpuSupport.SM8850))
-        assertEquals(listOf(WhisperModelManager.TURBO_NPU_MODEL), npu(NpuSupport.SM8750))
+        fun npu(soc: String?) = WhisperModelManager.availableOn(soc).filter { it.engine.isNpu }.map { it.id }
+        assertEquals(listOf(WhisperModelManager.COHERE_NANO_NPU_MODEL, WhisperModelManager.TURBO_NPU_MODEL), npu(NpuSupport.SM8850))
+        assertEquals(listOf(WhisperModelManager.COHERE_NANO_NPU_MODEL, WhisperModelManager.TURBO_NPU_MODEL), npu(NpuSupport.SM8750))
         assertEquals(emptyList<String>(), npu(null))
     }
 
@@ -135,8 +135,9 @@ class QnnWindowsTest {
 
     @Test fun npuModelsOnlyListedWhenSupported() {
         // JVM tests: Build.SOC_MODEL is null, so the NPU model is hidden.
-        assertFalse(WhisperModelManager.available().any { it.engine == SpeechEngine.QNN_WHISPER })
-        assertTrue(WhisperModelManager.MODELS.any { it.id == WhisperModelManager.MEDIUM_NPU_MODEL })
+        assertFalse(WhisperModelManager.available().any { it.engine.isNpu })
+        assertFalse(WhisperModelManager.MODELS.any { it.id == WhisperModelManager.MEDIUM_NPU_MODEL })
+        assertTrue(WhisperModelManager.MODELS.any { it.id == WhisperModelManager.COHERE_NANO_NPU_MODEL })
         assertTrue(WhisperModelManager.MODELS.any { it.id == WhisperModelManager.TURBO_NPU_MODEL })
     }
 

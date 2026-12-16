@@ -292,6 +292,7 @@ object I18n {
         // Model notes (WhisperModel.sizeLabel), looked up piece by piece in localizedModelNote.
         "tuned for short clips" to "짧은 말에 맞춤",
         "fast CPU (14 langs)" to "빠른 CPU · 14개 언어",
+        "higher precision CPU (14 langs)" to "고정밀 CPU · 14개 언어",
         "largest, slower" to "가장 크고 느림",
         "Your voice is registered." to "내 목소리가 등록됐어요.",
         "In a quiet spot, read %s short phrases one at a time. Each recording stops by itself when you pause." to

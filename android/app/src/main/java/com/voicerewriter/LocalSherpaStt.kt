@@ -117,7 +117,7 @@ object LocalSherpaStt {
 
     /** Files a bundle must contain to be usable. */
     fun requiredFiles(m: WhisperModelManager.WhisperModel): List<String> = when (m.engine) {
-        SpeechEngine.QNN_WHISPER -> listOf(QNN_ENCODER, QNN_DECODER, "tokens.txt")
+        SpeechEngine.QNN_WHISPER, SpeechEngine.QNN_COHERE -> listOf(QNN_ENCODER, QNN_DECODER, "tokens.txt")
         SpeechEngine.SHERPA_COHERE -> COHERE_FILES
         SpeechEngine.WHISPER -> emptyList()
     }
@@ -225,6 +225,7 @@ object LocalSherpaStt {
                 debug = diagnostics,
             )
             SpeechEngine.WHISPER -> error("Whisper runs in LocalWhisperStt")
+            SpeechEngine.QNN_COHERE -> error("Cohere NPU runs in CohereQnn")
         }
         val featDim = if (m.engine == SpeechEngine.SHERPA_COHERE) 128 else 80
         return OfflineRecognizer(
@@ -273,7 +274,7 @@ object LocalSherpaStt {
                 val parts = when (engine) {
                     SpeechEngine.QNN_WHISPER -> windows(samples)
                     SpeechEngine.SHERPA_COHERE -> windows(samples, maxWindowSec = COHERE_WINDOW_S, minWindowSec = COHERE_MIN_WINDOW_S)
-                    SpeechEngine.WHISPER -> listOf(0 until samples.size)
+                    SpeechEngine.WHISPER, SpeechEngine.QNN_COHERE -> listOf(0 until samples.size)
                 }
                 val hint = qnnHint(settings.sttModel, DictationLanguage.normalize(settings.sttLanguage))
                 // Silero doesn't hear whispers, so Quiet mode judges silence by loudness instead.

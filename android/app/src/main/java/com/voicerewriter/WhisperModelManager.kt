@@ -49,6 +49,9 @@ object WhisperModelManager {
 
     const val SMALL_ACFT_MODEL = "small-acft"
     const val COHERE_NANO_MODEL = "cohere-transcribe-2-nano"
+    const val COHERE_NANO_INT8_MODEL = "cohere-transcribe-2-nano-int8"
+    const val COHERE_NANO_NPU_MODEL = "cohere-transcribe-2-nano-npu"
+    // 빌드 파이프라인(convert-model.yml, npu-model.yml) 호환을 위해 상수는 유지하되 지원 목록에서는 제외한다.
     const val TURBO_ACFT_Q4_MODEL = "turbo-acft-q4"
     const val TURBO_NPU_MODEL = "turbo-acft-npu"
     const val MEDIUM_NPU_MODEL = "medium-npu"
@@ -78,48 +81,38 @@ object WhisperModelManager {
         // terms tend to be transliterated to Hangul).
         WhisperModel(
             id = COHERE_NANO_MODEL,
-            label = "Cohere 2 Nano",
+            label = "Cohere 2 Nano (int4)",
             fileName = "sherpa-onnx-cohere-transcribe-2.0-nano-int4",
             url = "",
             sizeLabel = "~274MB · fast CPU (14 langs)",
             releaseTag = "model-cohere-transcribe-2.0-nano-int4",
             engine = SpeechEngine.SHERPA_COHERE,
+            badge = "C4",
+        ),
+        // Cohere Transcribe 2.0 Nano 8-bit ONNX (investguy / Sporer), repackaged into sherpa-onnx's
+        // cohere_transcribe layout for side-by-side noise/accuracy comparison against int4.
+        WhisperModel(
+            id = COHERE_NANO_INT8_MODEL,
+            label = "Cohere 2 Nano (int8)",
+            fileName = "sherpa-onnx-cohere-transcribe-2.0-nano-int8",
+            url = "",
+            sizeLabel = "~432MB · higher precision CPU (14 langs)",
+            releaseTag = "model-cohere-transcribe-2.0-nano-int8",
+            engine = SpeechEngine.SHERPA_COHERE,
+            badge = "C8",
+        ),
+        // 공식 Cohere Transcribe 2.0 Nano (CohereLabs/cohere-transcribe-2.0-nano, Apache 2.0)를
+        // QAIRT 2.40 FP16 HTP 컨텍스트 바이너리로 컴파일해 libcohere_qnn.so에서 직접 실행한다.
+        WhisperModel(
+            id = COHERE_NANO_NPU_MODEL,
+            label = "Cohere 2 Nano (NPU)",
+            fileName = "cohere-transcribe-2.0-nano-qnn-${NpuSupport.bundleSoc}",
+            url = "",
+            sizeLabel = "~900MB · Snapdragon NPU",
+            releaseTag = "model-qnn-cohere-transcribe-2.0-nano-${NpuSupport.bundleSoc.lowercase()}",
+            engine = SpeechEngine.QNN_COHERE,
             badge = "CN",
-        ),
-        // whisper-large-v3-turbo with FUTO's audio-context fine-tune, by Mahmoud Ashraf
-        // (Apache 2.0, huggingface.co/MahmoudAshraf/acft-whisper-large-v3-turbo). Stock turbo
-        // collapses under a shortened audio_ctx (WER 15.4 -> 62.9 in its card); this keeps
-        // full-context accuracy. ~3x the parameters of small and much stronger on Korean, but
-        // slower: try it before relying on it. No public ggml exists, so the
-        // convert-model workflow builds one as a release asset and it is imported from a file.
-        // q4_0 only: it is the type ggml repacks for ARM's dot-product / i8mm kernels, so the
-        // fastest on a phone. The q5_0 build was dropped as too slow for what it added.
-        WhisperModel(
-            id = TURBO_ACFT_Q4_MODEL,
-            label = "Large v3 Turbo ACFT",
-            fileName = "ggml-acft-large-v3-turbo-q4_0.bin",
-            url = "",
-            sizeLabel = "~450MB · largest, slower",
-            acft = true,
-            releaseTag = "model-acft-large-v3-turbo-q4_0",
-            badge = "T",
-        ),
-        // OpenAI whisper-medium (multilingual, float) on the Qualcomm NPU through sherpa-onnx's QNN
-        // runtime, as context binaries for SM8850 compiled in CI (npu-model.yml) from sherpa's QNN
-        // model libraries — compiling them on the phone died in the decoder (builds 67-70).
-        // npu-bench (2026-11-09): CER on par with Turbo ACFT on clean and quiet speech, best on
-        // code-switched dev requests, weaker in babble. No prompt support; fixed 30s input.
-        // Only offered where [NpuSupport] says the binaries and HTP libraries fit.
-        WhisperModel(
-            id = MEDIUM_NPU_MODEL,
-            label = "Medium (NPU)",
-            fileName = "sherpa-onnx-qnn-SM8850-binary-whisper-medium",
-            url = "",
-            sizeLabel = "~1.5GB · Snapdragon NPU",
-            releaseTag = "model-qnn-whisper-medium-sm8850",
-            engine = SpeechEngine.QNN_WHISPER,
-            badge = "MN",
-            socs = listOf(NpuSupport.SM8850),
+            socs = listOf(NpuSupport.SM8850, NpuSupport.SM8750),
         ),
         // The Turbo ACFT weights above on the Qualcomm NPU, compiled in CI (npu-turbo.yml). sherpa-onnx ships no QNN build above Medium; this one needed float16
         // weights to link and the large-v3 token ids in the runtime (sherpa-qnn.patch). Its decoder
@@ -144,7 +137,7 @@ object WhisperModelManager {
     fun available(): List<WhisperModel> = availableOn(NpuSupport.soc)
 
     internal fun availableOn(soc: String?): List<WhisperModel> =
-        MODELS.filter { it.engine != SpeechEngine.QNN_WHISPER || soc in it.socs }
+        MODELS.filter { !it.engine.isNpu || soc in it.socs }
 
     const val DEFAULT_MODEL = SMALL_ACFT_MODEL
     private const val MIN_VALID_BYTES = 30L * 1024 * 1024
@@ -305,4 +298,9 @@ enum class SpeechEngine {
     QNN_WHISPER,
     /** Cohere Transcribe 2.0 Nano on CPU through sherpa-onnx's ONNX Runtime. */
     SHERPA_COHERE,
+    /** 공식 Cohere Transcribe 2.0 Nano on the Qualcomm NPU through [CohereQnn] (`libcohere_qnn.so`). */
+    QNN_COHERE,
+    ;
+
+    val isNpu: Boolean get() = this == QNN_WHISPER || this == QNN_COHERE
 }

@@ -622,6 +622,12 @@ class ModelPicker(
                     "Small ACFT"
                 trimmed.startsWith("Medium", ignoreCase = true) && trimmed.contains("NPU", ignoreCase = true) ->
                     "Medium NPU"
+                trimmed.startsWith("Cohere 2 Nano", ignoreCase = true) && trimmed.contains("int4", ignoreCase = true) ->
+                    "Cohere int4"
+                trimmed.startsWith("Cohere 2 Nano", ignoreCase = true) && trimmed.contains("int8", ignoreCase = true) ->
+                    "Cohere int8"
+                trimmed.startsWith("Cohere 2 Nano", ignoreCase = true) && trimmed.contains("NPU", ignoreCase = true) ->
+                    "Cohere NPU"
                 else -> trimmed
                     .replace(FUTO_TAG_REGEX, "")
                     .replace(PAREN_TAG_REGEX, " $1")

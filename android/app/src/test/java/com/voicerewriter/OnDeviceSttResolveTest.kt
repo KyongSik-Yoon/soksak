@@ -20,8 +20,8 @@ class OnDeviceSttResolveTest {
         assertEquals(WhisperModelManager.DEFAULT_MODEL, OnDeviceStt.resolveModel(""))
     }
 
-    @Test fun `retired engines fall back to the local default`() {
-        for (old in listOf("parakeet", "hinglish", "no-such-model")) {
+    @Test fun `retired or hidden models fall back to the local default`() {
+        for (old in listOf("parakeet", "hinglish", "no-such-model", WhisperModelManager.TURBO_ACFT_Q4_MODEL, WhisperModelManager.MEDIUM_NPU_MODEL)) {
             assertEquals(WhisperModelManager.DEFAULT_MODEL, OnDeviceStt.resolveModel(old))
         }
     }
@@ -32,18 +32,18 @@ class OnDeviceSttResolveTest {
     }
 
     @Test fun `a selected model that is on disk runs`() {
-        val turbo = WhisperModelManager.TURBO_ACFT_Q4_MODEL
-        assertEquals(turbo, OnDeviceStt.pick(turbo) { true })
+        val cohereInt8 = WhisperModelManager.COHERE_NANO_INT8_MODEL
+        assertEquals(cohereInt8, OnDeviceStt.pick(cohereInt8) { true })
     }
 
     @Test fun `a selected model that is not on disk falls back to the largest downloaded one`() {
         // A backup from another install names that install's model; this one only has Small.
         val small = WhisperModelManager.SMALL_ACFT_MODEL
-        assertEquals(small, OnDeviceStt.pick(WhisperModelManager.TURBO_ACFT_Q4_MODEL) { it == small })
+        assertEquals(small, OnDeviceStt.pick(WhisperModelManager.COHERE_NANO_INT8_MODEL) { it == small })
     }
 
     @Test fun `with nothing on disk the selected model is kept`() {
-        val turbo = WhisperModelManager.TURBO_ACFT_Q4_MODEL
-        assertEquals(turbo, OnDeviceStt.pick(turbo) { false })
+        val cohereInt8 = WhisperModelManager.COHERE_NANO_INT8_MODEL
+        assertEquals(cohereInt8, OnDeviceStt.pick(cohereInt8) { false })
     }
 }
