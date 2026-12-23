@@ -16,4 +16,9 @@ class RecognitionPolicyTest {
         assertEquals(-6.02f, RecognitionPolicy.rmsDb(16384), 0.01f)
         assertEquals(0f, RecognitionPolicy.rmsDb(99999), 0.01f)
     }
+
+    @Test fun `내장 마이크는 700ms 블루투스 외부 마이크는 2500ms 무음 유예를 사용한다`() {
+        assertEquals(700L, RecognitionPolicy.silentProbeMs(externalOrBluetoothMic = false))
+        assertEquals(2_500L, RecognitionPolicy.silentProbeMs(externalOrBluetoothMic = true))
+    }
 }

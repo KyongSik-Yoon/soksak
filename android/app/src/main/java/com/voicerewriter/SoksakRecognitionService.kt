@@ -34,6 +34,17 @@ internal object RecognitionPolicy {
     /** 마이크 최고 진폭(0..32767)을 듣는 쪽에 알리는 dB 값으로. 무음은 -90. */
     fun rmsDb(peak: Int): Float =
         (20.0 * kotlin.math.log10(peak.coerceIn(1, 32767) / 32768.0)).toFloat().coerceAtLeast(-90f)
+
+    /**
+     * 디지털 0(무음)만 이어질 때 백그라운드 마이크 차단으로 판단하기까지의 유예 시간(ms).
+     * 차량·블루투스(HFP/SCO) 등 외부 마이크는 폰에서 연결이 보고된 뒤에도 헤드유닛이
+     * 실제 오디오 채널을 열기까지 1.0~1.5초 더 걸릴 수 있어 넉넉한 유예를 둔다.
+     */
+    fun silentProbeMs(externalOrBluetoothMic: Boolean): Long =
+        if (externalOrBluetoothMic) EXTERNAL_SILENT_PROBE_MS else BUILTIN_SILENT_PROBE_MS
+
+    internal const val BUILTIN_SILENT_PROBE_MS = 700L
+    internal const val EXTERNAL_SILENT_PROBE_MS = 2_500L
 }
 
 /**
@@ -161,8 +172,16 @@ class SoksakRecognitionService : RecognitionService() {
                 t.callback.safely { beginningOfSpeech() }
             }
             // 살아 있는 마이크는 이만큼 오래 디지털 0 일 수 없다. 백그라운드라 막힌 마이크는 0 만 준다.
-            if (!rec.micDeliveredNonZero && rec.openForMs > SILENT_PROBE_MS) {
-                fail(t, SpeechRecognizer.ERROR_AUDIO, "the microphone delivered only zeros (silenced by another app: ${rec.isClientSilenced})")
+            // 블루투스 SCO(특히 차량 헤드유닛)는 HFP 오디오 개통이 1.0~1.5초 늦을 수 있어 유예를 넓힌다.
+            val silentProbeMs = RecognitionPolicy.silentProbeMs(
+                externalOrBluetoothMic = rec.isBluetoothCommActive || rec.lastRoutedExternal,
+            )
+            if (!rec.micDeliveredNonZero && rec.openForMs > silentProbeMs) {
+                fail(
+                    t,
+                    SpeechRecognizer.ERROR_AUDIO,
+                    "the microphone delivered only zeros for ${rec.openForMs}ms (limit=${silentProbeMs}ms, routed=${rec.lastRoutedDevice}, btComm=${rec.isBluetoothCommActive}, silenced=${rec.isClientSilenced})",
+                )
                 return
             }
             delay(POLL_MS)
@@ -263,7 +282,6 @@ class SoksakRecognitionService : RecognitionService() {
     private companion object {
         const val TAG = "SoksakRecognition"
         const val POLL_MS = 60L
-        const val SILENT_PROBE_MS = 700L
 
         /** 이 진폭을 넘으면 말이 시작된 것으로 알린다. 듣는 쪽 표시용이고 자동 중지와는 무관하다. */
         const val SPEECH_PEAK = 1500

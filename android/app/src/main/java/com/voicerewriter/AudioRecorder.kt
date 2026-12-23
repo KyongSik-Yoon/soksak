@@ -674,6 +674,9 @@ class AudioRecorder(private val context: Context) {
     /** 녹음이 실제 블루투스·외부 마이크로 라우팅되었는지 여부. */
     @Volatile var lastRoutedExternal: Boolean = false
         private set
+    /** 현재 녹음이 블루투스 통신(SCO/BLE) 경로를 활성화한 상태인지 여부. */
+    val isBluetoothCommActive: Boolean
+        get() = synchronized(platformLock) { communicationDeviceSet || legacyScoStarted }
     /** 현재/직전 녹음의 Voice Lock 게이트에 실제 적용된 프로필 슬롯. */
     @Volatile var lastVoiceProfileSlot: VoiceLockManager.ProfileSlot? = null
         private set
