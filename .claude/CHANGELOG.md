@@ -3,6 +3,9 @@
 최신이 위. 항목마다 날짜, 커밋, 사용자 관점의 변화, 사용자가 폰에서 확인한 결과(있으면).
 새 작업을 끝내면 맨 위에 추가한다.
 
+## 2026-12-29 — 홈 통계 카드의 긴 수치와 한글 단위 넘침 방지 (`6348805`, build-227)
+- `HomeActivity`의 `StatCell`에서 숫자 뒤 한글 단위(`분`, `시간`)를 `0.65em`·`Medium`으로 분리하고 `BasicText` 자동 축소(`TextAutoSize.StepBased(13sp~24sp)`)와 `36sp` 고정 높이 `Box`를 적용해, `10.1시간` 같은 긴 수치나 좁은 폭(320dp)·큰 글꼴(1.3배)에서도 넘침 없이 한 줄에 들어가며 세 칸 라벨 높이가 일치하도록 수정했다(`formatHomeSavedTime`은 100시간 이상에서 소수 첫째 자리 생략, `ow35` 에뮬레이터 캡처 확인, 순수 Kotlin 변경이라 동적 코드 패치 반영). **폰 확인 전.**
+
 ## 2026-12-16 — 방금 말 고치기 창이 속삭 메인 앱을 함께 끌어올리던 문제 수정 (`4108855`, build-224)
 - `FixDictationActivity`에 `android:taskAffinity=""`와 `launchMode="singleTask"`를 지정하고 재진입(`onNewIntent`)·종료(`finishAndRemoveTask`) 및 알림 `FLAG_ACTIVITY_NEW_TASK`를 정리해, 속삭 앱이 백그라운드에 살아 있어도 버블·알림의 "방금 말 고치기"가 항상 현재 사용 중인 앱 위에만 플로팅되도록 수정했다(`UiGuardTest`에 반투명 액티비티 태스크 분리 가드 추가). **폰 확인 전.**
 
