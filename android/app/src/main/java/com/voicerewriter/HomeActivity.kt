@@ -46,7 +46,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
@@ -84,12 +86,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
@@ -844,31 +848,58 @@ class HomeActivity : ComponentActivity() {
 
     @Composable
     private fun StatCell(label: String, value: String, modifier: Modifier = Modifier) {
+        val cs = MaterialTheme.colorScheme
+        // 한글 단위("분", "시간")는 24sp 정폭 글리프가 숫자보다 크게 그려져 좁은 셀에서 넘치므로
+        // 숫자에 비례하는 크기(0.65em)로 줄여 시각적 균형과 가로 여유를 함께 확보한다.
+        val display = remember(value) {
+            val (lead, unit) = splitStatValue(value)
+            if (unit.isEmpty()) AnnotatedString(value)
+            else buildAnnotatedString {
+                append(lead)
+                withStyle(
+                    SpanStyle(
+                        fontSize = 0.65.em,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.em,
+                    )
+                ) {
+                    append(unit)
+                }
+            }
+        }
+        val valueBoxHeight = with(LocalDensity.current) { 36.sp.toDp() }
         Column(modifier) {
-            Box(Modifier.width(18.dp).height(2.5.dp).clip(RoundedCornerShape(3.dp)).background(MaterialTheme.colorScheme.primary))
+            Box(Modifier.width(18.dp).height(2.5.dp).clip(RoundedCornerShape(3.dp)).background(cs.primary))
             Spacer(Modifier.height(7.dp))
-            Text(
-                value,
-                fontFamily = Mulish,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 24.sp,
-                letterSpacing = (-0.02).em,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                softWrap = false,
-                // One line box for every cell. "0분" brings in the system Hangul font, whose taller
-                // metrics made that cell higher and pushed its label below the other two. 36sp
-                // holds the fallback font at this size (1.45em), so no cell grows past it.
-                style = androidx.compose.material3.LocalTextStyle.current.copy(
-                    lineHeight = 36.sp,
-                    lineHeightStyle = androidx.compose.ui.text.style.LineHeightStyle(
-                        alignment = androidx.compose.ui.text.style.LineHeightStyle.Alignment.Proportional,
-                        trim = androidx.compose.ui.text.style.LineHeightStyle.Trim.None,
+            // 한글 대체 글꼴이나 자동 축소로 숫자 줄 높이가 달라져도 세 칸의 라벨이 같은 높이에 오도록
+            // 고정 높이 박스(36sp, 24sp 한글 대체 글꼴의 ~1.45em 수용) 안에서 수직 중앙 정렬한다.
+            Box(
+                modifier = Modifier.fillMaxWidth().height(valueBoxHeight),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                BasicText(
+                    text = display,
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    // 좁은 화면·큰 시스템 글꼴·긴 수치에서도 한 줄 안에서 자동 축소해 잘림과 넘침을 막는다.
+                    autoSize = TextAutoSize.StepBased(
+                        minFontSize = 13.sp,
+                        maxFontSize = 24.sp,
+                        stepSize = 0.5.sp,
                     ),
-                ),
-            )
+                    style = androidx.compose.material3.LocalTextStyle.current.copy(
+                        fontFamily = Mulish,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 24.sp,
+                        letterSpacing = (-0.02).em,
+                        color = cs.onSurface,
+                    ),
+                )
+            }
             Spacer(Modifier.height(4.dp))
-            Eyebrow(label, size = 9.5f)
+            Eyebrow(label, size = 9.5f, maxLines = 1)
         }
     }
 
@@ -1635,11 +1666,18 @@ class HomeActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Eyebrow(text: String, size: Float = 11f, tracking: Double = 0.1) {
+    private fun Eyebrow(
+        text: String,
+        size: Float = 11f,
+        tracking: Double = 0.1,
+        maxLines: Int = Int.MAX_VALUE,
+    ) {
         Text(
             text.uppercase(),
             style = TextStyle(fontFamily = PlexMono, fontSize = size.sp, letterSpacing = tracking.em).trackedFor(text),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = maxLines,
+            overflow = if (maxLines == 1) TextOverflow.Ellipsis else TextOverflow.Clip,
         )
     }
 
@@ -1819,8 +1857,25 @@ internal fun buildHomeAppFilters(entries: List<DictationEntry>): List<HomeAppFil
 
 internal fun formatHomeSavedTime(minutes: Double): String {
     if (minutes < 1) return trf("%sm", 0)
-    return if (minutes >= 60) trf("%sh", "%.1f".format(Locale.US, minutes / 60.0))
-    else trf("%sm", minutes.toInt())
+    val hours = minutes / 60.0
+    return when {
+        hours >= 99.95 -> trf("%sh", Math.round(hours))
+        minutes >= 60 -> trf("%sh", "%.1f".format(Locale.US, hours))
+        else -> trf("%sm", minutes.toInt())
+    }
+}
+
+/** 통계 값 문자열을 앞쪽 숫자 부분과 뒤쪽 한글 단위 접미사("분", "시간" 등)로 나눈다. */
+internal fun splitStatValue(value: String): Pair<String, String> {
+    var splitIdx = value.length
+    while (splitIdx > 0 && value[splitIdx - 1] in '가'..'힣') {
+        splitIdx--
+    }
+    return if (splitIdx in 1 until value.length) {
+        value.substring(0, splitIdx) to value.substring(splitIdx)
+    } else {
+        value to ""
+    }
 }
 
 internal fun formatHomeClockTime(ts: Long): String {

@@ -130,4 +130,33 @@ class HomeActivityTest {
             I18n.mode = prevMode
         }
     }
+
+    @Test
+    fun `절약 시간은 100시간 이상에서 소수 첫째 자리를 생략해 셀 폭을 지킨다`() {
+        val prevMode = I18n.mode
+        try {
+            I18n.mode = "ko"
+            assertEquals("10.1시간", formatHomeSavedTime(606.0))
+            assertEquals("99.9시간", formatHomeSavedTime(99.9 * 60.0))
+            assertEquals("100시간", formatHomeSavedTime(99.96 * 60.0))
+            assertEquals("125시간", formatHomeSavedTime(125.4 * 60.0))
+
+            I18n.mode = "en"
+            assertEquals("10.1h", formatHomeSavedTime(606.0))
+            assertEquals("100h", formatHomeSavedTime(99.96 * 60.0))
+        } finally {
+            I18n.mode = prevMode
+        }
+    }
+
+    @Test
+    fun `통계 값 분리 헬퍼는 숫자 뒤 한글 단위만 분리하고 영문·단독 문자열은 유지한다`() {
+        assertEquals("10.1" to "시간", splitStatValue("10.1시간"))
+        assertEquals("12" to "분", splitStatValue("12분"))
+        assertEquals("100" to "시간", splitStatValue("100시간"))
+        assertEquals("10.1h" to "", splitStatValue("10.1h"))
+        assertEquals("32.9K" to "", splitStatValue("32.9K"))
+        assertEquals("2" to "", splitStatValue("2"))
+        assertEquals("시간" to "", splitStatValue("시간"))
+    }
 }
